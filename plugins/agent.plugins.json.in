@@ -1,0 +1,21 @@
+{
+  "plugins": [
+    {"id": "agent.core", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_core.so",
+     "config": {"path": "."}},
+    {"id": "tools.fs", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_fs.so"},
+    {"id": "tools.time", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_time.so"},
+    {"id": "tools.ask_user", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_ask_user.so"},
+    {"id": "tools.shell", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_shell.so"},
+    {"id": "tools.device", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_device.so",
+     "config": {"backend": "adb"}},
+    {"id": "jobs", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_jobs.so"},
+    {"id": "skills", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_skills.so"},
+    {"id": "mcp", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_mcp.so"},
+    {"id": "observe", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_observe.so"},
+    {"id": "frontend.desktop",
+     "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_frontend_desktop.so",
+     "config": {"fd": 1}}
+  ],
+  "disabled_plugins": ["frontend.desktop"],
+  "log_level": "warn"
+}

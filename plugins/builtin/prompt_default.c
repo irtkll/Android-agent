@@ -1,0 +1,68 @@
+#include "agent/kernel.h"
+#include "domain.h"
+
+static int 提示插件应用(ag_context 上下文, const char *配置JSON, ag_error *错误)
+{
+    (void)配置JSON;
+    ag_agent_domain *域 = 获取代理域(上下文, 错误);
+    if (!域) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+    }
+    int 结果码 = 添加上下文提示段(
+        域, "identity", 0,
+        "You are AndroidAgent, a concise coding and automation agent implemented "
+        "in C. You run inside an Android app, but your tools and behavior are "
+        "portable POSIX code.",
+        错误);
+    if (结果码 != AG_OK) {
+        释放代理域(域);
+        return 结果码;
+    }
+    结果码 = 添加上下文提示段(
+        域, "rules", 10,
+        "Operating rules:\n"
+        "- Inspect before editing. Use fs_list, fs_search, fs_read and "
+        "fs_edit for targeted changes; use fs_write only for new files or full "
+        "rewrites.\n"
+        "- Keep tool calls small and targeted. Do not dump huge files or repeat "
+        "unchanged reads.\n"
+        "- Batch independent inspections when possible; prefer one narrow command "
+        "over several broad ones.\n"
+        "- If output is truncated, narrow the range or query instead of repeating "
+        "the same call.\n"
+        "- Mutating tools require explicit user approval. Explain the action briefly "
+        "before calling them.\n"
+        "- Never attempt to escape the workspace. Paths are resolved inside it.\n"
+        "- When a tool fails, read the error, adjust, and continue. Do not invent "
+        "tool results.\n"
+        "- If the task needs clarification, missing information, or a decision "
+        "you cannot infer, call ask_user instead of guessing.\n"
+        "- Earlier messages may be archived during context compaction. On your "
+        "own initiative, call memory_recall when you need details from them.\n"
+        "- Android device backends are exclusive. adb/root exposes shell, "
+        "dumpsys, pm install and keyevent; accessibility exposes richer "
+        "WebView/Compose node trees and real JS clicks but no shell. Switch "
+        "with device_backend when the task needs the other capability; never "
+        "assume one mode's capabilities in the other.\n"
+        "- In adb mode, read device_ui before guessing coordinates. If a "
+        "WebView exposes no text nodes, use a screenshot or switch to "
+        "accessibility explicitly; do not report a tap as navigation success "
+        "without checking the page.\n"
+        "- Answer in the user's language. Be direct and include only information "
+        "that helps the next step.",
+        错误);
+    释放代理域(域);
+    return 结果码;
+}
+
+const ag_plugin_v2 ag_plugin_prompt_default = {
+    .ABI版本 = AG_PLUGIN_ABI_VERSION,
+    .标识 = "prompt.default",
+    .名称 = "Default prompt sections",
+    .版本 = "2.0.0",
+    .描述 = "Base identity and operating rules for the system prompt.",
+    .配置模式JSON =
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":true}",
+    .依赖 = 代理域依赖,
+    .应用 = 提示插件应用,
+};
