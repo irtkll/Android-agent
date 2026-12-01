@@ -204,6 +204,8 @@ add_agent_plugin(agent_plugin_tools_pkg builtin/pkg.c ag_plugin_pkg "tools.pkg"
     DESCRIPTION "On-demand toolchain downloads, SHA-256 verification, and yay-style pkg commands."
     builtin/pkg_net.c
     DEPS workspace agent.domain agent.config)
+# Lanzou 分享页和 API 会返回 gzip HTML/JSON；NDK sysroot 与桌面都有 libz。
+target_link_libraries(agent_plugin_tools_pkg PRIVATE z)
 
 # ADB UiAutomation 助手的最后一条部署兜底：run-as 和外部私有目录都不可读
 # 时，用内嵌 base64 通过 shell 写 /data/local/tmp。头文件由构建生成，

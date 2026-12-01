@@ -6,11 +6,30 @@ plugins {
 def 目标ABI = (project.findProperty('abis') ?: 'arm64-v8a')
         .toString().split(',')
 
+/* 仓库 skills/ 打进 APK：App 启动时复制到 <filesDir>/skills，作为跨工作区
+ * 的全局知识库；工作区 skills/ 里的同名文件优先。 */
+def 同步技能 = tasks.register('syncSkills', Sync) {
+    from rootProject.file('skills')
+    into layout.buildDirectory.dir('generated/skillsAssets/skills')
+}
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
+        task.dependsOn 同步技能
+    }
+}
+
 android {
     namespace = 'dev.androidagent'
     compileSdk = 35
     ndkVersion = '30.0.16248370'
     ndkPath = rootProject.file('.toolchains/android-ndk-r30').absolutePath
+
+    sourceSets {
+        main {
+            assets.srcDirs += layout.buildDirectory.dir(
+                    'generated/skillsAssets')
+        }
+    }
 
     signingConfigs {
         projectDebug {

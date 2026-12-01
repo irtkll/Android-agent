@@ -496,7 +496,11 @@ cmake --build build --target agent_plugin_echo
 
 - `command.core`：注册 `/help`、`/tools`、`/config`、`/compact`、`/fork`；UI/CLI 在发送前拦截 `/` 命令。
 - `checkpoints`：注册 `/checkpoint`、`/checkpoints`、`/rollback`、`/changes`、`/branch`、`/branches`、`/switch`；通过 `agent/turn-start` 自动快照，通过 `tools/post-execute` 记录 `.agent/checkpoints/journal.jsonl`。
-- `skills`：从 `<工作区>/skills/*.md` 发现技能，提供 `skill_list` / `skill_read` 工具。
+- `skills`：从 `<工作区>/skills/*.md` 和配置的全局目录（Android 为
+  `<filesDir>/skills`）发现技能，提供 `skill_list` / `skill_read` 工具；
+  工作区同名文件优先，全局目录用于跨工作区的内置资料库（例如安卓操作手册）。
+  内置资料库入口是 `安卓操作手册.md`，分册在 `安卓操作/` 子目录；APK 构建时
+  由 Gradle `syncSkills` 把仓库 `skills/` 打进 assets，启动时复制到全局目录。
 - `mcp`：按“工作区 + 会话”懒加载 `<工作区>/.agent/mcp.json`，每个会话启动独立的 stdio/HTTP 服务器和工具表；工具仍以 `mcp_<server>_<tool>` 命名，但只出现在当前会话的 Agent 工具列表中。它注册可选的 `runtime-tools` 接口；Agent 循环刷新工具列表时合并当前运行时的工具，执行时优先按 `工作区/会话` 选择接口。配置示例：
 
 ```json
@@ -591,17 +595,33 @@ int 添加上下文观察器(ag_context 上下文, const char *标识,
 ├── installed.json     # 已安装清单
 ├── cache/<name>/<version>.tar.gz
 ├── pkg/<name>-<version>/
+├── home/ tmp/
 └── bin/<命令>          # 包装脚本
 ```
 
-包装脚本在 Android 上通过系统 linker 启动动态 PIE：
+Android 上 `tools.shell`、`jobs`、`tools.pkg` 的 runner 共用同一个执行垫片
+（App 启动时从 `nativeLibraryDir` 复制到 `<filesDir>/execshim/`，APK 更新后
+路径不变）。包装脚本把垫片路径写进 `LD_PRELOAD`，再由一个子 `sh` 转交：
 
 ```sh
 sh /data/user/0/dev.androidagent/files/toolchain/bin/python3 script.py
-# 包装内部执行 /system/bin/linker64 <真实路径> "$@"
+# 也可以直接执行包装脚本；内部等价于：
+# exec /system/bin/sh -c 'exec "$0" "$@"' <真实路径> "$@"
 ```
 
-Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载，AOSP 对 App 数据文件的 `execute` 是放行的，因此不需要 root、ADB 或修改 targetSdk。桌面/Linux 直接 `exec` 包装脚本里的工具。
+垫片（`platform/android/exec_shim.c`）在 App 私有目录内拦截
+`execve`/`execv`/`execvp`/`execl*`/`posix_spawn*`：
+
+- ELF（含 Termux 预编译 PIE）改走 `/system/bin/linker64`，由它
+  `mmap(PROT_EXEC)` 加载，不需要 App 对数据文件 `execve`；
+- `#!` 脚本交给 `/system/bin/sh` 读取；Termux 绝对前缀的 shebang 映射到
+  当前包根，`#!/usr/bin/env python3` 按 `PATH` 解析；
+- 工具链根目录和当前 workspace 里的编译产物、venv 都适用；子进程继承
+  `LD_PRELOAD`，所以 `make`、编译器 driver、git helper 的再派生也能启动。
+
+Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` 是系统
+二进制，不需要 root、ADB 或修改 targetSdk。桌面/Linux 直接 `exec` 包装
+脚本里的工具，不加载垫片。
 
 仓库索引示例（`repo.json`）：
 
@@ -609,34 +629,62 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
 {
   "packages": [
     {
-      "name": "busybox",
-      "version": "1.36.1",
+      "name": "python",
+      "version": "3.14.10-1",
       "arch": "arm64-v8a",
-      "url": "https://你的蓝奏云镜像/busybox-1.36.1-arm64.tar.gz",
-      "fallback": "https://packages.termux.dev/.../busybox_1.36.1_aarch64.deb",
+      "url": "https://wwbqu.lanzoum.com/iXXXX#pwd=xxxx",
+      "fallback": "https://你的备用源/python-3.14.10-1.tar.gz",
       "sha256": "…",
-      "size": 1234567,
-      "bin": ["bin/busybox"],
+      "size": 13802112,
+      "bin": ["bin/python3", "bin/python3.14", "bin/pip"],
       "deps": [],
-      "description": "补充 wget/vi/unzip 等命令"
+      "env": ["LD_LIBRARY_PATH=@{PREFIX}/lib", "PYTHONHOME=@{PREFIX}"],
+      "description": "CPython 3.14.10 + stdlib + pip + 运行时库"
     }
   ]
 }
 ```
 
 - 包归档是 `.tar.gz`，内容以包根为基准（如 `bin/busybox`）。
-- 下载顺序：`url` 是默认地址，建议放蓝奏云镜像；失败后再试 `fallback`（或兼容字段 `mirror`）里的上游 Termux/its-pointless 地址。两者都校验同一个 `sha256`。
-- 安装前强制校验 `sha256`；解包前用 `tar -tzf` 拒绝绝对路径和 `..`。
+- 下载顺序：`url` 是默认地址，放蓝奏云镜像；失败后再试 `fallback`（或兼容
+  字段 `mirror`）里的上游地址。两者校验同一个 `sha256`。
+- `env` 里的 `@{PREFIX}` 在安装时替换成该包的绝对根目录；用于
+  `PYTHONHOME`、`GIT_EXEC_PATH`、`LD_LIBRARY_PATH` 等。包装脚本还会
+  自动导出 `PREFIX`、`PATH`、`HOME`、`TMPDIR` 和垫片变量。
+- 安装前强制校验 `sha256`；解包前拒绝绝对路径、绝对链接目标和逃出包根的
+  `..`；包内指向上级目录但仍在包内的符号链接（`lib/terminfo -> ../share/...`）
+  允许。
 - `arch` 为空/`any` 或等于当前 ABI 才安装；当前支持 `arm64-v8a`、`x86_64`、`armeabi-v7a`、`x86`。
-- 插件配置可写 `{"repo_url":"…"}`，省掉每次 `--repo`。
-- 蓝奏云分享页解析尚未实现；目前用直链/静态托管，`file://` 和本地路径可用于离线测试。
-- 优先使用 Termux/its-pointless 等已经编译好的原生 Android 二进制，重新打包成 `.tar.gz` 后上传蓝奏云；只有找不到的才自己交叉编译。gcc/clang 的 driver 会 spawn `cc1`/`as`/`ld`，需要 `execve` shim；TCC 不需要。
-- 单元测试：`agent_test_pkg` 覆盖同步、搜索、信息、打印、安装（SHA-256 + tar.gz + 包装脚本）、查询、卸载和清理。
+- 插件配置可写 `{"repo_url":"…"}`，省掉每次 `--repo`；`root`/`shim` 由
+  App 注入。Android 和桌面清单默认都指向 Gitee 索引。
+- 蓝奏云支持：`url` 直接写分享页链接，密码放 fragment，例如
+  `https://wwbqu.lanzoum.com/i7osD4i2af6b#pwd=7gv0`。`pkg` 会计算
+  `acw_sc__v2` 反爬 Cookie、从分享页提取 `isngis`/文件 ID、调用
+  `apifile2.woozooo.com/ajaxfile.php` 换直链，再下载；HTTP 层的 gzip 响应
+  自动解压。蓝奏云对高频下载可能返回“网络异常”验证页，此时会明确报错并
+  转到 `fallback`。`.json` 不允许上传，索引文件实际名为 `repo.json.txt`。
+- 当前公共仓库：
+  - Gitee 索引 `https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`
+  - Gitee Release `https://gitee.com/eeeeei/androidagent-toolchain/releases/tag/toolchain-v1`
+    （三个包作为 fallback 直链）
+  - 蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），
+    包 `url` 的首选加速源
+- 首批预编译包（busybox 1.38.0、git 2.56.1、CPython 3.14.10）由 Termux
+  的 aarch64 `.deb` 连同依赖闭包合并成自包含包裹，上传后写入 `repo.json`；
+  需要跨架构时再补 x86_64 包。编译器和 `make` 暂未打包。
+- 重新生成：`scripts/build-toolchain-bundles.py`（默认清华 Termux 镜像；
+  用 `TERMUX_MIRROR` 换镜像，`LANZOU_BASE`/`FALLBACK_BASE` 生成占位地址）。
+  重新生成会改变归档哈希，需要重新上传并把真实分享链接/密码写回
+  `repo.json`。
+- 单元测试：`agent_test_pkg` 覆盖同步、搜索、信息、打印、安装（SHA-256 +
+  tar.gz + 包装脚本 + 环境变量）、查询、卸载和清理；设置
+  `AGENT_TEST_LANZOU_URL='https://…/iXXXX#pwd=…'` 时额外做蓝奏云联网下载冒烟。
 
 ## tools.device（手机控制）
 
 `tools.device` 提供 computer-use 风格的手机操作：读取无障碍 UI 层级、坐标点击、
-滑动、按键、输入文本、启动应用和截屏。后端按配置选择：
+滑动、按键、输入文本、启动应用和截屏。操作陌生 ROM 前，模型可先
+`skill_read` 内置的 `安卓操作手册.md` 和对应品牌分册。后端按配置选择：
 
 | backend | 适用场景 | 说明 |
 | --- | --- | --- |

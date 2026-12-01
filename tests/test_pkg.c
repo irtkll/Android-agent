@@ -38,6 +38,7 @@ static bool 运行(const char *参数, const char *工作区, ag_buf *输出)
     char 根目录[PATH_MAX];
     snprintf(根目录, sizeof(根目录), "%s/.agent/toolchain", 工作区);
     状态.根目录 = 根目录;
+    状态.垫片路径 = (char *)"/tmp/agent-execshim.so";
     ag_tool_exec 执行;
     memset(&执行, 0, sizeof(执行));
     bool 成功 = 运行包命令(参数, &状态, &执行, 输出, &错误);
@@ -83,9 +84,17 @@ int main(void)
     fputs("#!/bin/sh\necho hello from pkg\n", 文件);
     fclose(文件);
     chmod(脚本, 0755);
+    char 链接目录[PATH_MAX];
+    char 链接路径[PATH_MAX];
+    snprintf(链接目录, sizeof(链接目录), "%s/lib", 包源);
+    snprintf(链接路径, sizeof(链接路径), "%s/tool", 链接目录);
+    assert(创建目录(链接目录, NULL));
+    /* 包内指向上级目录但仍在包根内的符号链接必须允许。 */
+    assert(symlink("../bin/hello", 链接路径) == 0);
 
     const char *tar = "/bin/tar";
-    const char *打包参数[] = {tar, "-czf", 归档, "-C", 包源, "bin", NULL};
+    const char *打包参数[] = {tar, "-czf", 归档, "-C", 包源, "bin", "lib",
+                              NULL};
     ag_error 错误;
     清空错误(&错误);
     assert(pkg运行程序(tar, 打包参数, false, NULL, &错误));
@@ -99,6 +108,7 @@ int main(void)
             "\"arch\":\"any\",\"url\":\"file:///nonexistent/pkg.tar.gz\","
             "\"fallback\":\"file://%s\",\"sha256\":\"%s\","
             "\"bin\":[\"bin/hello\"],\"deps\":[],"
+            "\"env\":[\"FOO=@{PREFIX}/lib\"],"
             "\"description\":\"test package\"}]}",
             归档, 摘要);
     fclose(仓库);
@@ -136,6 +146,28 @@ int main(void)
     char 包装[PATH_MAX];
     snprintf(包装, sizeof(包装), "%s/.agent/toolchain/bin/hello", 工作区);
     assert(测试文件存在(包装));
+    char 安装链接[PATH_MAX];
+    snprintf(安装链接, sizeof(安装链接),
+             "%s/.agent/toolchain/pkg/hello-1.0/lib/tool", 工作区);
+    struct stat 链接信息;
+    assert(lstat(安装链接, &链接信息) == 0 && S_ISLNK(链接信息.st_mode));
+    {
+        char 包装内容[8192] = {0};
+        FILE *包装文件 = fopen(包装, "r");
+        assert(包装文件 != NULL);
+        size_t 读取数 = fread(包装内容, 1, sizeof(包装内容) - 1,
+                              包装文件);
+        包装内容[读取数] = '\0';
+        fclose(包装文件);
+        assert(strstr(包装内容, "export FOO=") != NULL);
+        assert(strstr(包装内容, "/lib'") != NULL);
+        assert(strstr(包装内容, "@{PREFIX}") == NULL);
+        assert(strstr(包装内容, "hello-1.0/lib'") != NULL);
+        assert(strstr(包装内容, "export LD_PRELOAD='/tmp/agent-execshim.so'")
+               != NULL);
+        assert(strstr(包装内容, "AG_EXEC_ROOT=") != NULL);
+        assert(strstr(包装内容, "AG_PACKAGE_PREFIX=") != NULL);
+    }
     char 已安装文件[PATH_MAX];
     snprintf(已安装文件, sizeof(已安装文件),
              "%s/.agent/toolchain/installed.json", 工作区);
@@ -193,6 +225,28 @@ int main(void)
     char 清理命令[PATH_MAX + 16];
     snprintf(清理命令, sizeof(清理命令), "rm -rf '%s'", 临时);
     (void)system(清理命令);
+
+    /* 联网冒烟：AGENT_TEST_LANZOU_URL='https://.../iXXXX#pwd=xxxx'。 */
+    const char *蓝奏 = getenv("AGENT_TEST_LANZOU_URL");
+    if (蓝奏 && *蓝奏) {
+        char 目标文件[PATH_MAX];
+        snprintf(目标文件, sizeof(目标文件), "/tmp/agent-lanzou-smoke.bin");
+        unlink(目标文件);
+        ag_error 下载错误;
+        清空错误(&下载错误);
+        bool 蓝奏成功 = pkg下载文件(蓝奏, 目标文件, NULL, 0, NULL,
+                                    &下载错误);
+        if (!蓝奏成功) {
+            fprintf(stderr, "lanzou smoke failed: %s\n",
+                    下载错误.消息[0] ? 下载错误.消息 : "-");
+        }
+        assert(蓝奏成功);
+        struct stat 信息;
+        assert(stat(目标文件, &信息) == 0 && 信息.st_size > 4096);
+        unlink(目标文件);
+        printf("lanzou smoke ok\n");
+    }
+
     printf("pkg test ok\n");
     return 0;
 }

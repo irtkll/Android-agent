@@ -45,6 +45,7 @@ Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `
 - Android 原生 UI：聊天、Markdown（表格/任务列表/代码块，表格可跨格选中复制）、运行轨迹、后台任务、感知、会话、设置。
 - 插件运行期启用/停用/卸载/重载；进程插件 SHA-256 校验 + `.verified/` 私有副本防 TOCTOU。
 - 工作区热切换、UI slot 热替换、字体热替换。
+- 内置安卓操作资料库（`skills/安卓操作手册.md` + 各品牌分册），随 APK 复制到全局技能目录，模型用 `skill_list` / `skill_read` 按需读取。
 
 ## 界面
 
@@ -107,13 +108,13 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 不把工具链打进 APK，设备侧工具只装一份，位置是 App 级共享目录（Android：`<filesDir>/toolchain`，桌面：`$XDG_DATA_HOME/androidagent/toolchain`），由 `tools.pkg` 管理：
 
 - `net_fetch`：HTTP(S) 下载、跟随重定向、SHA-256 校验、大小上限；也支持 `file://`/本地路径。
-- `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
-- 优先用 Termux/its-pointless 等已有预编译二进制，`repo.json` 的 `url` 默认放蓝奏云加速，`fallback` 放上游；只有找不到的才自己交叉编译。
-- 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。
-- 工具是动态 PIE（NDK/bionic）；Android 上用共享目录里的 `bin/<命令>` 包装脚本，内部执行 `/system/bin/linker64 <真实路径> "$@"`。Android 只禁止 App 对自身数据文件 `execve`，`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载；不需要 root、ADB 或修改 targetSdk。
-- 安装前强制校验 `sha256`，解包前拒绝绝对路径和 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
-- 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。
-- 首批工具包 busybox、CPython、TinyCC 的交叉编译和上传还没做；gcc/clang 依赖子进程，后续用 `execve` shim 或跳过。
+- `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox git python`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
+- 首批预编译包：busybox 1.38.0、git 2.56.1（HTTPS remote helper 可用）、CPython 3.14.10（stdlib + pip）。都来自 Termux aarch64 包并连同依赖闭包打成自包含 `.tar.gz`。
+- 默认索引（已写入插件 `repo_url`，`pkg -Sy` 即可）：`https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`；Gitee Release `toolchain-v1` 提供三个包的 fallback 直链。包的首选地址仍是蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），`pkg` 自动处理分享密码、`acw_sc__v2` 反爬和 `apifile2` 直链，遇到“网络异常”时自动回退 Gitee。
+- Android 上用 `LD_PRELOAD` 执行垫片（`platform/android/exec_shim.c`）接管工具链和 workspace 内的 `exec*`/`posix_spawn*`：ELF 交给 `/system/bin/linker64`，脚本按 shebang 解释，git helper、pip 子进程、编译产物和 venv 都能启动。不需要 root、ADB 或修改 targetSdk。
+- 安装前强制校验 `sha256`；解包前拒绝绝对路径、绝对链接和逃出包根的 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
+- 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)。
+- 编译器和 `make` 暂未打包；后续补 TCC 或 NDK 交叉编译。
 
 ## 文档
 

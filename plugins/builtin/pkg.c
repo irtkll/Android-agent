@@ -42,6 +42,7 @@ typedef struct 仓库项 {
     long long 大小;
     字符串列表 命令;
     字符串列表 依赖;
+    字符串列表 环境;
 } 仓库项;
 
 typedef struct 仓库表 {
@@ -64,12 +65,14 @@ typedef struct 已安装表 {
 typedef struct pkg状态 {
     char *仓库URL;
     char *根目录;
+    char *垫片路径;
 } pkg状态;
 
 typedef struct 安装选项 {
     bool 需要;
     bool 打印;
     bool 只下载;
+    const char *垫片;
 } 安装选项;
 
 typedef struct pkg选项 {
@@ -308,7 +311,8 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
         项->大小 = yyjson_is_int(大小) ? yyjson_get_sint(大小) : 0;
         if (!项->名称 || !项->版本 ||
             !读取字符串列表(yyjson_obj_get(对象, "bin"), &项->命令, 错误) ||
-            !读取字符串列表(yyjson_obj_get(对象, "deps"), &项->依赖, 错误)) {
+            !读取字符串列表(yyjson_obj_get(对象, "deps"), &项->依赖, 错误) ||
+            !读取字符串列表(yyjson_obj_get(对象, "env"), &项->环境, 错误)) {
             设置错误(错误, AG_ERR_NOMEM, "cannot load repo package");
             goto 结束;
         }
@@ -328,6 +332,7 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
             释放内存(项->描述);
             列表释放(&项->命令);
             列表释放(&项->依赖);
+            列表释放(&项->环境);
         }
         释放内存(表->项);
         memset(表, 0, sizeof(*表));
@@ -348,6 +353,7 @@ static void 释放仓库(仓库表 *表)
         释放内存(项->描述);
         列表释放(&项->命令);
         列表释放(&项->依赖);
+        列表释放(&项->环境);
     }
     释放内存(表->项);
     memset(表, 0, sizeof(*表));
@@ -630,7 +636,8 @@ static void 追加单引号值(ag_buf *缓冲, const char *值)
 }
 
 static bool 写包装脚本(const char *根, const char *包目录相对,
-                        const char *命令路径, ag_error *错误)
+                        const char *命令路径, const 字符串列表 *环境,
+                        const char *垫片, ag_error *错误)
 {
     if (!合法命令路径(命令路径)) {
         设置错误(错误, AG_ERR_INVALID, "invalid bin path: %s", 命令路径);
@@ -653,6 +660,12 @@ static bool 写包装脚本(const char *根, const char *包目录相对,
     int 包装长度 = snprintf(包装, sizeof(包装), "%s/bin/%s", 根, 基名);
     if (包装长度 < 0 || (size_t)包装长度 >= sizeof(包装)) {
         设置错误(错误, AG_ERR_LIMIT, "wrapper path too long");
+        return false;
+    }
+    char 包根[PATH_MAX];
+    int 包根长度 = snprintf(包根, sizeof(包根), "%s/%s", 根, 包目录相对);
+    if (包根长度 < 0 || (size_t)包根长度 >= sizeof(包根)) {
+        设置错误(错误, AG_ERR_LIMIT, "package path too long");
         return false;
     }
     char 路径值[PATH_MAX];
@@ -689,20 +702,77 @@ static bool 写包装脚本(const char *根, const char *包目录相对,
     追加单引号值(&内容, 主目录);
     缓冲追加字符串(&内容, "\nexport TMPDIR=");
     追加单引号值(&内容, 临时);
+    缓冲追加字符串(&内容, "\nexport PREFIX=");
+    追加单引号值(&内容, 包根);
     缓冲追加字符串(&内容, "\n");
+    for (size_t 索引 = 0; 环境 && 索引 < 环境->数量; 索引++) {
+        const char *项 = 环境->项[索引];
+        const char *等号 = strchr(项, '=');
+        if (!等号 || 等号 == 项) {
+            设置错误(错误, AG_ERR_INVALID, "invalid package env: %s", 项);
+            释放缓冲(&内容);
+            return false;
+        }
+        for (const char *字符 = 项; 字符 < 等号; 字符++) {
+            if (!(isalnum((unsigned char)*字符) || *字符 == '_')) {
+                设置错误(错误, AG_ERR_INVALID,
+                        "invalid package env name: %s", 项);
+                释放缓冲(&内容);
+                return false;
+            }
+        }
+        ag_buf 值;
+        初始化缓冲(&值);
+        for (const char *字符 = 等号 + 1; *字符;) {
+            if (strncmp(字符, "@{PREFIX}",
+                        sizeof("@{PREFIX}") - 1) == 0) {
+                缓冲追加字符串(&值, 包根);
+                字符 += sizeof("@{PREFIX}") - 1;
+            } else {
+                缓冲追加字符(&值, *字符);
+                字符++;
+            }
+        }
+        缓冲追加字符串(&内容, "export ");
+        缓冲追加(&内容, 项, (size_t)(等号 - 项));
+        缓冲追加字符(&内容, '=');
+        追加单引号值(&内容, 值.数据 ? 值.数据 : "");
+        缓冲追加字符(&内容, '\n');
+        释放缓冲(&值);
+    }
+    if (垫片 && *垫片) {
+        /* 子进程（make、编译器 driver、git helper）继承垫片；垫片接管
+         * 工具链根目录和 shell 当前工作区，系统命令仍走原来的 exec。 */
+        缓冲追加字符串(&内容, "export LD_PRELOAD=");
+        追加单引号值(&内容, 垫片);
+        缓冲追加字符串(&内容, "\nexport AG_EXEC_ROOT=");
+        追加单引号值(&内容, 根);
+        缓冲追加字符串(&内容, "\nexport AG_PACKAGE_PREFIX=");
+        追加单引号值(&内容, 包根);
+        缓冲追加字符(&内容, '\n');
+    }
 #if defined(__ANDROID__)
-    /* 动态 PIE 由系统 linker 加载；App 身份不能直接 exec 自己的数据。 */
-    const char *动态链接器 =
+    if (垫片 && *垫片) {
+        /* 包里的 bin 可能是 ELF，也可能是 pip 这样的脚本。让子 sh 带着
+         * 垫片启动，由垫片决定走 linker64 还是 shebang 解释器。 */
+        缓冲追加字符串(&内容,
+                        "exec /system/bin/sh -c 'exec \"$0\" \"$@\"' ");
+        追加单引号值(&内容, 工具);
+        缓冲追加字符串(&内容, " \"$@\"\n");
+    } else {
+        /* 动态 PIE 由系统 linker 加载；App 身份不能直接 exec 自己的数据。 */
+        const char *动态链接器 =
 #if defined(__LP64__)
-        "/system/bin/linker64";
+            "/system/bin/linker64";
 #else
-        "/system/bin/linker";
+            "/system/bin/linker";
 #endif
-    缓冲追加字符串(&内容, "exec ");
-    缓冲追加字符串(&内容, 动态链接器);
-    缓冲追加字符(&内容, ' ');
-    追加单引号值(&内容, 工具);
-    缓冲追加字符串(&内容, " \"$@\"\n");
+        缓冲追加字符串(&内容, "exec ");
+        缓冲追加字符串(&内容, 动态链接器);
+        缓冲追加字符(&内容, ' ');
+        追加单引号值(&内容, 工具);
+        缓冲追加字符串(&内容, " \"$@\"\n");
+    }
 #else
     缓冲追加字符串(&内容, "exec ");
     追加单引号值(&内容, 工具);
@@ -850,7 +920,8 @@ static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安�
     }
     bool 成功 = true;
     for (size_t 索引 = 0; 索引 < 命令.数量; 索引++) {
-        if (!写包装脚本(根, 包目录相对, 命令.项[索引], 错误)) {
+        if (!写包装脚本(根, 包目录相对, 命令.项[索引], &项->环境,
+                       选项->垫片, 错误)) {
             成功 = false;
             break;
         }
@@ -1066,13 +1137,21 @@ static bool 命令信息(const char *根, const char *源,
         }
         追加格式(输出, "\n");
     }
+    if (项->环境.数量) {
+        追加格式(输出, "Environment     :");
+        for (size_t 索引 = 0; 索引 < 项->环境.数量; 索引++) {
+            追加格式(输出, " %s", 项->环境.项[索引]);
+        }
+        追加格式(输出, "\n");
+    }
     释放仓库(&仓库);
     return true;
 }
 
 static bool 命令安装(const char *根, const char *源,
                       const ag_tool_exec *执行, const pkg选项 *选项,
-                      const char *已安装文件, ag_buf *输出, ag_error *错误)
+                      const char *垫片, const char *已安装文件,
+                      ag_buf *输出, ag_error *错误)
 {
     仓库表 仓库;
     if (!加载仓库(根, 源, 执行, &仓库, 输出, 错误)) {
@@ -1105,6 +1184,7 @@ static bool 命令安装(const char *根, const char *源,
                 .需要 = 选项->需要,
                 .打印 = 选项->打印,
                 .只下载 = 选项->只下载,
+                .垫片 = 垫片,
             };
             for (size_t 索引 = 0; 索引 < 顺序.数量; 索引++) {
                 仓库项 *项 = 查找仓库项(&仓库, 顺序.项[索引]);
@@ -1125,7 +1205,8 @@ static bool 命令安装(const char *根, const char *源,
 
 static bool 命令升级(const char *根, const char *源,
                       const ag_tool_exec *执行, const char *已安装文件,
-                      bool 打印, ag_buf *输出, ag_error *错误)
+                      const char *垫片, bool 打印, ag_buf *输出,
+                      ag_error *错误)
 {
     仓库表 仓库;
     if (!加载仓库(根, 源, 执行, &仓库, 输出, 错误)) {
@@ -1136,7 +1217,8 @@ static bool 命令升级(const char *根, const char *源,
         释放仓库(&仓库);
         return false;
     }
-    安装选项 选项值 = {.需要 = true, .打印 = 打印, .只下载 = false};
+    安装选项 选项值 = {.需要 = true, .打印 = 打印, .只下载 = false,
+                       .垫片 = 垫片};
     bool 成功 = true;
     for (size_t 索引 = 0; 索引 < 已安装.数量; 索引++) {
         已安装项 *现有 = &已安装.项[索引];
@@ -1572,8 +1654,8 @@ static bool 运行包命令(const char *参数文本, pkg状态 *状态,
                 goto 结束;
             }
         }
-        成功 = 命令升级(根, 源, 执行, 已安装文件, 选项.打印, 输出,
-                        错误);
+        成功 = 命令升级(根, 源, 执行, 已安装文件, 状态->垫片路径,
+                        选项.打印, 输出, 错误);
     } else if (选项.安装 && 选项.同步 && 选项.操作数.数量 == 0) {
         if (!同步仓库(根, 源, 执行, 输出, 错误)) {
             goto 结束;
@@ -1589,7 +1671,8 @@ static bool 运行包命令(const char *参数文本, pkg状态 *状态,
             设置错误(错误, AG_ERR_INVALID, "-S needs package names");
             goto 结束;
         }
-        成功 = 命令安装(根, 源, 执行, &选项, 已安装文件, 输出, 错误);
+        成功 = 命令安装(根, 源, 执行, &选项, 状态->垫片路径, 已安装文件,
+                        输出, 错误);
     } else if (选项.同步) {
         成功 = 命令同步(根, 源, 执行, 输出, 错误);
     } else {
@@ -1750,6 +1833,7 @@ static void 销毁状态(void *用户)
     if (状态) {
         释放内存(状态->仓库URL);
         释放内存(状态->根目录);
+        释放内存(状态->垫片路径);
         释放内存(状态);
     }
 }
@@ -1757,6 +1841,7 @@ static void 销毁状态(void *用户)
 static int pkg插件应用(ag_context 上下文, const char *配置JSON,
                         ag_error *错误)
 {
+    应用工具链环境(配置JSON);
     pkg状态 *状态 = 分配清零内存(1, sizeof(pkg状态));
     if (!状态) {
         return AG_ERR_NOMEM;
@@ -1772,6 +1857,10 @@ static int pkg插件应用(ag_context 上下文, const char *配置JSON,
             yyjson_val *根目录 = yyjson_obj_get(根, "root");
             if (yyjson_is_str(根目录)) {
                 状态->根目录 = 复制文本(yyjson_get_str(根目录));
+            }
+            yyjson_val *垫片 = yyjson_obj_get(根, "shim");
+            if (yyjson_is_str(垫片)) {
+                状态->垫片路径 = 复制文本(yyjson_get_str(垫片));
             }
             yyjson_doc_free(文档);
         }
@@ -1808,7 +1897,8 @@ const ag_plugin_v2 ag_plugin_pkg = {
     .配置模式JSON =
         "{\"type\":\"object\",\"properties\":{"
         "\"repo_url\":{\"type\":\"string\"},"
-        "\"root\":{\"type\":\"string\"}"
+        "\"root\":{\"type\":\"string\"},"
+        "\"shim\":{\"type\":\"string\"}"
         "},\"additionalProperties\":true}",
     .依赖 = 工作区依赖,
     .应用 = pkg插件应用,

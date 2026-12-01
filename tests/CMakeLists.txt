@@ -281,6 +281,7 @@ add_agent_unit_test(agent_test_pkg test_pkg.c
     ${AGENT_ROOT}/plugins/builtin/pkg_net.c
     ${AGENT_ROOT}/plugins/builtin/runtime.c)
 target_compile_definitions(agent_test_pkg PRIVATE AGENT_PKG_TEST)
+target_link_libraries(agent_test_pkg PRIVATE z)
 add_agent_unit_test(agent_test_config test_config_current.c)
 # agent.react 完整回合 characterization test：假宿主上下文 + 假 provider/
 # session/工具，固定文本、工具、用量和会话消息的当前行为。

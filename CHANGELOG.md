@@ -1,5 +1,24 @@
 # 变更清单（2026-11-06）
 
+## 安卓操作资料库（2026-12-02）
+
+- 新增模型可读的安卓操作知识库：`skills/安卓操作手册.md` 作为入口（识别 ROM/导航方式、通用动作表、设置搜索关键词、安全边界），`skills/安卓操作/` 下 12 个分册覆盖通用手势、Android 10→17 版本差异、小米 HyperOS 4/MIUI、OPPO ColorOS 17/realme UI 7、vivo OriginOS 7/iQOO、荣耀 MagicOS 11、三星 One UI 9、一加 OxygenOS 16/Pixel Android 17/Nothing OS 5/Moto/Sony/ASUS/HMD、华为 EMUI 16/HarmonyOS 7（含纯血 NEXT 差异）、魅族 Flyme 12/中兴/联想/传音等、平板/折叠屏/多任务、设置检索与自动化排障。
+- `skills` 插件支持配置全局技能目录（`global`）：`skill_list` 合并工作区与全局目录，`skill_read` 优先工作区同名文件；Android 清单配置 `<filesDir>/skills`。
+- APK 构建用 Gradle `syncSkills` 任务把仓库 `skills/` 打进 assets；`AgentBridge` 启动时递归复制到 `<filesDir>/skills`，跨工作区可用，且不覆盖工作区用户技能。
+- 真机验证：`skill_list` 列出全局技能，`skill_read` 可读取 `安卓操作/03-小米-HyperOS-MIUI.md` 等子路径。
+
+## 设备端工具链可用性（2026-12-02）
+
+- 新增 Android 执行垫片 `platform/android/exec_shim.c`（`libagent_execshim.so`）：App 启动时复制到稳定的 `<filesDir>/execshim/`，`tools.shell`/`jobs`/`tools.pkg` runner 通过 `LD_PRELOAD` 加载。垫片拦截 `execve/execv/execvp/execvpe/execl*/posix_spawn*`，把工具链根目录和当前 workspace 内的 ELF 交给 `/system/bin/linker64`、`#!` 脚本交给系统 sh；Termux 绝对前缀 shebang 映射到当前包根，`/usr/bin/env` 按 PATH 解析。子进程继承垫片，因此 `make`、编译器 driver、git helper、pip 子进程、venv 和编译产物都能启动。
+- 包装脚本改为先起一个带垫片的子 sh 再 exec 目标，修复 `pip` 等脚本被当成 ELF 交给 linker64 的 `bad ELF magic`；ELF 走 linker64 前先把相对路径（`./a.out`）归一化为绝对路径，避免 linker 直接报 `expected absolute path`。
+- App 级工具链新增预编译自包含包：busybox 1.38.0、git 2.56.1、CPython 3.14.10（stdlib + pip）；由 Termux aarch64 `.deb` 连依赖闭包合并、重写绝对符号链接、去掉 man/doc，生成 `repo.json` 和 `.tar.gz`。真机验证：`python3` 的 ssl/sqlite3/ctypes/curses、`pip install six`、`git init/commit/log`、`git ls-remote https://...` 全部可用；workspace 内的 ELF 也可直接执行。
+- 解包安全检查支持包内 `..` 符号链接：按词法解析链接目标，只有逃出包根才拒绝；绝对路径和绝对链接目标仍拒绝。
+- `repo.json` 的 `env` 支持 `@{PREFIX}` 安装期替换（`PYTHONHOME`、`GIT_EXEC_PATH`、`GIT_TEMPLATE_DIR`、`LD_LIBRARY_PATH` 等）；包装脚本统一导出 `PREFIX/PATH/HOME/TMPDIR` 和垫片变量。
+- `tools.shell`/`jobs`/`tools.pkg` 的插件配置新增 `root`/`shim`，runner 以空环境启动时由插件自行建立工具链环境；`shell_run` 的子 sh 还会注入当前 `AG_EXEC_WORKSPACE`。
+- 蓝奏云镜像已上线：busybox/git/python 和索引上传到文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），索引为 `repo.json.txt`（蓝奏云不允许 `.json`）。`pkg` 新增分享页解析：`acw_sc__v2` 反爬 Cookie、`isngis`/文件 ID、`apifile2.woozooo.com/ajaxfile.php` 换直链、fragment `#pwd=` 密码、HTTP gzip 解压；分享 URL 可直接作为 `repo_url` 或包 `url`。高频下载时蓝奏云可能返回“网络异常”验证页，此时明确报错，稍后重试或使用 `fallback`。
+- 公共索引：`https://wwbqu.lanzoum.com/i7osD4i2af6b#pwd=7gv0`；Android/桌面插件清单默认已配置。x86_64 包和编译器（TCC/GCC）留待后续。
+- Gitee 备用源上线：公开仓库 `https://gitee.com/eeeeei/androidagent-toolchain`（Release `toolchain-v1` 含三个包），默认索引改为 Gitee raw `repo.json`，包 `url` 仍首选蓝奏云、`fallback` 指向 Gitee Release。Gitee 对低安全评级账号禁止发布公开内容，已由用户开启 TOTP 2FA 后完成转公开。
+
 ## 设备端工具链（2026-12-01）
 
 - 新增 `tools.pkg` 插件，提供 `net_fetch` 和 yay/pacman 风格的 `pkg`：`-Sy`、`-Ss`、`-Si`、`-S`、`-Sw`、`-Syu`、`-Q`、`-Qi`、`-Ql`、`-R`、`-Sc`，支持 `--repo`、`--needed`、`--print`、`--downloadonly`。
@@ -8,7 +27,7 @@
 - 新增 `agent_test_pkg`：覆盖仓库同步、搜索、信息、打印、安装（SHA-256 + 解包 + 包装脚本）、查询、卸载、清理和 `net_fetch` 本地路径。
 - `net_fetch` 支持 HTTP(S)、重定向、大小上限、SHA-256，并额外支持 `file://`/本地路径。
 - 优先复用 Termux/its-pointless 等已有预编译原生二进制；`repo.json` 的 `url` 默认放蓝奏云加速地址，`fallback`/`mirror` 放上游；`pkg` 下载失败会自动回退，两者校验同一个 SHA-256。
-- 蓝奏云分享页解析和首批工具包尚未完成；GCC 先按 Termux 预编译包做兼容性验证，busybox/CPython 随后。
+- 蓝奏云分享页解析当时尚未完成；busybox/CPython/git 预编译包随后在 2026-12-02 完成，GCC 仍推迟。
 - 宿主 x86_64 的 `sha256_x86_64.S` 给中文符号加引号（clang 的集成汇编器不接受未加引号的 UTF-8 标识符），Android x86_64 继续由 NDK clang 直接汇编，不再依赖宿主 gcc（修复在 `Universal-Plugin-Host` 仓库）。
 
 ## 聊天 Markdown 渲染（2026-12-01）

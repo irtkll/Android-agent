@@ -1330,7 +1330,14 @@ static int 读取响应(http_conn *连接, const ag_http_sink *接收器, ag_err
             goto 已完成;
         }
         if (状态 >= 300 && 状态 < 400) {
-            /* 不跟随重定向；把 3xx 明确报给调用方，避免把登录页当正文。 */
+            /* 不跟随重定向；把 3xx 明确报给调用方，避免把登录页当正文。
+             * 仍触发状态回调，让 pkg 这类调用方可以读取 Location 自行跟随。 */
+            if (状态输出) {
+                *状态输出 = 状态;
+            }
+            if (接收器 && 接收器->状态回调) {
+                接收器->状态回调(接收器->用户, 状态);
+            }
             设置错误(错误, AGENT_ERR_HTTP,
                      "HTTP %d redirect is not supported", 状态);
             结果 = AGENT_ERR_HTTP;
@@ -1513,10 +1520,31 @@ int 执行HTTP请求(const ag_http_request *请求, const ag_http_sink *接收�
     }
     ag_buf 请求缓冲;
     初始化缓冲(&请求缓冲);
+    bool 自带UA = false;
+    for (size_t 索引 = 0; 索引 < 请求->头数量; 索引++) {
+        const char *名称 = 请求->头名称 ? 请求->头名称[索引] : NULL;
+        if (!名称 || strlen(名称) != strlen("User-Agent")) {
+            continue;
+        }
+        bool 相同 = true;
+        for (size_t 字符 = 0; 字符 < strlen("User-Agent"); 字符++) {
+            if (tolower((unsigned char)名称[字符]) !=
+                tolower((unsigned char)"User-Agent"[字符])) {
+                相同 = false;
+                break;
+            }
+        }
+        if (相同) {
+            自带UA = true;
+            break;
+        }
+    }
     if (!缓冲追加格式(&请求缓冲, "%s %s HTTP/1.1\r\n", 请求->方法, 地址.路径) ||
         !缓冲追加格式(&请求缓冲, "Host: %s%s%s\r\n", 主机头,
                        默认端口 ? "" : ":", 默认端口 ? "" : 地址.端口) ||
-        !缓冲追加格式(&请求缓冲, "User-Agent: %s\r\n", AG_HTTP_USER_AGENT) ||
+        (!自带UA &&
+         !缓冲追加格式(&请求缓冲, "User-Agent: %s\r\n",
+                       AG_HTTP_USER_AGENT)) ||
         !缓冲追加格式(&请求缓冲, "Connection: close\r\n")) {
         设置错误(错误, AG_ERR_NOMEM, "out of memory");
         释放缓冲(&请求缓冲);

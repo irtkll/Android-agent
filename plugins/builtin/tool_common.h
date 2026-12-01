@@ -11,9 +11,57 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <limits.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
+
+/* 插件 runner 由宿主以空环境启动；shell/jobs 等需要为子进程准备工具链
+ * 环境。root/shim 由 App 注入，桌面配置没有这两个键时保持原样。 */
+static inline void 应用工具链环境(const char *配置JSON)
+{
+    if (!配置JSON || !*配置JSON) {
+        return;
+    }
+    yyjson_doc *文档 = yyjson_read(配置JSON, strlen(配置JSON), 0);
+    if (!文档) {
+        return;
+    }
+    yyjson_val *根值 = yyjson_obj_get(yyjson_doc_get_root(文档), "root");
+    yyjson_val *垫片值 = yyjson_obj_get(yyjson_doc_get_root(文档), "shim");
+    const char *根 = yyjson_is_str(根值) ? yyjson_get_str(根值) : NULL;
+    const char *垫片 = yyjson_is_str(垫片值) ? yyjson_get_str(垫片值) : NULL;
+    if (根 && *根) {
+        char 路径[PATH_MAX];
+        char 主目录[PATH_MAX];
+        char 临时[PATH_MAX];
+#if defined(__ANDROID__)
+        int 长度 = snprintf(路径, sizeof(路径),
+                            "%s/bin:/system/bin:/system/xbin", 根);
+        int 主长度 = snprintf(主目录, sizeof(主目录), "%s/home", 根);
+        int 临长度 = snprintf(临时, sizeof(临时), "%s/tmp", 根);
+#else
+        int 长度 = snprintf(路径, sizeof(路径),
+                            "%s/bin:/usr/local/bin:/usr/bin:/bin", 根);
+        int 主长度 = snprintf(主目录, sizeof(主目录), "%s/home", 根);
+        int 临长度 = snprintf(临时, sizeof(临时), "%s/tmp", 根);
+#endif
+        if (长度 > 0 && (size_t)长度 < sizeof(路径)) {
+            setenv("PATH", 路径, 1);
+        }
+        if (主长度 > 0 && (size_t)主长度 < sizeof(主目录)) {
+            setenv("HOME", 主目录, 1);
+        }
+        if (临长度 > 0 && (size_t)临长度 < sizeof(临时)) {
+            setenv("TMPDIR", 临时, 1);
+        }
+        setenv("AG_EXEC_ROOT", 根, 1);
+    }
+    if (垫片 && *垫片) {
+        setenv("LD_PRELOAD", 垫片, 1);
+    }
+    yyjson_doc_free(文档);
+}
 
 static inline yyjson_doc *解析参数文档(const char *JSON, ag_error *错误)
 {

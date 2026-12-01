@@ -38,6 +38,8 @@ public final class AgentBridge {
         if (context == null || filesDir == null) {
             return;
         }
+        copyExecShim(context, filesDir);
+        copySkills(context, filesDir);
         File target = new File(filesDir, "plugins.json");
         try (java.io.InputStream in =
                      context.getAssets().open("agent.plugins.json")) {
@@ -47,13 +49,95 @@ public final class AgentBridge {
             while ((count = in.read(chunk)) > 0) {
                 buffer.write(chunk, 0, count);
             }
+            String nativeDir = context.getApplicationInfo().nativeLibraryDir;
             String text = buffer.toString(StandardCharsets.UTF_8.name())
-                    .replace("@{FILES_DIR}", filesDir);
+                    .replace("@{FILES_DIR}", filesDir)
+                    .replace("@{NATIVE_LIB_DIR}",
+                             nativeDir != null ? nativeDir : "");
             try (FileOutputStream out = new FileOutputStream(target)) {
                 out.write(text.getBytes(StandardCharsets.UTF_8));
             }
         } catch (IOException error) {
             Log.e("AgentBridge", "cannot copy plugin manifest", error);
+        }
+    }
+
+    /** 把 APK asset 里的全局技能复制到 <filesDir>/skills。工作区 skills/
+     *  同名文件优先，因此每次启动覆盖全局副本是安全的。 */
+    private static void copySkills(Context context, String filesDir) {
+        try {
+            copyAssetTree(context.getAssets(), "skills",
+                    new File(filesDir, "skills"));
+        } catch (IOException error) {
+            Log.e("AgentBridge", "cannot copy global skills", error);
+        }
+    }
+
+    private static void copyAssetTree(android.content.res.AssetManager assets,
+                                      String path, File target)
+            throws IOException {
+        String[] children = assets.list(path);
+        if (children == null || children.length == 0) {
+            File parent = target.getParentFile();
+            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+                throw new IOException("cannot create " + parent);
+            }
+            try (java.io.InputStream in = assets.open(path);
+                 FileOutputStream out = new FileOutputStream(target)) {
+                byte[] chunk = new byte[8192];
+                int count;
+                while ((count = in.read(chunk)) > 0) {
+                    out.write(chunk, 0, count);
+                }
+            }
+            return;
+        }
+        if (!target.isDirectory() && !target.mkdirs() && !target.isDirectory()) {
+            throw new IOException("cannot create " + target);
+        }
+        for (String child : children) {
+            copyAssetTree(assets, path + "/" + child,
+                    new File(target, child));
+        }
+    }
+
+    /** 把执行垫片复制到稳定的私有路径。APK 更新后 nativeLibraryDir 会变，
+     *  工具链包装脚本里写死的 LD_PRELOAD 不能指向 /data/app/...。 */
+    private static void copyExecShim(Context context, String filesDir) {
+        File source = new File(context.getApplicationInfo().nativeLibraryDir,
+                "libagent_execshim.so");
+        File directory = new File(filesDir, "execshim");
+        File target = new File(directory, "libagent_execshim.so");
+        if (!source.isFile()) {
+            return;
+        }
+        if (target.isFile() && target.length() == source.length()) {
+            return;
+        }
+        if (!directory.isDirectory() && !directory.mkdirs()) {
+            Log.e("AgentBridge", "cannot create execshim directory");
+            return;
+        }
+        File temp = new File(directory, "libagent_execshim.so.tmp");
+        try (java.io.InputStream in = new java.io.FileInputStream(source);
+             FileOutputStream out = new FileOutputStream(temp)) {
+            byte[] chunk = new byte[8192];
+            int count;
+            while ((count = in.read(chunk)) > 0) {
+                out.write(chunk, 0, count);
+            }
+        } catch (IOException error) {
+            temp.delete();
+            Log.e("AgentBridge", "cannot copy exec shim", error);
+            return;
+        }
+        if (!temp.renameTo(target)) {
+            temp.delete();
+            Log.e("AgentBridge", "cannot replace exec shim");
+            return;
+        }
+        if (!target.setExecutable(true, true)) {
+            Log.w("AgentBridge", "cannot chmod exec shim");
         }
     }
 

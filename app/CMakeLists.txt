@@ -90,6 +90,24 @@ set_target_properties(agent_host_exec PROPERTIES
 )
 
 
+# 工具链执行垫片：LD_PRELOAD 到 pkg 安装的命令进程，把 App 数据目录里的
+# ELF 交给 linker64、脚本交给系统 sh，并让子进程继承同样的规则。
+add_library(agent_execshim SHARED
+    ${AGENT_ROOT}/platform/android/exec_shim.c
+)
+target_compile_options(agent_execshim PRIVATE
+    -Wall -Wextra -Wno-unused-parameter -fno-stack-protector
+)
+target_link_libraries(agent_execshim PRIVATE
+    ${CMAKE_DL_LIBS}
+)
+target_link_options(agent_execshim PRIVATE -Wl,--gc-sections)
+set_target_properties(agent_execshim PROPERTIES
+    PREFIX "lib"
+    OUTPUT_NAME "agent_execshim"
+    POSITION_INDEPENDENT_CODE ON
+)
+
 add_library(agentnative SHARED
     ${AGENT_ROOT}/platform/android/agent_jni.c
 )

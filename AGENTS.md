@@ -41,7 +41,7 @@
 | 设备感知 | `device.sense`（触摸/键鼠/输入/窗口/通知/屏幕事件 + `device_activity` + 动态提示段） |
 | 设备权限 | `device.access`（无障碍/通知/root/ADB/后台状态聚合、打开授权设置；`device.input` 由 `tools.device` 提供 ADB/root 原始输入） |
 | 命令 | `command.core` / `checkpoints` |
-| Skill / MCP | `skills` / `mcp`（每工作区+会话服务器，`runtime-tools` 接口） |
+| Skill / MCP | `skills`（工作区 + 全局 `<filesDir>/skills`，仓库 `skills/` 随 APK 打包） / `mcp`（每工作区+会话服务器，`runtime-tools` 接口） |
 | 可观测性 | `observe`（按工作区 watcher；Linux fanotify+PID，回退 inotify） |
 | Android UI | `frontend.android` 聚合宿主插件，内部 17 个 UI 组件：theme/shell/chat/composer/usage/sessions/trace/jobs/sense/attachment_preview/permission/ask_user/settings + provider/plugins/workspace/device 4 个设置分组 |
 

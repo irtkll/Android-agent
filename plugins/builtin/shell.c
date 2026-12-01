@@ -230,6 +230,8 @@ static int 运行Shell(shell_state *外壳状态, const char *参数, ag_tool_ou
         setpgid(0, 0);
         if (工作区) {
             chdir(工作区);
+            /* 让执行垫片也接管 workspace 里的编译产物和 venv。 */
+            setenv("AG_EXEC_WORKSPACE", 工作区, 1);
         }
         dup2(标准输出[1], STDOUT_FILENO);
         dup2(标准错误[1], STDERR_FILENO);
@@ -500,7 +502,7 @@ static void Shell卸载(void *用户)
 static int Shell插件应用(ag_context 上下文, const char *配置JSON,
                           ag_error *错误)
 {
-    (void)配置JSON;
+    应用工具链环境(配置JSON);
     shell_state *状态 = 分配清零内存(1, sizeof(*状态));
     if (!状态) {
         设置错误(错误, AG_ERR_NOMEM, "out of memory");

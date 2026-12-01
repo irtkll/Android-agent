@@ -361,6 +361,7 @@ static int 启动任务(void *状态, const char *工作区, const char *命令,
             if (chdir(工作区) != 0) {
                 /* 命令仍会执行；错误会写入日志。 */
             }
+            setenv("AG_EXEC_WORKSPACE", 工作区, 1);
             关闭继承描述符();
             execl(Shell路径(), "sh", 脚本, (char *)NULL);
             _exit(127);
@@ -911,7 +912,7 @@ static const ag_tool_spec 任务工具表[] = {
 static int 任务插件应用(ag_context 上下文, const char *配置JSON,
                          ag_error *错误)
 {
-    (void)配置JSON;
+    应用工具链环境(配置JSON);
     int 结果码 = 添加上下文接口(上下文, "jobs", &任务操作, 错误);
     if (结果码 != AG_OK) {
         return 结果码;
