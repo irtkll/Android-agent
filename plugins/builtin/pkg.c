@@ -62,6 +62,7 @@ typedef struct 已安装表 {
 
 typedef struct pkg状态 {
     char *仓库URL;
+    char *根目录;
 } pkg状态;
 
 typedef struct 安装选项 {
@@ -535,18 +536,46 @@ static bool 移除已安装(已安装表 *表, const char *名称)
     return false;
 }
 
-static bool 取根目录(const ag_tool_exec *执行, char 根[PATH_MAX],
-                      ag_error *错误)
+static bool 取根目录(pkg状态 *状态, const ag_tool_exec *执行,
+                      char 根[PATH_MAX], ag_error *错误)
 {
-    const char *工作区 = 运行时工作区或插件(执行->插件上下文);
-    if (!工作区 || !*工作区) {
-        设置错误(错误, AG_ERR_UNSUPPORTED, "workspace is unavailable");
+    if (状态 && 状态->根目录 && *状态->根目录) {
+        int 长度 = snprintf(根, PATH_MAX, "%s", 状态->根目录);
+        if (长度 < 0 || 长度 >= PATH_MAX) {
+            设置错误(错误, AG_ERR_LIMIT, "toolchain path too long");
+            return false;
+        }
+    } else {
+#if defined(__ANDROID__)
+        设置错误(错误, AG_ERR_INVALID,
+                "tools.pkg root is not configured; the Android app should pass "
+                "config.root = <filesDir>/toolchain");
         return false;
-    }
-    int 长度 = snprintf(根, PATH_MAX, "%s/.agent/toolchain", 工作区);
-    if (长度 < 0 || 长度 >= PATH_MAX) {
-        设置错误(错误, AG_ERR_LIMIT, "toolchain path too long");
-        return false;
+#else
+        const char *基础 = getenv("XDG_DATA_HOME");
+        char 回退[PATH_MAX];
+        if (!基础 || !*基础) {
+            const char *主目录 = getenv("HOME");
+            if (!主目录 || !*主目录) {
+                设置错误(错误, AG_ERR_INVALID,
+                        "cannot determine toolchain root; set HOME or "
+                        "XDG_DATA_HOME");
+                return false;
+            }
+            int 长度 = snprintf(回退, sizeof(回退), "%s/.local/share",
+                                主目录);
+            if (长度 < 0 || (size_t)长度 >= sizeof(回退)) {
+                设置错误(错误, AG_ERR_LIMIT, "toolchain path too long");
+                return false;
+            }
+            基础 = 回退;
+        }
+        int 长度 = snprintf(根, PATH_MAX, "%s/androidagent/toolchain", 基础);
+        if (长度 < 0 || 长度 >= PATH_MAX) {
+            设置错误(错误, AG_ERR_LIMIT, "toolchain path too long");
+            return false;
+        }
+#endif
     }
     static const char *子目录[] = {"pkg", "bin", "cache", "home", "tmp"};
     if (!创建目录(根, 错误)) {
@@ -1470,7 +1499,7 @@ static bool 运行包命令(const char *参数文本, pkg状态 *状态,
         goto 结束;
     }
     char 根[PATH_MAX];
-    if (!取根目录(执行, 根, 错误)) {
+    if (!取根目录(状态, 执行, 根, 错误)) {
         goto 结束;
     }
     const char *源 = 选项.仓库源 ? 选项.仓库源 : 状态->仓库URL;
@@ -1697,6 +1726,7 @@ static void 销毁状态(void *用户)
     pkg状态 *状态 = (pkg状态 *)用户;
     if (状态) {
         释放内存(状态->仓库URL);
+        释放内存(状态->根目录);
         释放内存(状态);
     }
 }
@@ -1715,6 +1745,10 @@ static int pkg插件应用(ag_context 上下文, const char *配置JSON,
             yyjson_val *仓库 = yyjson_obj_get(根, "repo_url");
             if (yyjson_is_str(仓库)) {
                 状态->仓库URL = 复制文本(yyjson_get_str(仓库));
+            }
+            yyjson_val *根目录 = yyjson_obj_get(根, "root");
+            if (yyjson_is_str(根目录)) {
+                状态->根目录 = 复制文本(yyjson_get_str(根目录));
             }
             yyjson_doc_free(文档);
         }
@@ -1750,7 +1784,8 @@ const ag_plugin_v2 ag_plugin_pkg = {
     .描述 = "On-demand toolchain downloads and yay-style package manager.",
     .配置模式JSON =
         "{\"type\":\"object\",\"properties\":{"
-        "\"repo_url\":{\"type\":\"string\"}"
+        "\"repo_url\":{\"type\":\"string\"},"
+        "\"root\":{\"type\":\"string\"}"
         "},\"additionalProperties\":true}",
     .依赖 = 工作区依赖,
     .应用 = pkg插件应用,

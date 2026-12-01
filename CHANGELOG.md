@@ -3,7 +3,7 @@
 ## 设备端工具链（2026-12-01）
 
 - 新增 `tools.pkg` 插件，提供 `net_fetch` 和 yay/pacman 风格的 `pkg`：`-Sy`、`-Ss`、`-Si`、`-S`、`-Sw`、`-Syu`、`-Q`、`-Qi`、`-Ql`、`-R`、`-Sc`，支持 `--repo`、`--needed`、`--print`、`--downloadonly`。
-- 工具装到 `<workspace>/.agent/toolchain`；安装前强制校验 SHA-256，`tar.gz` 解包前用 `tar -tzf` 拒绝绝对路径和 `..`，按 `arch` 过滤 ABI。
+- 工具只装一份：Android 用 App 级共享目录 `<filesDir>/toolchain`（插件配置 `root` 注入），桌面用 `$XDG_DATA_HOME/androidagent/toolchain`，不再每个工作区重复安装；安装前强制校验 SHA-256，`tar.gz` 解包前用 `tar -tzf` 拒绝绝对路径和 `..`，按 `arch` 过滤 ABI。
 - Android 上的 `bin/<命令>` 是包装脚本，内部 `/system/bin/linker64 <真实路径> "$@"`：不 exec App 数据文件、不改 targetSdk、不需要 root/ADB；桌面/Linux 直接 exec。
 - 新增 `agent_test_pkg`：覆盖仓库同步、搜索、信息、打印、安装（SHA-256 + 解包 + 包装脚本）、查询、卸载、清理和 `net_fetch` 本地路径。
 - `net_fetch` 支持 HTTP(S)、重定向、大小上限、SHA-256，并额外支持 `file://`/本地路径。

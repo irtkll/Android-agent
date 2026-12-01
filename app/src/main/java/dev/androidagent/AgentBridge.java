@@ -3,9 +3,11 @@ package dev.androidagent;
 import android.content.Context;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 public final class AgentBridge {
     public interface Listener {
@@ -28,7 +30,9 @@ public final class AgentBridge {
         appContext = context.getApplicationContext();
     }
 
-    /** 把 APK 内的单一插件清单复制到 filesDir，宿主不再硬编码插件列表。 */
+    /** 把 APK 内的单一插件清单复制到 filesDir，宿主不再硬编码插件列表。
+     *  @{FILES_DIR} 换成 App 私有 files 目录，让 tools.pkg 使用全局
+     *  toolchain 而不是每个工作区一份。 */
     public static void copyPluginManifest(String filesDir) {
         Context context = appContext;
         if (context == null || filesDir == null) {
@@ -36,12 +40,17 @@ public final class AgentBridge {
         }
         File target = new File(filesDir, "plugins.json");
         try (java.io.InputStream in =
-                     context.getAssets().open("agent.plugins.json");
-             FileOutputStream out = new FileOutputStream(target)) {
-            byte[] buffer = new byte[8192];
+                     context.getAssets().open("agent.plugins.json")) {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
             int count;
-            while ((count = in.read(buffer)) > 0) {
-                out.write(buffer, 0, count);
+            while ((count = in.read(chunk)) > 0) {
+                buffer.write(chunk, 0, count);
+            }
+            String text = buffer.toString(StandardCharsets.UTF_8.name())
+                    .replace("@{FILES_DIR}", filesDir);
+            try (FileOutputStream out = new FileOutputStream(target)) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
             }
         } catch (IOException error) {
             Log.e("AgentBridge", "cannot copy plugin manifest", error);

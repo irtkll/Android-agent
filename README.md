@@ -104,11 +104,11 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 
 ## 设备端工具链
 
-不把工具链打进 APK，设备侧工具按需下载到 `<workspace>/.agent/toolchain`，由 `tools.pkg` 管理：
+不把工具链打进 APK，设备侧工具只装一份，位置是 App 级共享目录（Android：`<filesDir>/toolchain`，桌面：`$XDG_DATA_HOME/androidagent/toolchain`），由 `tools.pkg` 管理：
 
 - `net_fetch`：HTTP(S) 下载、跟随重定向、SHA-256 校验、大小上限；也支持 `file://`/本地路径。
 - `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
-- 工具是动态 PIE（NDK/bionic）；Android 上用 `.agent/toolchain/bin/<命令>` 包装脚本，内部执行 `/system/bin/linker64 <真实路径> "$@"`。Android 只禁止 App 对自身数据文件 `execve`，`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载；不需要 root、ADB 或修改 targetSdk。
+- 工具是动态 PIE（NDK/bionic）；Android 上用共享目录里的 `bin/<命令>` 包装脚本，内部执行 `/system/bin/linker64 <真实路径> "$@"`。Android 只禁止 App 对自身数据文件 `execve`，`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载；不需要 root、ADB 或修改 targetSdk。
 - 安装前强制校验 `sha256`，解包前拒绝绝对路径和 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
 - 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。
 - 首批工具包 busybox、CPython、TinyCC 的交叉编译和上传还没做；gcc/clang 依赖子进程，后续用 `execve` shim 或跳过。

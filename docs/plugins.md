@@ -582,10 +582,10 @@ int 添加上下文观察器(ag_context 上下文, const char *标识,
 - `net_fetch`：HTTPS/HTTP 下载（跟随重定向）到工作区，支持 `sha256` 校验和 `max_bytes` 上限；也接受 `file://` 或本地路径。
 - `pkg`：yay/pacman 风格的按需工具链管理，参数放 `args`，例如 `-Sy --repo <url>`、`-Ss python`、`-Si python`、`-S busybox`、`-Q`、`-Ql busybox`、`-R busybox`、`-Syu`、`-Sc`。
 
-安装根目录是 `<workspace>/.agent/toolchain`：
+安装根目录是 App 级共享目录，不再每个工作区一份：Android 由 App 在插件配置里注入 `root = <filesDir>/toolchain`；桌面回退 `$XDG_DATA_HOME/androidagent/toolchain` 或 `$HOME/.local/share/androidagent/toolchain`。
 
 ```text
-.agent/toolchain/
+<root>/
 ├── repo.json          # 仓库索引
 ├── repo.url           # 最近一次同步源
 ├── installed.json     # 已安装清单
@@ -597,7 +597,7 @@ int 添加上下文观察器(ag_context 上下文, const char *标识,
 包装脚本在 Android 上通过系统 linker 启动动态 PIE：
 
 ```sh
-sh .agent/toolchain/bin/python3 script.py
+sh /data/user/0/dev.androidagent/files/toolchain/bin/python3 script.py
 # 包装内部执行 /system/bin/linker64 <真实路径> "$@"
 ```
 

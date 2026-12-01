@@ -35,6 +35,9 @@ static bool 运行(const char *参数, const char *工作区, ag_buf *输出)
     }
     pkg状态 状态;
     memset(&状态, 0, sizeof(状态));
+    char 根目录[PATH_MAX];
+    snprintf(根目录, sizeof(根目录), "%s/.agent/toolchain", 工作区);
+    状态.根目录 = 根目录;
     ag_tool_exec 执行;
     memset(&执行, 0, sizeof(执行));
     bool 成功 = 运行包命令(参数, &状态, &执行, 输出, &错误);
