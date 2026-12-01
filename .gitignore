@@ -33,6 +33,8 @@ __pycache__/
 
 # 运行/调试残留
 .agent/
+# 个人会话归档，只留在本地
+会话归档/
 *.log
 *.pid
 agent-test-*/
