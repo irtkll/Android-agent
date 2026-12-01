@@ -1,0 +1,60 @@
+# 构建产物
+build/
+build-*/
+dist/
+out/
+app/build/
+app/.cxx/
+.cxx/
+.gradle/
+.gradle-home/
+local.properties
+
+# 本地工具链
+.toolchains/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# 生成文件
+platform/android/uiauto/classes/
+platform/android/uiauto/dex/
+platform/android/uiauto/device-uiauto.jar
+__pycache__/
+*.pyc
+*.pyo
+*.class
+*.o
+*.obj
+*.a
+*.so
+*.dex
+
+# 运行/调试残留
+.agent/
+*.log
+*.pid
+agent-test-*/
+test-observe-*
+.zcode/
+.DS_Store
+.idea/
+*.iml
+.kotlin/
+captures/
+*.hprof
+.vscode/
+.fleet/
+*.swp
+*.tmp
+
+# 截图：只保留文档里的
+*.png
+!docs/screenshots/*.png
+!app/src/main/res/**/*.png
+
+# 未使用的第三方归档
+third_party/src/
+third_party/ninja-src/
+third_party/SDL3.tar.gz

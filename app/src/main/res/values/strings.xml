@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Android Agent</string>
+    <string name="device_accessibility_description">允许 AndroidAgent 读取当前屏幕界面、点击、滑动、输入文字和截屏，用于代替手动操作手机。该服务不采集账号密码，也不会后台上传屏幕内容。</string>
+</resources>

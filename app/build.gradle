@@ -1,0 +1,101 @@
+plugins {
+    id 'com.android.application'
+}
+
+/* 默认只打手机用的 arm64；模拟器显式 -Pabis=x86_64。 */
+def 目标ABI = (project.findProperty('abis') ?: 'arm64-v8a')
+        .toString().split(',')
+
+android {
+    namespace = 'dev.androidagent'
+    compileSdk = 35
+    ndkVersion = '30.0.16248370'
+    ndkPath = rootProject.file('.toolchains/android-ndk-r30').absolutePath
+
+    signingConfigs {
+        projectDebug {
+            storeFile rootProject.file('.toolchains/debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+
+    defaultConfig {
+        applicationId = 'dev.androidagent'
+        /* 新宿主用 posix_spawn 启动插件 runner，bionic 从 API 28 提供。 */
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 65
+        versionName = '0.5.2'
+
+        ndk {
+            abiFilters(*目标ABI)
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DAGENT_ANDROID=ON', '-DANDROID_STL=c++_static',
+                          "-DAGENT_BUILD_ID=${versionCode}"
+                cFlags '-std=c23', '-Wall', '-Wextra', '-Wno-unused-parameter'
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            signingConfig signingConfigs.projectDebug
+            externalNativeBuild {
+                cmake {
+                    arguments '-DCMAKE_BUILD_TYPE=Debug'
+                }
+            }
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            signingConfig signingConfigs.projectDebug
+            proguardFiles getDefaultProguardFile(
+                    'proguard-android-optimize.txt'),
+                    'proguard-rules.pro'
+            externalNativeBuild {
+                cmake {
+                    arguments '-DCMAKE_BUILD_TYPE=Release'
+                }
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file('CMakeLists.txt')
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'io.noties.markwon:core:4.6.2'
+    implementation 'io.noties.markwon:ext-tables:4.6.2'
+    implementation 'io.noties.markwon:ext-strikethrough:4.6.2'
+    implementation 'io.noties.markwon:ext-tasklist:4.6.2'
+    implementation 'io.noties.markwon:linkify:4.6.2'
+}

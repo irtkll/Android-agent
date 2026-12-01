@@ -1,0 +1,585 @@
+package dev.androidagent;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.ContentObserver;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Locale;
+
+/**
+ * 进程级 Agent 回调宿主。
+ *
+ * Activity 只是可替换的 UI；root 模式下宿主和这个对象在 App UI 进程被杀后
+ * 仍然属于 root 宿主进程，重新打开 App 时重新 attach 即可。
+ */
+public final class AgentRuntimeHost implements AgentBridge.Listener {
+    private static final String PREFS = "agent_background";
+    private static final String KEY_MODE = "mode";
+    private static final String KEY_AUTO_APPROVE = "auto_approve";
+    private static final String KEY_ENABLED = "enabled";
+    private static final String KEY_DEVICE_ENABLED = "device_enabled";
+    private static final String KEY_SENSE_ENABLED = "sense_enabled";
+    public static final String DEVICE_ACCESSIBILITY = "accessibility";
+    public static final String DEVICE_CLASSIC = "adb-classic";
+    public static final String DEVICE_WIRELESS = "adb-wireless";
+    public static final String DEVICE_ROOT = "root";
+    private static final AgentRuntimeHost INSTANCE = new AgentRuntimeHost();
+    private static ContentObserver 无线调试观察者;
+    private static AdbNsdDiscovery nsd发现;
+    private static volatile long 上次无线刷新;
+    private static volatile Boolean 上次感知插件状态;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final StringBuilder 最近回复 = new StringBuilder();
+    private volatile NativeAgentActivity ui;
+    private volatile Context appContext;
+    private volatile boolean uiVisible;
+    private boolean pumping;
+    private boolean autoApprove;
+
+    private final Runnable pump = new Runnable() {
+        @Override
+        public void run() {
+            if (!AgentBridge.nativeInitialized()) {
+                pumping = false;
+                return;
+            }
+            AgentBridge.nativePump();
+            int delay = ui == null ? 100 : 8;
+            main.postDelayed(this, delay);
+        }
+    };
+
+    private AgentRuntimeHost() {
+    }
+
+    public static AgentRuntimeHost get() {
+        return INSTANCE;
+    }
+
+    /** 总开关只属于应用功能；宿主启动时把 device.sense 插件状态同步到偏好。 */
+    private static void 同步感知插件状态(Context context) {
+        final boolean 目标 = senseEnabled(context);
+        if (目标 && senseCategory(context, "audio", false)) {
+            AudioSense.启动(context);
+        } else {
+            AudioSense.停止();
+        }
+        if (上次感知插件状态 != null && 上次感知插件状态 == 目标) {
+            return;
+        }
+        上次感知插件状态 = 目标;
+        new Thread(() -> {
+            for (int 尝试 = 0; 尝试 < 3; 尝试++) {
+                String 结果 = AgentBridge.nativePluginSetEnabledResult(
+                        "device.sense", 目标);
+                if (结果 != null && 结果.contains("\"ok\":true")) {
+                    return;
+                }
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException 中断) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            Log.w("AgentRuntimeHost", "sync device.sense failed enabled=" + 目标);
+        }, "sense-plugin-sync").start();
+    }
+
+    public static synchronized boolean ensureStarted(Context context) {
+        if (context == null) {
+            return false;
+        }
+        INSTANCE.appContext = context.getApplicationContext();
+        INSTANCE.autoApprove = preferences(context).getBoolean(
+                KEY_AUTO_APPROVE, false);
+        准备界面助手(context);
+        AgentBridge.setContext(context);
+        DeviceSense.ensureStarted(context);
+        AgentBridge.copyPluginManifest(
+                context.getFilesDir().getAbsolutePath());
+        if (AgentBridge.nativeInitialized()) {
+            INSTANCE.startPump();
+            同步感知插件状态(context);
+            监听无线调试(context);
+            尝试开启无线调试(context);
+            开始Nsd发现(context);
+            return true;
+        }
+        String mode = preferences(context).getString(KEY_MODE, "normal");
+        boolean root = "root".equals(mode);
+        boolean 成功 = AgentBridge.nativeInit(
+                context.getFilesDir().getAbsolutePath(), INSTANCE, root);
+        if (成功) {
+            INSTANCE.startPump();
+            同步感知插件状态(context);
+            监听无线调试(context);
+            尝试开启无线调试(context);
+            开始Nsd发现(context);
+        } else {
+            Log.e("AgentRuntimeHost", "nativeInit failed mode=" + mode);
+        }
+        return 成功;
+    }
+
+    /** ADB 助手以 shell 身份运行。debug 版由 shell 用 run-as 读私有目录；
+     * release 版 run-as 不可用，因此同时复制到外部私有目录，shell 可直接
+     * 从 /sdcard/Android/data/<包名>/files 复制。 */
+    private static void 准备界面助手(Context context) {
+        File 内部 = new File(context.getFilesDir(), "aa-uiauto.jar");
+        复制助手资源(context, 内部);
+        File 外部目录 = context.getExternalFilesDir(null);
+        if (外部目录 != null) {
+            复制助手资源(context, new File(外部目录, "aa-uiauto.jar"));
+        }
+    }
+
+    private static void 复制助手资源(Context context, File 目标) {
+        try (InputStream 输入 = context.getAssets().open("aa-uiauto.jar");
+             OutputStream 输出 = new FileOutputStream(目标)) {
+            byte[] 缓冲 = new byte[8192];
+            int 长度;
+            while ((长度 = 输入.read(缓冲)) > 0) {
+                输出.write(缓冲, 0, 长度);
+            }
+        } catch (Throwable 错误) {
+            Log.w("AgentRuntimeHost", "uiauto asset copy failed: " + 目标,
+                    错误);
+        }
+    }
+
+    /** 无线调试关闭再打开后 adbd 的 TLS 端口会变化；监听系统设置，
+     * 自动用 mDNS 重新发现端口并重连。 */
+    private static synchronized void 监听无线调试(Context context) {
+        if (无线调试观察者 != null) {
+            return;
+        }
+        Context 应用 = context.getApplicationContext();
+        Handler 主线程 = new Handler(应用.getMainLooper());
+        无线调试观察者 = new ContentObserver(主线程) {
+            @Override
+            public void onChange(boolean 自己修改) {
+                if (自己修改) {
+                    return;
+                }
+                主线程.post(() -> new Thread(() ->
+                        刷新无线端口(应用), "adb-wifi-port").start());
+            }
+        };
+        应用.getContentResolver().registerContentObserver(
+                Settings.Global.getUriFor("adb_wifi_enabled"),
+                false, 无线调试观察者);
+    }
+
+    private static void 刷新无线端口(Context context) {
+        long 现在 = System.currentTimeMillis();
+        if (现在 - 上次无线刷新 < 2000) {
+            return;
+        }
+        上次无线刷新 = 现在;
+        try {
+            Thread.sleep(1800);
+        } catch (InterruptedException ignored) {
+        }
+        int 开启 = 0;
+        try {
+            开启 = Settings.Global.getInt(context.getContentResolver(),
+                    "adb_wifi_enabled", 0);
+        } catch (Throwable ignored) {
+        }
+        String 模式 = deviceMode(context);
+        if (!deviceEnabled(context)) {
+            return;
+        }
+        if (开启 != 1) {
+            if (是无线模式(模式)) {
+                AgentBridge.nativeDeviceTool("device_adb_config",
+                        "{\"action\":\"offline\"}");
+            }
+            return;
+        }
+        if (!是无线模式(模式)) {
+            return;
+        }
+        String 结果 = null;
+        for (int 尝试 = 0; 尝试 < 2; 尝试++) {
+            结果 = AgentBridge.nativeDeviceTool("device_adb_config",
+                    "{\"action\":\"discover\"}");
+            if (结果 != null && 结果.contains("\"status\":0")) {
+                break;
+            }
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        if (结果 == null || !结果.contains("\"status\":0")) {
+            /* 自写 mDNS 在部分 ROM 上不可用；用标准 NsdManager 再发现一次。 */
+            开始Nsd发现(context);
+            return;
+        }
+        AgentBridge.nativeDeviceTool("device_backend",
+                "{\"mode\":\"adb\"}");
+    }
+
+    /** Shizuku 同款：有 WRITE_SECURE_SETTINGS 时直接打开无线调试，
+     * 然后由 NsdManager 自动发现端口并连接。返回 null 表示已开启或无需处理。 */
+    public static String 尝试开启无线调试(Context context) {
+        return 尝试开启无线调试(context, false);
+    }
+
+    /** 配对流程不要求总开关已经打开：用户点开无线调试就是为了先完成配对。 */
+    public static String 尝试开启无线调试ForPairing(Context context) {
+        return 尝试开启无线调试(context, true);
+    }
+
+    private static String 尝试开启无线调试(Context context, boolean 配对流程) {
+        if (context == null) {
+            return "缺少应用上下文";
+        }
+        if (Build.VERSION.SDK_INT < 30) {
+            return "系统版本低于 Android 11，不支持无线调试";
+        }
+        if (!是无线模式(deviceMode(context)) ||
+                (!配对流程 && !deviceEnabled(context))) {
+            return null;
+        }
+        if (无线调试开启(context)) {
+            return null;
+        }
+        if (context.checkSelfPermission(
+                android.Manifest.permission.WRITE_SECURE_SETTINGS) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            Log.i("AgentRuntimeHost",
+                    "wireless debugging is off; grant WRITE_SECURE_SETTINGS " +
+                    "via adb/Shizuku to auto-enable");
+            return "缺少 WRITE_SECURE_SETTINGS，无法自动开启无线调试";
+        }
+        try {
+            android.content.ContentResolver cr =
+                    context.getContentResolver();
+            Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
+            Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1);
+            Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L);
+            Log.i("AgentRuntimeHost", "auto-enabled wireless debugging");
+        } catch (Throwable 错误) {
+            Log.w("AgentRuntimeHost", "enable wireless debugging failed", 错误);
+            return "开启无线调试失败：" + 错误.getMessage();
+        }
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            开始Nsd发现(context);
+        }, 1500);
+        return null;
+    }
+
+    private static boolean 无线调试开启(Context context) {
+        try {
+            return Settings.Global.getInt(context.getContentResolver(),
+                    "adb_wifi_enabled", 0) == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Shizuku 同款 NsdManager 发现；找到端口后写入插件并重连。 */
+    private static synchronized void 开始Nsd发现(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 30 ||
+                !是无线模式(deviceMode(context)) ||
+                !deviceEnabled(context) ||
+                !无线调试开启(context)) {
+            return;
+        }
+        if (nsd发现 == null) {
+            nsd发现 = new AdbNsdDiscovery(context);
+        }
+        Context 应用 = context.getApplicationContext();
+        nsd发现.开始(应用, 端口 -> new Thread(() -> {
+            if (!AgentBridge.nativeInitialized() ||
+                    !deviceEnabled(应用) ||
+                    !是无线模式(deviceMode(应用))) {
+                return;
+            }
+            String 设置 = AgentBridge.nativeDeviceTool(
+                    "device_adb_config",
+                    "{\"action\":\"set_port\",\"port\":" +
+                            端口 + "}");
+            if (设置 == null || !设置.contains("\"status\":0")) {
+                Log.w("AgentRuntimeHost",
+                        "nsd set_port failed: " + 设置);
+                return;
+            }
+            String 切换 = AgentBridge.nativeDeviceTool(
+                    "device_backend", "{\"mode\":\"adb\"}");
+            Log.i("AgentRuntimeHost", "nsd port " + 端口 +
+                    " apply=" + 切换);
+        }, "adb-nsd-port").start());
+    }
+
+    public static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static String mode(Context context) {
+        String 值 = preferences(context).getString(KEY_MODE, "normal");
+        return "root".equals(值) ? "root" : "normal";
+    }
+
+    public static boolean autoApprove(Context context) {
+        return preferences(context).getBoolean(KEY_AUTO_APPROVE, false);
+    }
+
+    public static boolean backgroundEnabled(Context context) {
+        return preferences(context).getBoolean(KEY_ENABLED, false);
+    }
+
+    public static String deviceMode(Context context) {
+        String 值 = preferences(context).getString("device_mode",
+                DEVICE_ACCESSIBILITY);
+        if (DEVICE_CLASSIC.equals(值) || DEVICE_WIRELESS.equals(值) ||
+                DEVICE_ROOT.equals(值) || DEVICE_ACCESSIBILITY.equals(值)) {
+            return 值;
+        }
+        return DEVICE_ACCESSIBILITY;
+    }
+
+    public static boolean 是ADB模式(String 模式) {
+        return DEVICE_CLASSIC.equals(模式) || DEVICE_WIRELESS.equals(模式);
+    }
+
+    public static boolean 是无线模式(String 模式) {
+        return DEVICE_WIRELESS.equals(模式);
+    }
+
+    /** 设备控制总开关，默认关闭。 */
+    public static boolean deviceEnabled(Context context) {
+        return preferences(context).getBoolean(KEY_DEVICE_ENABLED, false);
+    }
+
+    public static void setDeviceEnabled(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean(KEY_DEVICE_ENABLED, enabled)
+                .apply();
+    }
+
+    public static void setBackgroundEnabled(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
+    }
+
+    /** 设备感知总开关，默认关闭；插件状态在宿主启动时同步。 */
+    public static boolean senseEnabled(Context context) {
+        return preferences(context).getBoolean(KEY_SENSE_ENABLED, false);
+    }
+
+    public static void setSenseEnabled(Context context, boolean enabled) {
+        preferences(context).edit().putBoolean(KEY_SENSE_ENABLED, enabled)
+                .apply();
+    }
+
+    /** 单个感知类别的开关，默认开启；由 device.sense 的采集器读取。 */
+    public static boolean senseCategory(Context context, String 类别,
+                                        boolean 默认值) {
+        return preferences(context).getBoolean("sense_" + 类别, 默认值);
+    }
+
+    public static void setSenseCategory(Context context, String 类别,
+                                        boolean 开启) {
+        preferences(context).edit().putBoolean("sense_" + 类别, 开启)
+                .apply();
+    }
+
+    /** 模式前提：普通模式必须有通知权限；Root 模式需要 Root 授权。 */
+    public static boolean backgroundPrerequisiteMet(Context context) {
+        String mode = mode(context);
+        if ("root".equals(mode)) {
+            return RootCheck.available();
+        }
+        return notificationGranted(context);
+    }
+
+    public static boolean notificationGranted(Context context) {
+        if (Build.VERSION.SDK_INT < 33) {
+            return true;
+        }
+        return context.checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** host.pid 是实际进程；root 进程可能被 /proc hidepid 隐藏，用 kill(pid,0) 判断。 */
+    public static boolean hostAlive(Context context) {
+        java.io.File PID = new java.io.File(context.getFilesDir(), "host.pid");
+        try (java.io.BufferedReader 读取 = new java.io.BufferedReader(
+                new java.io.FileReader(PID))) {
+            long 值 = Long.parseLong(读取.readLine().trim());
+            return 值 > 1 && AgentBridge.nativePidAlive(值);
+        } catch (Throwable ignored) {
+            return AgentBridge.nativeInitialized();
+        }
+    }
+
+    public Context applicationContext() {
+        return appContext;
+    }
+
+    public static boolean backgroundPluginEnabled() {
+        try {
+            String json = AgentBridge.nativePlugins();
+            if (json == null) {
+                return false;
+            }
+            JSONObject 根 = new JSONObject(json);
+            org.json.JSONArray 插件 = 根.optJSONArray("plugins");
+            if (插件 == null) {
+                return false;
+            }
+            for (int 索引 = 0; 索引 < 插件.length(); 索引++) {
+                JSONObject 项 = 插件.optJSONObject(索引);
+                if (项 != null && "runtime.background".equals(
+                        项.optString("id", ""))) {
+                    return 项.optBoolean("enabled", false);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    public void attach(NativeAgentActivity activity) {
+        ui = activity;
+        if (activity != null) {
+            appContext = activity.getApplicationContext();
+            autoApprove = preferences(activity).getBoolean(
+                    KEY_AUTO_APPROVE, false);
+        }
+        startPump();
+    }
+
+    public void detach(NativeAgentActivity activity) {
+        if (ui == activity) {
+            ui = null;
+            uiVisible = false;
+        }
+    }
+
+    public void setUiVisible(boolean visible) {
+        uiVisible = visible;
+    }
+
+    public boolean isUiVisible() {
+        return uiVisible;
+    }
+
+    public void reloadAutoApprove() {
+        Context context = appContext;
+        if (context != null) {
+            autoApprove = preferences(context).getBoolean(
+                    KEY_AUTO_APPROVE, false);
+        }
+    }
+
+    private void startPump() {
+        if (!pumping) {
+            pumping = true;
+            main.removeCallbacks(pump);
+            main.post(pump);
+        }
+    }
+
+    @Override
+    public void onEvent(String json) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> onEvent(json));
+            return;
+        }
+        final NativeAgentActivity activity = ui;
+        final boolean 活动可用 = activity != null && !activity.isDestroyed();
+        try {
+            JSONObject 事件 = new JSONObject(json);
+            String 类型 = 事件.optString("type", "");
+            synchronized (最近回复) {
+                if ("turn_start".equals(类型)) {
+                    最近回复.setLength(0);
+                } else if ("text".equals(类型)) {
+                    if (最近回复.length() < 2000) {
+                        最近回复.append(事件.optString("text", ""));
+                    }
+                } else if ("done".equals(类型)) {
+                    int 状态 = 事件.optInt("status", 0);
+                    String 错误 = 事件.optString("error", "");
+                    boolean 取消 = 状态 == -7 ||
+                            错误.toLowerCase(Locale.ROOT).contains("cancel");
+                    boolean 当前会话 = !活动可用 ||
+                            activity.是否当前会话(
+                                    事件.optString("session", ""));
+                    boolean 前台 = uiVisible && 活动可用 && 当前会话;
+                    if (!取消 && !前台 && appContext != null) {
+                        String 详情 = !错误.isEmpty()
+                                ? 错误 : 最近回复.toString();
+                        AgentNotifications.回合结束(appContext, 状态 != 0,
+                                详情);
+                    }
+                    最近回复.setLength(0);
+                }
+            }
+        } catch (Throwable ignored) {
+            synchronized (最近回复) {
+                最近回复.setLength(0);
+            }
+        }
+        if (!活动可用) {
+            return;
+        }
+        activity.onEvent(json);
+    }
+
+    @Override
+    public String onPermission(String sessionId, String tool, String args) {
+        NativeAgentActivity activity = ui;
+        if (activity != null && !activity.isDestroyed()) {
+            return activity.onPermission(sessionId, tool, args);
+        }
+        if (autoApprove) {
+            return permission(true, "root 后台自动授权");
+        }
+        return permission(false,
+                "Agent 在后台运行，无法弹出授权；请打开 App 后重试");
+    }
+
+    @Override
+    public String onAskUser(String sessionId, String question,
+                            String placeholder, String optionsJson,
+                            boolean multiple) {
+        NativeAgentActivity activity = ui;
+        if (activity != null && !activity.isDestroyed()) {
+            return activity.onAskUser(sessionId, question, placeholder,
+                    optionsJson, multiple);
+        }
+        return null;
+    }
+
+    private static String permission(boolean allow, String message) {
+        try {
+            JSONObject 结果 = new JSONObject();
+            结果.put("allow", allow);
+            结果.put("message", message == null ? "" : message);
+            return 结果.toString();
+        } catch (Exception ignored) {
+            return allow
+                    ? "{\"allow\":true,\"message\":\"\"}"
+                    : "{\"allow\":false,\"message\":\"\"}";
+        }
+    }
+}

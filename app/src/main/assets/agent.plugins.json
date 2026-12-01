@@ -1,0 +1,23 @@
+{
+  "plugins": [
+    {"id": "agent.core", "path": "libagent_plugin_core.so",
+     "config": {"path": "."}},
+    {"id": "frontend.android", "path": "libagent_plugin_frontend_android.so",
+     "config": {}},
+    {"id": "tools.fs", "path": "libagent_plugin_tools_fs.so"},
+    {"id": "tools.time", "path": "libagent_plugin_tools_time.so"},
+    {"id": "tools.ask_user", "path": "libagent_plugin_tools_ask_user.so"},
+    {"id": "tools.shell", "path": "libagent_plugin_tools_shell.so"},
+    {"id": "tools.device", "path": "libagent_plugin_tools_device.so",
+     "config": {"backend": "auto"}},
+    {"id": "device.sense", "path": "libagent_plugin_sense.so"},
+    {"id": "device.access", "path": "libagent_plugin_access.so"},
+    {"id": "jobs", "path": "libagent_plugin_jobs.so"},
+    {"id": "skills", "path": "libagent_plugin_skills.so"},
+    {"id": "mcp", "path": "libagent_plugin_mcp.so"},
+    {"id": "observe", "path": "libagent_plugin_observe.so"},
+    {"id": "runtime.background",
+     "path": "libagent_plugin_runtime_background.so",
+     "config": {"mode": "user"}}
+  ]
+}
