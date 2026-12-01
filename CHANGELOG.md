@@ -8,7 +8,7 @@
 - 新增 `agent_test_pkg`：覆盖仓库同步、搜索、信息、打印、安装（SHA-256 + 解包 + 包装脚本）、查询、卸载、清理和 `net_fetch` 本地路径。
 - `net_fetch` 支持 HTTP(S)、重定向、大小上限、SHA-256，并额外支持 `file://`/本地路径。
 - 蓝奏云分享页解析和首批 busybox/CPython/TinyCC 工具包尚未完成；gcc/clang 需要子进程 shim，暂不纳入。
-- 宿主 x86_64 的 `sha256_x86_64.S` 改用宿主 gcc 预汇编，修复 NDK clang 不接受 UTF-8 汇编符号导致 Android x86_64 构建失败的问题（修复在 `Universal-Plugin-Host` 仓库）。
+- 宿主 x86_64 的 `sha256_x86_64.S` 给中文符号加引号（clang 的集成汇编器不接受未加引号的 UTF-8 标识符），Android x86_64 继续由 NDK clang 直接汇编，不再依赖宿主 gcc（修复在 `Universal-Plugin-Host` 仓库）。
 
 ## 聊天 Markdown 渲染（2026-12-01）
 
