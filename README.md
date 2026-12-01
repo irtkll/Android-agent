@@ -108,6 +108,8 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 
 - `net_fetch`：HTTP(S) 下载、跟随重定向、SHA-256 校验、大小上限；也支持 `file://`/本地路径。
 - `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
+- 优先用 Termux/its-pointless 等已有预编译二进制，`repo.json` 的 `url` 默认放蓝奏云加速，`fallback` 放上游；只有找不到的才自己交叉编译。
+- 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。
 - 工具是动态 PIE（NDK/bionic）；Android 上用共享目录里的 `bin/<命令>` 包装脚本，内部执行 `/system/bin/linker64 <真实路径> "$@"`。Android 只禁止 App 对自身数据文件 `execve`，`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载；不需要 root、ADB 或修改 targetSdk。
 - 安装前强制校验 `sha256`，解包前拒绝绝对路径和 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
 - 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。

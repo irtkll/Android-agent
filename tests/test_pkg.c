@@ -96,7 +96,8 @@ int main(void)
     assert(仓库 != NULL);
     fprintf(仓库,
             "{\"packages\":[{\"name\":\"hello\",\"version\":\"1.0\","
-            "\"arch\":\"any\",\"url\":\"file://%s\",\"sha256\":\"%s\","
+            "\"arch\":\"any\",\"url\":\"file:///nonexistent/pkg.tar.gz\","
+            "\"fallback\":\"file://%s\",\"sha256\":\"%s\","
             "\"bin\":[\"bin/hello\"],\"deps\":[],"
             "\"description\":\"test package\"}]}",
             归档, 摘要);

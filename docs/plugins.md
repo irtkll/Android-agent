@@ -612,7 +612,8 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
       "name": "busybox",
       "version": "1.36.1",
       "arch": "arm64-v8a",
-      "url": "https://example.com/busybox-1.36.1-arm64.tar.gz",
+      "url": "https://你的蓝奏云镜像/busybox-1.36.1-arm64.tar.gz",
+      "fallback": "https://packages.termux.dev/.../busybox_1.36.1_aarch64.deb",
       "sha256": "…",
       "size": 1234567,
       "bin": ["bin/busybox"],
@@ -624,11 +625,12 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
 ```
 
 - 包归档是 `.tar.gz`，内容以包根为基准（如 `bin/busybox`）。
+- 下载顺序：`url` 是默认地址，建议放蓝奏云镜像；失败后再试 `fallback`（或兼容字段 `mirror`）里的上游 Termux/its-pointless 地址。两者都校验同一个 `sha256`。
 - 安装前强制校验 `sha256`；解包前用 `tar -tzf` 拒绝绝对路径和 `..`。
 - `arch` 为空/`any` 或等于当前 ABI 才安装；当前支持 `arm64-v8a`、`x86_64`、`armeabi-v7a`、`x86`。
 - 插件配置可写 `{"repo_url":"…"}`，省掉每次 `--repo`。
 - 蓝奏云分享页解析尚未实现；目前用直链/静态托管，`file://` 和本地路径可用于离线测试。
-- 工具需要我们自己交叉编译成动态 PIE（NDK/bionic）；gcc/clang 的 driver 会 spawn `cc1`/`as`/`ld`，后续需要 `execve` shim，TCC 不需要。
+- 优先使用 Termux/its-pointless 等已经编译好的原生 Android 二进制，重新打包成 `.tar.gz` 后上传蓝奏云；只有找不到的才自己交叉编译。gcc/clang 的 driver 会 spawn `cc1`/`as`/`ld`，需要 `execve` shim；TCC 不需要。
 - 单元测试：`agent_test_pkg` 覆盖同步、搜索、信息、打印、安装（SHA-256 + tar.gz + 包装脚本）、查询、卸载和清理。
 
 ## tools.device（手机控制）

@@ -36,6 +36,7 @@ typedef struct 仓库项 {
     char *版本;
     char *架构;
     char *地址;
+    char *备用源;
     char *摘要;
     char *描述;
     long long 大小;
@@ -292,11 +293,16 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
         项->版本 = 复制文本(yyjson_get_str(版本));
         yyjson_val *架构 = yyjson_obj_get(对象, "arch");
         yyjson_val *地址 = yyjson_obj_get(对象, "url");
+        yyjson_val *备用 = yyjson_obj_get(对象, "fallback");
+        if (!yyjson_is_str(备用)) {
+            备用 = yyjson_obj_get(对象, "mirror");
+        }
         yyjson_val *摘要 = yyjson_obj_get(对象, "sha256");
         yyjson_val *描述 = yyjson_obj_get(对象, "description");
         yyjson_val *大小 = yyjson_obj_get(对象, "size");
         项->架构 = yyjson_is_str(架构) ? 复制文本(yyjson_get_str(架构)) : NULL;
         项->地址 = yyjson_is_str(地址) ? 复制文本(yyjson_get_str(地址)) : NULL;
+        项->备用源 = yyjson_is_str(备用) ? 复制文本(yyjson_get_str(备用)) : NULL;
         项->摘要 = yyjson_is_str(摘要) ? 复制文本(yyjson_get_str(摘要)) : NULL;
         项->描述 = yyjson_is_str(描述) ? 复制文本(yyjson_get_str(描述)) : NULL;
         项->大小 = yyjson_is_int(大小) ? yyjson_get_sint(大小) : 0;
@@ -317,6 +323,7 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
             释放内存(项->版本);
             释放内存(项->架构);
             释放内存(项->地址);
+            释放内存(项->备用源);
             释放内存(项->摘要);
             释放内存(项->描述);
             列表释放(&项->命令);
@@ -794,7 +801,20 @@ static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安�
     if (!创建目录(缓存目录, 错误)) {
         return false;
     }
-    if (!pkg下载文件(项->地址, 归档, 项->摘要, 0, 执行, 错误)) {
+    ag_error 下载错误;
+    清空错误(&下载错误);
+    bool 下载成功 = pkg下载文件(项->地址, 归档, 项->摘要, 0, 执行,
+                                 &下载错误);
+    if (!下载成功 && 项->备用源 && *项->备用源) {
+        追加格式(输出, "  primary download failed, trying fallback\n");
+        清空错误(&下载错误);
+        下载成功 = pkg下载文件(项->备用源, 归档, 项->摘要, 0, 执行,
+                                 &下载错误);
+    }
+    if (!下载成功) {
+        if (错误) {
+            *错误 = 下载错误;
+        }
         return false;
     }
     if (选项->只下载) {
@@ -1025,6 +1045,9 @@ static bool 命令信息(const char *根, const char *源,
     }
     if (项->地址) {
         追加格式(输出, "URL             : %s\n", 项->地址);
+    }
+    if (项->备用源) {
+        追加格式(输出, "Fallback        : %s\n", 项->备用源);
     }
     if (项->摘要) {
         追加格式(输出, "SHA-256         : %s\n", 项->摘要);

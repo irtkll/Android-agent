@@ -7,7 +7,8 @@
 - Android 上的 `bin/<命令>` 是包装脚本，内部 `/system/bin/linker64 <真实路径> "$@"`：不 exec App 数据文件、不改 targetSdk、不需要 root/ADB；桌面/Linux 直接 exec。
 - 新增 `agent_test_pkg`：覆盖仓库同步、搜索、信息、打印、安装（SHA-256 + 解包 + 包装脚本）、查询、卸载、清理和 `net_fetch` 本地路径。
 - `net_fetch` 支持 HTTP(S)、重定向、大小上限、SHA-256，并额外支持 `file://`/本地路径。
-- 蓝奏云分享页解析和首批 busybox/CPython/TinyCC 工具包尚未完成；gcc/clang 需要子进程 shim，暂不纳入。
+- 优先复用 Termux/its-pointless 等已有预编译原生二进制；`repo.json` 的 `url` 默认放蓝奏云加速地址，`fallback`/`mirror` 放上游；`pkg` 下载失败会自动回退，两者校验同一个 SHA-256。
+- 蓝奏云分享页解析和首批工具包尚未完成；GCC 先按 Termux 预编译包做兼容性验证，busybox/CPython 随后。
 - 宿主 x86_64 的 `sha256_x86_64.S` 给中文符号加引号（clang 的集成汇编器不接受未加引号的 UTF-8 标识符），Android x86_64 继续由 NDK clang 直接汇编，不再依赖宿主 gcc（修复在 `Universal-Plugin-Host` 仓库）。
 
 ## 聊天 Markdown 渲染（2026-12-01）
