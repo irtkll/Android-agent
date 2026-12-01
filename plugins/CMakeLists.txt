@@ -199,6 +199,11 @@ add_agent_plugin(agent_plugin_tools_device builtin/device.c ag_plugin_device "to
     builtin/adb_client.c builtin/adb_key.c builtin/adb_tls.c builtin/adb_pairing.c
     DEPS workspace agent.domain agent.config
     OPTIONAL_DEPS frontend.android)
+add_agent_plugin(agent_plugin_tools_pkg builtin/pkg.c ag_plugin_pkg "tools.pkg"
+    NAME "Package manager"
+    DESCRIPTION "On-demand toolchain downloads, SHA-256 verification, and yay-style pkg commands."
+    builtin/pkg_net.c
+    DEPS workspace agent.domain agent.config)
 
 # ADB UiAutomation 助手的最后一条部署兜底：run-as 和外部私有目录都不可读
 # 时，用内嵌 base64 通过 shell 写 /data/local/tmp。头文件由构建生成，
@@ -257,7 +262,7 @@ add_agent_plugin(agent_plugin_access builtin/access.c ag_plugin_access "device.a
 foreach(plugin_target
         agent_plugin_tools_fs agent_plugin_tools_time
         agent_plugin_tools_ask_user agent_plugin_tools_shell
-        agent_plugin_tools_device
+        agent_plugin_tools_device agent_plugin_tools_pkg
         agent_plugin_runtime_background
         agent_plugin_jobs agent_plugin_skills agent_plugin_mcp
         agent_plugin_observe agent_plugin_sense agent_plugin_access)

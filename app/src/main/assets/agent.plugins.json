@@ -10,6 +10,7 @@
     {"id": "tools.shell", "path": "libagent_plugin_tools_shell.so"},
     {"id": "tools.device", "path": "libagent_plugin_tools_device.so",
      "config": {"backend": "auto"}},
+    {"id": "tools.pkg", "path": "libagent_plugin_tools_pkg.so"},
     {"id": "device.sense", "path": "libagent_plugin_sense.so"},
     {"id": "device.access", "path": "libagent_plugin_access.so"},
     {"id": "jobs", "path": "libagent_plugin_jobs.so"},

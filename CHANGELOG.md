@@ -1,5 +1,15 @@
 # 变更清单（2026-11-06）
 
+## 设备端工具链（2026-12-01）
+
+- 新增 `tools.pkg` 插件，提供 `net_fetch` 和 yay/pacman 风格的 `pkg`：`-Sy`、`-Ss`、`-Si`、`-S`、`-Sw`、`-Syu`、`-Q`、`-Qi`、`-Ql`、`-R`、`-Sc`，支持 `--repo`、`--needed`、`--print`、`--downloadonly`。
+- 工具装到 `<workspace>/.agent/toolchain`；安装前强制校验 SHA-256，`tar.gz` 解包前用 `tar -tzf` 拒绝绝对路径和 `..`，按 `arch` 过滤 ABI。
+- Android 上的 `bin/<命令>` 是包装脚本，内部 `/system/bin/linker64 <真实路径> "$@"`：不 exec App 数据文件、不改 targetSdk、不需要 root/ADB；桌面/Linux 直接 exec。
+- 新增 `agent_test_pkg`：覆盖仓库同步、搜索、信息、打印、安装（SHA-256 + 解包 + 包装脚本）、查询、卸载、清理和 `net_fetch` 本地路径。
+- `net_fetch` 支持 HTTP(S)、重定向、大小上限、SHA-256，并额外支持 `file://`/本地路径。
+- 蓝奏云分享页解析和首批 busybox/CPython/TinyCC 工具包尚未完成；gcc/clang 需要子进程 shim，暂不纳入。
+- 宿主 x86_64 的 `sha256_x86_64.S` 改用宿主 gcc 预汇编，修复 NDK clang 不接受 UTF-8 汇编符号导致 Android x86_64 构建失败的问题（修复在 `Universal-Plugin-Host` 仓库）。
+
 ## 聊天 Markdown 渲染（2026-12-01）
 
 - 助手消息补齐 Markwon 扩展：GFM 表格、`~~删除线~~`、任务列表复选框和纯文本链接自动识别；此前只接 `markwon:core`，表格会以竖线原文出现。

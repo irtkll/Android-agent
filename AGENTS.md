@@ -29,7 +29,7 @@
 | --- | --- |
 | Agent 域 | `agent.domain`（注册 `agent.domain` 接口，提供 `ag_agent_domain` 句柄） |
 | Agent 配置 | `agent.config`（进程配置服务的插件接口） |
-| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device`；后台任务 `jobs` |
+| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device` / `pkg`；后台任务 `jobs` |
 | Provider | `provider.openai` / `provider.anthropic` |
 | Agent 循环 | `agent.react` |
 | Prompt | `prompt.default` |

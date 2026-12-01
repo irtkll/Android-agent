@@ -8,6 +8,7 @@
     {"id": "tools.shell", "path": "../build/lib/libagent_plugin_tools_shell.so"},
     {"id": "tools.device", "path": "../build/lib/libagent_plugin_tools_device.so",
      "config": {"backend": "adb"}},
+    {"id": "tools.pkg", "path": "../build/lib/libagent_plugin_tools_pkg.so"},
     {"id": "jobs", "path": "../build/lib/libagent_plugin_jobs.so"},
     {"id": "skills", "path": "../build/lib/libagent_plugin_skills.so"},
     {"id": "mcp", "path": "../build/lib/libagent_plugin_mcp.so"},

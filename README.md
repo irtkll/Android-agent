@@ -27,7 +27,7 @@ Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `
 | --- | --- |
 | Agent | `agent.domain`、`agent.config`、`agent.react`、`prompt.default` |
 | Provider | `provider.openai`（OpenAI 兼容/DeepSeek）、`provider.anthropic` |
-| 工具 | `tools.fs`、`tools.shell`、`tools.time`、`tools.ask_user`、`tools.device`、`jobs` |
+| 工具 | `tools.fs`、`tools.shell`、`tools.time`、`tools.ask_user`、`tools.device`、`tools.pkg`、`jobs` |
 | Session | `session.jsonl`、`session.runtime`（每会话独立 Agent/线程/取消） |
 | 上下文 | 自动压缩、`context.recall` 回忆、用量统计 |
 | 工作区 | `workspace`、`checkpoints`（快照/回滚/分支）、`observe`（文件事件） |
@@ -102,14 +102,16 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 
 配置读写统一走 `agent.config` 接口，开发约定见 [AGENTS.md](AGENTS.md)。
 
-## 设备端工具链（规划中）
+## 设备端工具链
 
-不把工具链打进 APK。设备侧工具按需从蓝奏云下载，由 yay 风格的 `pkg` 管理：
+不把工具链打进 APK，设备侧工具按需下载到 `<workspace>/.agent/toolchain`，由 `tools.pkg` 管理：
 
-- 工具编译成普通动态 PIE 可执行文件（NDK/bionic），用 `/system/bin/linker64 <工具>` 启动。Android 只禁止 App 对自身数据文件 `execve`；`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载，AOSP 对 App 数据文件的 `execute` 是放行的。
-- 不需要自写或移植 ELF loader，也没有 Java 引导；重定位和 TLS 全部由系统 linker 完成。
-- 首批：busybox、CPython、TinyCC；gcc/clang 依赖子进程，用 `execve` shim 转发到 linker64 后再评估。
-- 兼容性需在 OEM 改版 ROM 上实测；`linker64` 缺失时回退 `/apex/com.android.runtime/bin/linker64`、root 或 ADB。
+- `net_fetch`：HTTP(S) 下载、跟随重定向、SHA-256 校验、大小上限；也支持 `file://`/本地路径。
+- `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
+- 工具是动态 PIE（NDK/bionic）；Android 上用 `.agent/toolchain/bin/<命令>` 包装脚本，内部执行 `/system/bin/linker64 <真实路径> "$@"`。Android 只禁止 App 对自身数据文件 `execve`，`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载；不需要 root、ADB 或修改 targetSdk。
+- 安装前强制校验 `sha256`，解包前拒绝绝对路径和 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
+- 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)；蓝奏云分享页解析尚未接入，目前用直链/静态托管。
+- 首批工具包 busybox、CPython、TinyCC 的交叉编译和上传还没做；gcc/clang 依赖子进程，后续用 `execve` shim 或跳过。
 
 ## 文档
 

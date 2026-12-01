@@ -422,7 +422,7 @@ int 重载插件(const char *插件ID,
 
 产品宿主只通过 manifest/宿主配置加载模块；测试同样只通过 `.so` 进程插件验证，不存在“内置插件”或进程内插件执行路径。业务逻辑仍只能放在插件里，不能写进 `core/`。
 
-插件模块不是不可卸载能力：Android 设置页“插件”分组只列出 14 个宿主插件（`agent.core` 聚合插件 + 各能力/协议插件），显示名称、标识、版本、描述、状态、`依赖` / `提供` / `平替` 和开关；冲突对在面板顶部列出。`调用插件管理` 与 CLI 使用同一张方法表；宿主把管理方法提交到独立管理协程执行，因此 enable/disable/reload/load 可以等待 runner 启停。Android App 通过 `frontend.android` → `调用插件管理` 执行变更，不直接 include 宿主内部头，也不复制控制协议。开关在后台线程执行，宿主返回的错误原因直接显示在面板；成功后重新拉取列表，避免统计和依赖停留在旧快照。UI 不硬编码“核心插件”或依赖规则；能否停用完全由宿主的依赖图、使用租约和配置检查决定，失败原因原样回显。运行中立即生效，状态原子写回宿主 `--config` 文件；下次启动按 `plugins[]` / `disabled_plugins[]` 重建。`ui.android.*` 是 `frontend.android` 内部的 UI 组件，不是插件，不进入面板。
+插件模块不是不可卸载能力：Android 设置页“插件”分组只列出 15 个宿主插件（`agent.core` 聚合插件 + 各能力/协议插件），显示名称、标识、版本、描述、状态、`依赖` / `提供` / `平替` 和开关；冲突对在面板顶部列出。`调用插件管理` 与 CLI 使用同一张方法表；宿主把管理方法提交到独立管理协程执行，因此 enable/disable/reload/load 可以等待 runner 启停。Android App 通过 `frontend.android` → `调用插件管理` 执行变更，不直接 include 宿主内部头，也不复制控制协议。开关在后台线程执行，宿主返回的错误原因直接显示在面板；成功后重新拉取列表，避免统计和依赖停留在旧快照。UI 不硬编码“核心插件”或依赖规则；能否停用完全由宿主的依赖图、使用租约和配置检查决定，失败原因原样回显。运行中立即生效，状态原子写回宿主 `--config` 文件；下次启动按 `plugins[]` / `disabled_plugins[]` 重建。`ui.android.*` 是 `frontend.android` 内部的 UI 组件，不是插件，不进入面板。
 
 UI slot 插件使用同一原则：加入 `plugins/ui/catalog.c` 的静态插件清单和 `ui/CMakeLists.txt`，标识写入 `disabled_ui_plugins` 后即被跳过。
 
@@ -574,6 +574,62 @@ int 添加上下文观察器(ag_context 上下文, const char *标识,
 - 变更工具声明 `需要授权`。
 - 插件是进程内受信代码，不假设沙箱。
 - 不要跨分配器释放；使用 `分配内存` 与 `free` 时保持一致。
+
+## tools.pkg（设备端工具链）
+
+`tools.pkg` 提供两个工具：
+
+- `net_fetch`：HTTPS/HTTP 下载（跟随重定向）到工作区，支持 `sha256` 校验和 `max_bytes` 上限；也接受 `file://` 或本地路径。
+- `pkg`：yay/pacman 风格的按需工具链管理，参数放 `args`，例如 `-Sy --repo <url>`、`-Ss python`、`-Si python`、`-S busybox`、`-Q`、`-Ql busybox`、`-R busybox`、`-Syu`、`-Sc`。
+
+安装根目录是 `<workspace>/.agent/toolchain`：
+
+```text
+.agent/toolchain/
+├── repo.json          # 仓库索引
+├── repo.url           # 最近一次同步源
+├── installed.json     # 已安装清单
+├── cache/<name>/<version>.tar.gz
+├── pkg/<name>-<version>/
+└── bin/<命令>          # 包装脚本
+```
+
+包装脚本在 Android 上通过系统 linker 启动动态 PIE：
+
+```sh
+sh .agent/toolchain/bin/python3 script.py
+# 包装内部执行 /system/bin/linker64 <真实路径> "$@"
+```
+
+Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` 是系统二进制，目标文件由它 `mmap(PROT_EXEC)` 加载，AOSP 对 App 数据文件的 `execute` 是放行的，因此不需要 root、ADB 或修改 targetSdk。桌面/Linux 直接 `exec` 包装脚本里的工具。
+
+仓库索引示例（`repo.json`）：
+
+```json
+{
+  "packages": [
+    {
+      "name": "busybox",
+      "version": "1.36.1",
+      "arch": "arm64-v8a",
+      "url": "https://example.com/busybox-1.36.1-arm64.tar.gz",
+      "sha256": "…",
+      "size": 1234567,
+      "bin": ["bin/busybox"],
+      "deps": [],
+      "description": "补充 wget/vi/unzip 等命令"
+    }
+  ]
+}
+```
+
+- 包归档是 `.tar.gz`，内容以包根为基准（如 `bin/busybox`）。
+- 安装前强制校验 `sha256`；解包前用 `tar -tzf` 拒绝绝对路径和 `..`。
+- `arch` 为空/`any` 或等于当前 ABI 才安装；当前支持 `arm64-v8a`、`x86_64`、`armeabi-v7a`、`x86`。
+- 插件配置可写 `{"repo_url":"…"}`，省掉每次 `--repo`。
+- 蓝奏云分享页解析尚未实现；目前用直链/静态托管，`file://` 和本地路径可用于离线测试。
+- 工具需要我们自己交叉编译成动态 PIE（NDK/bionic）；gcc/clang 的 driver 会 spawn `cc1`/`as`/`ld`，后续需要 `execve` shim，TCC 不需要。
+- 单元测试：`agent_test_pkg` 覆盖同步、搜索、信息、打印、安装（SHA-256 + tar.gz + 包装脚本）、查询、卸载和清理。
 
 ## tools.device（手机控制）
 
