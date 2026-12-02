@@ -21,6 +21,10 @@ tasks.configureEach { task ->
     if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
         task.dependsOn 同步技能
     }
+    /* Lint 的 model/analysis 任务会把 assets 源目录当输入，需显式排序。 */
+    if (task.name.toLowerCase().contains('lint')) {
+        task.dependsOn 同步技能
+    }
 }
 
 android {
