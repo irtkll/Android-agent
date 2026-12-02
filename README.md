@@ -108,11 +108,12 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 不把工具链打进 APK，设备侧工具只装一份，位置是 App 级共享目录（Android：`<filesDir>/toolchain`，桌面：`$XDG_DATA_HOME/androidagent/toolchain`），由 `tools.pkg` 管理：
 
 - `net_fetch`：HTTP(S) 下载、跟随重定向、SHA-256 校验、大小上限；也支持 `file://`/本地路径。
-- `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox git python`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。
-- 首批预编译包：busybox 1.38.0、git 2.56.1（HTTPS remote helper 可用）、CPython 3.14.10（stdlib + pip）。都来自 Termux aarch64 包并连同依赖闭包打成自包含 `.tar.gz`。
-- 默认索引（已写入插件 `repo_url`，`pkg -Sy` 即可）：`https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`；Gitee Release `toolchain-v1` 提供三个包的 fallback 直链。包的首选地址仍是蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），`pkg` 自动处理分享密码、`acw_sc__v2` 反爬和 `apifile2` 直链，遇到“网络异常”时自动回退 Gitee。
+- `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox git python`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。它只解析我们的 `repo.json` 和自包含 `.tar.gz`，不直接读取 `.deb`。
+- 包转换工具：`scripts/build-toolchain-bundles.py` 从 Termux 仓库解析依赖闭包，把每个 `.deb` 各自转换成我们的 `.tar.gz`，并在 `repo.json` 写入我们的 `deps` 边。例如 `python3 scripts/build-toolchain-bundles.py --package jq --package tree --output /tmp/aa-repo`，然后 `pkg -Sy --repo file:///tmp/aa-repo/repo.json`；`jq` 和 `oniguruma` 是独立包，可单独安装/升级/卸载。上传后把 `--base-url` 指到 CDN/Gitee 即可。
+- 预转换常用工具：busybox、git、python、python-pip、bash、coreutils、curl、jq、less、nano、openssh、tree 及其依赖包；都来自 Termux aarch64 包，安装到共享 `<toolchain>/usr`。旧 bundle 与拆分包同名同版本，`-Syu` 不会自动迁移，需要 `pkg -S <name>` 强制重装一次。
+- 默认索引（已写入插件 `repo_url`，`pkg -Sy` 即可）：`https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`；Gitee Release `toolchain-v2` 提供 49 个拆分包的直链（`toolchain-v1` 保留旧的 11 个 bundle）。早期 bundle 的蓝奏云镜像仍在 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），拆分包目前直接走 Gitee。
 - Android 上用 `LD_PRELOAD` 执行垫片（`platform/android/exec_shim.c`）接管工具链和 workspace 内的 `exec*`/`posix_spawn*`：ELF 交给 `/system/bin/linker64`，脚本按 shebang 解释，git helper、pip 子进程、编译产物和 venv 都能启动。不需要 root、ADB 或修改 targetSdk。
-- 安装前强制校验 `sha256`；解包前拒绝绝对路径、绝对链接和逃出包根的 `..`；`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
+- 安装前强制校验 `sha256`；解包前拒绝绝对路径、绝对链接和逃出包根的 `..`；转换工具在打包时已把 Termux 绝对符号链接改写成相对链接。`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
 - 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)。
 - 编译器和 `make` 暂未打包；后续补 TCC 或 NDK 交叉编译。
 

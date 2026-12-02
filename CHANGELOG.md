@@ -1,5 +1,17 @@
 # 变更清单（2026-11-06）
 
+## 独立依赖包与转换工具（0.6.0，2026-12-02）
+
+- 版本 0.6.0（versionCode 66）。
+
+- `pkg` 只解析我们的 `repo.json` 和 `.tar.gz`，不读取 `.deb`；安装前校验 SHA-256，解包前拒绝绝对路径、绝对链接和逃出包根的 `..`。
+- 包格式新增可选 `dir` 字段：带 `dir` 的包安装到共享前缀（转换包统一用 `<toolchain>/usr`），安装时合并而不是整目录替换；`installed.json` 记录每个包的文件列表，卸载只删除本包拥有、且没有被其他包共用的文件。没有 `dir` 的旧式包仍安装到独立的 `pkg/<name>-<version>`。
+- `scripts/build-toolchain-bundles.py` 成为通用转换工具：`--package` 可重复指定任意 Termux 包，递归解析 `Depends`/`Pre-Depends`/`Provides` 和 `a | b` 备选依赖；闭包里的**每个包**各自生成 `<name>-<version>.tar.gz`，`repo.json` 写入我们的 `deps` 边。`jq` 与 `oniguruma`、`openssh` 与 `openssl`/`libedit` 等都是独立包，可单独安装/升级/卸载。`--output` 指定仓库目录，`--base-url` 指定下载前缀，`--mirror` 换 Termux 镜像，`--no-trim` 保留文档/语言文件。
+- 本地转换后可直接 `pkg -Sy --repo file:///tmp/aa-repo/repo.json`；`--package` 模式未给 `--base-url` 时自动写 `file://` 地址。转换脚本随 APK 技能目录分发为 `skills/工具链/convert_termux.py`，真机上用工具链里的 Python 跑通了 `jq` + `oniguruma` 拆分转换。
+- Gitee 已上传 49 个拆分包到新 Release `toolchain-v2`（35.5 MB），`repo.json` 已切换到 `toolchain-v2`；`toolchain-v1` 保留旧 bundle。`python` 和 `python-pip` 也拆成两个包，避免依赖环。
+- 卸载会检查反向依赖并拒绝删除仍被其他包需要的依赖；包装脚本和共享文件被多个包提供时不会误删。
+- 验证：`agent_test_pkg` 增加共享前缀依赖安装、`deps` 顺序、文件列表查询、单包卸载保护、共享文件/包装脚本共存的测试；全量 33/33 通过。
+
 ## 安卓操作资料库（2026-12-02）
 
 - 新增模型可读的安卓操作知识库：`skills/安卓操作手册.md` 作为入口（识别 ROM/导航方式、通用动作表、设置搜索关键词、安全边界），`skills/安卓操作/` 下 12 个分册覆盖通用手势、Android 10→17 版本差异、小米 HyperOS 4/MIUI、OPPO ColorOS 17/realme UI 7、vivo OriginOS 7/iQOO、荣耀 MagicOS 11、三星 One UI 9、一加 OxygenOS 16/Pixel Android 17/Nothing OS 5/Moto/Sony/ASUS/HMD、华为 EMUI 16/HarmonyOS 7（含纯血 NEXT 差异）、魅族 Flyme 12/中兴/联想/传音等、平板/折叠屏/多任务、设置检索与自动化排障。

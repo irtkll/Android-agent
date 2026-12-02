@@ -194,6 +194,118 @@ int main(void)
     assert(运行("-Sc", 工作区, &输出));
     释放缓冲(&输出);
 
+    /* 共享前缀包：依赖独立成包，安装时合并到同一个 usr，卸载只删自己的文件。 */
+    {
+        char 共享工作区[PATH_MAX];
+        char 源A[PATH_MAX];
+        char 源B[PATH_MAX];
+        char 包A[PATH_MAX];
+        char 包B[PATH_MAX];
+        char 共享仓库[PATH_MAX];
+        snprintf(共享工作区, sizeof(共享工作区), "%s/ws-shared", 临时);
+        snprintf(源A, sizeof(源A), "%s/shared-a", 临时);
+        snprintf(源B, sizeof(源B), "%s/shared-b", 临时);
+        snprintf(包A, sizeof(包A), "%s/liba.tar.gz", 临时);
+        snprintf(包B, sizeof(包B), "%s/libb.tar.gz", 临时);
+        snprintf(共享仓库, sizeof(共享仓库), "%s/repo-shared.json", 临时);
+        assert(创建目录(共享工作区, NULL));
+        char 库目录[PATH_MAX], 库文件[PATH_MAX];
+        snprintf(库目录, sizeof(库目录), "%s/lib", 源A);
+        snprintf(库文件, sizeof(库文件), "%s/liba.so", 库目录);
+        assert(创建目录(库目录, NULL));
+        FILE *库 = fopen(库文件, "w");
+        assert(库 != NULL);
+        fputs("shared-liba", 库);
+        fclose(库);
+        const char *包A参数[] = {tar, "-czf", 包A, "-C", 源A, "lib", NULL};
+        assert(pkg运行程序(tar, 包A参数, false, NULL, &错误));
+        char 摘要A[65];
+        assert(pkg计算SHA256(包A, 摘要A, &错误));
+
+        char B目录[PATH_MAX], B脚本[PATH_MAX];
+        snprintf(B目录, sizeof(B目录), "%s/bin", 源B);
+        snprintf(B脚本, sizeof(B脚本), "%s/b", B目录);
+        assert(创建目录(B目录, NULL));
+        FILE *B = fopen(B脚本, "w");
+        assert(B != NULL);
+        fputs("#!/bin/sh\necho shared-b\n", B);
+        fclose(B);
+        chmod(B脚本, 0755);
+        const char *包B参数[] = {tar, "-czf", 包B, "-C", 源B, "bin", NULL};
+        assert(pkg运行程序(tar, 包B参数, false, NULL, &错误));
+        char 摘要B[65];
+        assert(pkg计算SHA256(包B, 摘要B, &错误));
+
+        FILE *共享索引 = fopen(共享仓库, "w");
+        assert(共享索引 != NULL);
+        fprintf(共享索引,
+                "{\"packages\":["
+                "{\"name\":\"liba\",\"version\":\"1.0\",\"arch\":\"any\","
+                "\"dir\":\"usr\",\"url\":\"file://%s\",\"sha256\":\"%s\","
+                "\"bin\":[],\"deps\":[],"
+                "\"env\":[\"LD_LIBRARY_PATH=@{PREFIX}/lib\"]},"
+                "{\"name\":\"libb\",\"version\":\"1.0\",\"arch\":\"any\","
+                "\"dir\":\"usr\",\"url\":\"file://%s\",\"sha256\":\"%s\","
+                "\"bin\":[\"bin/b\"],\"deps\":[\"liba\"],"
+                "\"env\":[\"LD_LIBRARY_PATH=@{PREFIX}/lib\"]}"
+                "]}",
+                包A, 摘要A, 包B, 摘要B);
+        fclose(共享索引);
+
+        char 共享参数[PATH_MAX + 64];
+        snprintf(共享参数, sizeof(共享参数), "-Sy --repo file://%s",
+                 共享仓库);
+        初始化缓冲(&输出);
+        assert(运行(共享参数, 共享工作区, &输出));
+        释放缓冲(&输出);
+
+        初始化缓冲(&输出);
+        assert(运行("-S --needed libb", 共享工作区, &输出));
+        assert(包含(&输出, "installed liba 1.0"));
+        assert(包含(&输出, "installed libb 1.0"));
+        释放缓冲(&输出);
+
+        char 共享库[PATH_MAX], 共享命令[PATH_MAX], 共享包装[PATH_MAX];
+        snprintf(共享库, sizeof(共享库),
+                 "%s/.agent/toolchain/usr/lib/liba.so", 共享工作区);
+        snprintf(共享命令, sizeof(共享命令),
+                 "%s/.agent/toolchain/usr/bin/b", 共享工作区);
+        snprintf(共享包装, sizeof(共享包装),
+                 "%s/.agent/toolchain/bin/b", 共享工作区);
+        assert(测试文件存在(共享库));
+        assert(测试文件存在(共享命令));
+        assert(测试文件存在(共享包装));
+        FILE *共享管道 = popen(共享包装, "r");
+        assert(共享管道 != NULL);
+        char 共享行[128] = {0};
+        assert(fgets(共享行, sizeof(共享行), 共享管道) != NULL);
+        assert(pclose(共享管道) == 0);
+        assert(strstr(共享行, "shared-b") != NULL);
+
+        初始化缓冲(&输出);
+        assert(运行("-Ql libb", 共享工作区, &输出));
+        assert(包含(&输出, "usr/bin/b"));
+        释放缓冲(&输出);
+
+        初始化缓冲(&输出);
+        assert(!运行("-R liba", 共享工作区, &输出));
+        assert(包含(&输出, "required by libb"));
+        assert(测试文件存在(共享库));
+        释放缓冲(&输出);
+
+        初始化缓冲(&输出);
+        assert(运行("-R libb", 共享工作区, &输出));
+        assert(!测试文件存在(共享命令));
+        assert(!测试文件存在(共享包装));
+        assert(测试文件存在(共享库));
+        释放缓冲(&输出);
+
+        初始化缓冲(&输出);
+        assert(运行("-R liba", 共享工作区, &输出));
+        assert(!测试文件存在(共享库));
+        释放缓冲(&输出);
+    }
+
     /* net_fetch：本地 file:// 路径也要走同一套校验和原子落盘。 */
     {
         ag_tool_output 工具输出;

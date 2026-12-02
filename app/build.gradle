@@ -7,10 +7,15 @@ def 目标ABI = (project.findProperty('abis') ?: 'arm64-v8a')
         .toString().split(',')
 
 /* 仓库 skills/ 打进 APK：App 启动时复制到 <filesDir>/skills，作为跨工作区
- * 的全局知识库；工作区 skills/ 里的同名文件优先。 */
+ * 的全局知识库；工作区 skills/ 里的同名文件优先。Termux 包转换脚本也随
+ * 技能目录分发，模型可在设备上直接用它生成我们的 repo.json/.tar.gz。 */
 def 同步技能 = tasks.register('syncSkills', Sync) {
     from rootProject.file('skills')
     into layout.buildDirectory.dir('generated/skillsAssets/skills')
+    from(rootProject.file('scripts/build-toolchain-bundles.py')) {
+        into '工具链'
+        rename { 'convert_termux.py' }
+    }
 }
 tasks.configureEach { task ->
     if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
@@ -45,8 +50,8 @@ android {
         /* 新宿主用 posix_spawn 启动插件 runner，bionic 从 API 28 提供。 */
         minSdk = 28
         targetSdk = 35
-        versionCode = 65
-        versionName = '0.5.2'
+        versionCode = 66
+        versionName = '0.6.0'
 
         ndk {
             abiFilters(*目标ABI)

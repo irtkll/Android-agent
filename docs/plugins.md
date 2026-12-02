@@ -629,23 +629,40 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
 {
   "packages": [
     {
-      "name": "python",
-      "version": "3.14.10-1",
+      "name": "oniguruma",
+      "version": "6.9.10-1",
       "arch": "arm64-v8a",
-      "url": "https://wwbqu.lanzoum.com/iXXXX#pwd=xxxx",
-      "fallback": "https://你的备用源/python-3.14.10-1.tar.gz",
+      "dir": "usr",
+      "url": "https://…/oniguruma-6.9.10-1.tar.gz",
       "sha256": "…",
-      "size": 13802112,
-      "bin": ["bin/python3", "bin/python3.14", "bin/pip"],
+      "size": 204169,
+      "bin": ["bin/onig-config"],
       "deps": [],
-      "env": ["LD_LIBRARY_PATH=@{PREFIX}/lib", "PYTHONHOME=@{PREFIX}"],
-      "description": "CPython 3.14.10 + stdlib + pip + 运行时库"
+      "env": ["LD_LIBRARY_PATH=@{PREFIX}/lib"]
+    },
+    {
+      "name": "jq",
+      "version": "1.8.2",
+      "arch": "arm64-v8a",
+      "dir": "usr",
+      "url": "https://…/jq-1.8.2.tar.gz",
+      "sha256": "…",
+      "size": 164588,
+      "bin": ["bin/jq"],
+      "deps": ["oniguruma"],
+      "env": ["LD_LIBRARY_PATH=@{PREFIX}/lib"],
+      "description": "jq 1.8.2 JSON processor"
     }
   ]
 }
 ```
 
-- 包归档是 `.tar.gz`，内容以包根为基准（如 `bin/busybox`）。
+- 包归档是 `.tar.gz`，内容以包根为基准（如 `bin/jq`、`lib/libonig.so`）。
+- `dir` 可选：带 `dir` 的包安装到共享前缀（转换包统一 `usr`），多个包合并；
+  不带 `dir` 的包安装到独立的 `pkg/<name>-<version>`。
+- `deps` 是包名列表，安装时 DFS 先装依赖；`-R` 会拒绝卸载仍被其他已安装包
+  依赖的包。共享包的文件列表写入 `installed.json`，卸载只删除本包拥有且
+  未被其他包共用的文件。
 - 下载顺序：`url` 是默认地址，放蓝奏云镜像；失败后再试 `fallback`（或兼容
   字段 `mirror`）里的上游地址。两者校验同一个 `sha256`。
 - `env` 里的 `@{PREFIX}` 在安装时替换成该包的绝对根目录；用于
@@ -665,20 +682,60 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
   转到 `fallback`。`.json` 不允许上传，索引文件实际名为 `repo.json.txt`。
 - 当前公共仓库：
   - Gitee 索引 `https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`
-  - Gitee Release `https://gitee.com/eeeeei/androidagent-toolchain/releases/tag/toolchain-v1`
-    （三个包作为 fallback 直链）
+  - Gitee Release `https://gitee.com/eeeeei/androidagent-toolchain/releases/tag/toolchain-v2`
+    （49 个拆分包的直链；`toolchain-v1` 保留旧 bundle）
   - 蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），
-    包 `url` 的首选加速源
-- 首批预编译包（busybox 1.38.0、git 2.56.1、CPython 3.14.10）由 Termux
-  的 aarch64 `.deb` 连同依赖闭包合并成自包含包裹，上传后写入 `repo.json`；
-  需要跨架构时再补 x86_64 包。编译器和 `make` 暂未打包。
-- 重新生成：`scripts/build-toolchain-bundles.py`（默认清华 Termux 镜像；
-  用 `TERMUX_MIRROR` 换镜像，`LANZOU_BASE`/`FALLBACK_BASE` 生成占位地址）。
-  重新生成会改变归档哈希，需要重新上传并把真实分享链接/密码写回
+    仅覆盖早期 bundle；拆分包目前直接走 Gitee
+- 预编译包：busybox 1.38.0、git 2.56.1、CPython 3.14.10、bash 5.3.20、
+  coreutils 9.12、curl 8.23.0、jq 1.8.2、less 710、nano 9.3、openssh 10.6p2、
+  tree 2.3.2 及其依赖包，共 49 个独立包。全部由
+  `scripts/build-toolchain-bundles.py` 从 Termux aarch64 `.deb` 转换；需要
+  跨架构时再补 x86_64 包。编译器和 `make` 暂未打包。
+- 生成/转换工具：`scripts/build-toolchain-bundles.py`（默认清华 Termux 镜像；
+  用 `--mirror`/`TERMUX_MIRROR` 换镜像，`LANZOU_BASE`/`FALLBACK_BASE` 生成
+  Gitee 精选包的地址）。重新生成会改变归档哈希，需要重新上传并更新
   `repo.json`。
 - 单元测试：`agent_test_pkg` 覆盖同步、搜索、信息、打印、安装（SHA-256 +
   tar.gz + 包装脚本 + 环境变量）、查询、卸载和清理；设置
   `AGENT_TEST_LANZOU_URL='https://…/iXXXX#pwd=…'` 时额外做蓝奏云联网下载冒烟。
+
+### 从 Termux 包生成我们的包
+
+`pkg` 只解析我们的 `repo.json` 和 `.tar.gz`，不读取 `.deb`。Termux 包先由
+`scripts/build-toolchain-bundles.py` 转换：它解析 `Packages.gz` 的
+`Depends`/`Pre-Depends`/`Provides`，把闭包里的每个包各自转成我们的
+`<name>-<version>.tar.gz`，并在 `repo.json` 里写入我们认识的 `deps` 边。
+所有包安装到共享前缀 `<toolchain>/usr`，所以 `jq` 和它的 `oniguruma` 是
+两个独立包，可以单独安装、升级和卸载。
+
+```text
+python3 scripts/build-toolchain-bundles.py \
+  --package jq --package tree \
+  --output /tmp/aa-repo \
+  --mirror https://packages.termux.dev/apt/termux-main
+
+pkg -Sy --repo file:///tmp/aa-repo/repo.json
+pkg -S --needed jq tree
+```
+
+- `--package` 可重复；不写时构建 Gitee 上那套精选包。
+- `--output` 指定输出仓库目录；不写时是 `dist/toolchain`。
+- `--base-url` 写入 `repo.json` 的下载地址前缀。不写时 `--package` 模式用
+  `file://<输出目录>`，精选模式用 Gitee/Lanzou；上传 CDN 后指到 CDN 即可。
+- `--no-trim` 保留 man/doc/locale；默认会裁掉以减小体积。
+- 依赖写成我们的 `deps`：`jq` 的 entry 依赖 `oniguruma`，`openssh` 依赖
+  `openssl`/`libedit`/`openssh-sftp-server` 等。`pkg -S jq` 会先装
+  `oniguruma`，`pkg -S oniguruma` 也可以单独安装。
+- 转换阶段已经改写 Termux 绝对符号链接，`pkg` 安装时只面对相对链接。
+- 旧 `toolchain-v1` 的 bundle 与拆分包同名同版本时，`-Syu` 不会自动迁移；
+  需要 `pkg -S <name>` 强制重装一次，`pkg` 会删除旧的独立包目录并改走共享
+  `usr`。
+
+### 预转换的常用工具
+
+Gitee 仓库提供：`busybox`、`git`、`python`、`bash`、`coreutils`、`curl`、
+`jq`、`less`、`nano`、`openssh`、`tree`，以及它们各自的依赖包。全部由同一
+转换脚本从 Termux aarch64 `.deb` 生成，安装到共享 `<toolchain>/usr`。
 
 ## tools.device（手机控制）
 

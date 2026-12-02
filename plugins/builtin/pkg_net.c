@@ -1312,3 +1312,141 @@ bool pkg删除目录(const char *路径, ag_error *错误)
     }
     return 成功;
 }
+
+static bool 删除目标项(const char *路径, ag_error *错误)
+{
+    struct stat 信息;
+    if (lstat(路径, &信息) != 0) {
+        return errno == ENOENT || 错误 == NULL;
+    }
+    if (S_ISDIR(信息.st_mode) && !S_ISLNK(信息.st_mode)) {
+        return pkg删除目录(路径, 错误);
+    }
+    return unlink(路径) == 0;
+}
+
+static bool 合并目录项(const char *源, const char *目标, ag_error *错误)
+{
+    DIR *目录 = opendir(源);
+    if (!目录) {
+        设置错误(错误, AG_ERR_IO, "cannot open %s: %s", 源,
+                strerror(errno));
+        return false;
+    }
+    bool 成功 = true;
+    struct dirent *项;
+    while ((项 = readdir(目录)) != NULL) {
+        if (strcmp(项->d_name, ".") == 0 || strcmp(项->d_name, "..") == 0) {
+            continue;
+        }
+        char 源路径[PATH_MAX];
+        char 目标路径[PATH_MAX];
+        if (!拼接路径(源路径, sizeof(源路径), 源, 项->d_name) ||
+            !拼接路径(目标路径, sizeof(目标路径), 目标, 项->d_name)) {
+            设置错误(错误, AG_ERR_LIMIT, "path too long");
+            成功 = false;
+            break;
+        }
+        struct stat 信息;
+        if (lstat(源路径, &信息) != 0) {
+            设置错误(错误, AG_ERR_IO, "cannot stat %s: %s", 源路径,
+                    strerror(errno));
+            成功 = false;
+            break;
+        }
+        bool 源是目录 = S_ISDIR(信息.st_mode);
+        if (源是目录) {
+            struct stat 目标信息;
+            if (lstat(目标路径, &目标信息) == 0 &&
+                (!S_ISDIR(目标信息.st_mode) ||
+                 S_ISLNK(目标信息.st_mode))) {
+                if (!删除目标项(目标路径, 错误)) {
+                    成功 = false;
+                    break;
+                }
+            }
+        } else if (!删除目标项(目标路径, 错误) && errno != ENOENT) {
+            成功 = false;
+            break;
+        }
+        if (S_ISLNK(信息.st_mode)) {
+            char 链接[PATH_MAX];
+            ssize_t 长度 = readlink(源路径, 链接, sizeof(链接) - 1);
+            if (长度 < 0 || (size_t)长度 >= sizeof(链接) - 1) {
+                设置错误(错误, AG_ERR_IO, "cannot read link %s: %s", 源路径,
+                        strerror(errno));
+                成功 = false;
+                break;
+            }
+            链接[长度] = '\0';
+            if (symlink(链接, 目标路径) != 0) {
+                设置错误(错误, AG_ERR_IO, "cannot link %s: %s", 目标路径,
+                        strerror(errno));
+                成功 = false;
+                break;
+            }
+        } else if (S_ISDIR(信息.st_mode)) {
+            if (!创建目录(目标路径, 错误) ||
+                !合并目录项(源路径, 目标路径, 错误)) {
+                成功 = false;
+                break;
+            }
+        } else if (S_ISREG(信息.st_mode)) {
+            FILE *输入 = fopen(源路径, "rb");
+            FILE *输出 = 输入 ? fopen(目标路径, "wb") : NULL;
+            if (!输入 || !输出) {
+                设置错误(错误, AG_ERR_IO, "cannot copy %s: %s", 源路径,
+                        strerror(errno));
+                if (输入) {
+                    fclose(输入);
+                }
+                if (输出) {
+                    fclose(输出);
+                }
+                成功 = false;
+                break;
+            }
+            unsigned char 块[64 * 1024];
+            size_t 数量;
+            while ((数量 = fread(块, 1, sizeof(块), 输入)) > 0) {
+                if (fwrite(块, 1, 数量, 输出) != 数量) {
+                    设置错误(错误, AG_ERR_IO, "cannot write %s", 目标路径);
+                    成功 = false;
+                    break;
+                }
+            }
+            if (ferror(输入) && 成功) {
+                设置错误(错误, AG_ERR_IO, "cannot read %s: %s", 源路径,
+                        strerror(errno));
+                成功 = false;
+            }
+            fclose(输入);
+            if (fclose(输出) != 0 && 成功) {
+                设置错误(错误, AG_ERR_IO, "cannot flush %s: %s", 目标路径,
+                        strerror(errno));
+                成功 = false;
+            }
+            if (成功) {
+                chmod(目标路径, 信息.st_mode & 07777);
+            }
+            if (!成功) {
+                break;
+            }
+        }
+    }
+    closedir(目录);
+    return 成功;
+}
+
+bool pkg合并目录(const char *源, const char *目标, ag_error *错误)
+{
+    struct stat 信息;
+    if (lstat(源, &信息) != 0 || !S_ISDIR(信息.st_mode)) {
+        设置错误(错误, AG_ERR_INVALID, "%s is not a directory", 源);
+        return false;
+    }
+    if (!创建目录(目标, 错误)) {
+        return false;
+    }
+    return 合并目录项(源, 目标, 错误);
+}

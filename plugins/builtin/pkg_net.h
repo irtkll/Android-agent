@@ -25,6 +25,9 @@ bool pkg安全解包(const char *压缩包, const char *目标, ag_error *错误
 
 bool pkg删除目录(const char *路径, ag_error *错误);
 
+/* 递归合并目录（覆盖同名文件，保留符号链接）。 */
+bool pkg合并目录(const char *源, const char *目标, ag_error *错误);
+
 /* 运行外部程序；捕获时把 stdout/stderr 合并进 输出。 */
 bool pkg运行程序(const char *程序, const char *const 参数[], bool 捕获,
                   ag_buf *输出, ag_error *错误);

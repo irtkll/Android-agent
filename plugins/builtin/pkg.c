@@ -39,6 +39,7 @@ typedef struct 仓库项 {
     char *备用源;
     char *摘要;
     char *描述;
+    char *目录;
     long long 大小;
     字符串列表 命令;
     字符串列表 依赖;
@@ -55,6 +56,8 @@ typedef struct 已安装项 {
     char *版本;
     char *目录;
     字符串列表 命令;
+    字符串列表 文件;
+    字符串列表 依赖;
 } 已安装项;
 
 typedef struct 已安装表 {
@@ -302,12 +305,14 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
         }
         yyjson_val *摘要 = yyjson_obj_get(对象, "sha256");
         yyjson_val *描述 = yyjson_obj_get(对象, "description");
+        yyjson_val *目录 = yyjson_obj_get(对象, "dir");
         yyjson_val *大小 = yyjson_obj_get(对象, "size");
         项->架构 = yyjson_is_str(架构) ? 复制文本(yyjson_get_str(架构)) : NULL;
         项->地址 = yyjson_is_str(地址) ? 复制文本(yyjson_get_str(地址)) : NULL;
         项->备用源 = yyjson_is_str(备用) ? 复制文本(yyjson_get_str(备用)) : NULL;
         项->摘要 = yyjson_is_str(摘要) ? 复制文本(yyjson_get_str(摘要)) : NULL;
         项->描述 = yyjson_is_str(描述) ? 复制文本(yyjson_get_str(描述)) : NULL;
+        项->目录 = yyjson_is_str(目录) ? 复制文本(yyjson_get_str(目录)) : NULL;
         项->大小 = yyjson_is_int(大小) ? yyjson_get_sint(大小) : 0;
         if (!项->名称 || !项->版本 ||
             !读取字符串列表(yyjson_obj_get(对象, "bin"), &项->命令, 错误) ||
@@ -330,6 +335,7 @@ static bool 载入仓库(const char *路径, 仓库表 *表, ag_error *错误)
             释放内存(项->备用源);
             释放内存(项->摘要);
             释放内存(项->描述);
+            释放内存(项->目录);
             列表释放(&项->命令);
             列表释放(&项->依赖);
             列表释放(&项->环境);
@@ -349,8 +355,10 @@ static void 释放仓库(仓库表 *表)
         释放内存(项->版本);
         释放内存(项->架构);
         释放内存(项->地址);
+        释放内存(项->备用源);
         释放内存(项->摘要);
         释放内存(项->描述);
+        释放内存(项->目录);
         列表释放(&项->命令);
         列表释放(&项->依赖);
         列表释放(&项->环境);
@@ -409,7 +417,11 @@ static bool 载入已安装(const char *路径, 已安装表 *表, ag_error *错
         项->版本 = 复制文本(yyjson_get_str(版本));
         项->目录 = 复制文本(yyjson_get_str(目录));
         if (!项->名称 || !项->版本 || !项->目录 ||
-            !读取字符串列表(yyjson_obj_get(对象, "bin"), &项->命令, 错误)) {
+            !读取字符串列表(yyjson_obj_get(对象, "bin"), &项->命令, 错误) ||
+            !读取字符串列表(yyjson_obj_get(对象, "files"), &项->文件,
+                           错误) ||
+            !读取字符串列表(yyjson_obj_get(对象, "deps"), &项->依赖,
+                           错误)) {
             设置错误(错误, AG_ERR_NOMEM, "cannot load installed package");
             goto 结束;
         }
@@ -424,6 +436,8 @@ static bool 载入已安装(const char *路径, 已安装表 *表, ag_error *错
             释放内存(项->版本);
             释放内存(项->目录);
             列表释放(&项->命令);
+            列表释放(&项->文件);
+            列表释放(&项->依赖);
         }
         释放内存(表->项);
         memset(表, 0, sizeof(*表));
@@ -440,6 +454,8 @@ static void 释放已安装(已安装表 *表)
         释放内存(项->版本);
         释放内存(项->目录);
         列表释放(&项->命令);
+        列表释放(&项->文件);
+        列表释放(&项->依赖);
     }
     释放内存(表->项);
     memset(表, 0, sizeof(*表));
@@ -467,6 +483,16 @@ static bool 写已安装(const char *路径, 已安装表 *表, ag_error *错误
             yyjson_mut_arr_add_strcpy(文档, 命令, 项->命令.项[序号]);
         }
         yyjson_mut_obj_add_val(文档, 对象, "bin", 命令);
+        yyjson_mut_val *文件 = yyjson_mut_arr(文档);
+        for (size_t 序号 = 0; 序号 < 项->文件.数量; 序号++) {
+            yyjson_mut_arr_add_strcpy(文档, 文件, 项->文件.项[序号]);
+        }
+        yyjson_mut_obj_add_val(文档, 对象, "files", 文件);
+        yyjson_mut_val *依赖 = yyjson_mut_arr(文档);
+        for (size_t 序号 = 0; 序号 < 项->依赖.数量; 序号++) {
+            yyjson_mut_arr_add_strcpy(文档, 依赖, 项->依赖.项[序号]);
+        }
+        yyjson_mut_obj_add_val(文档, 对象, "deps", 依赖);
     }
     size_t 长度 = 0;
     char *文本 = yyjson_mut_write(文档, 0, &长度);
@@ -497,11 +523,14 @@ static void 清空已安装项(已安装项 *项)
     释放内存(项->版本);
     释放内存(项->目录);
     列表释放(&项->命令);
+    列表释放(&项->文件);
+    列表释放(&项->依赖);
     memset(项, 0, sizeof(*项));
 }
 
 static bool 注册已安装(已安装表 *表, const char *名称, const char *版本,
                         const char *目录, const 字符串列表 *命令,
+                        const 字符串列表 *文件, const 字符串列表 *依赖,
                         ag_error *错误)
 {
     已安装项 *项 = 查找已安装(表, 名称);
@@ -527,6 +556,18 @@ static bool 注册已安装(已安装表 *表, const char *名称, const char *�
     }
     for (size_t 索引 = 0; 索引 < 命令->数量; 索引++) {
         if (!列表追加(&项->命令, 命令->项[索引])) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            return false;
+        }
+    }
+    for (size_t 索引 = 0; 文件 && 索引 < 文件->数量; 索引++) {
+        if (!列表追加(&项->文件, 文件->项[索引])) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            return false;
+        }
+    }
+    for (size_t 索引 = 0; 依赖 && 索引 < 依赖->数量; 索引++) {
+        if (!列表追加(&项->依赖, 依赖->项[索引])) {
             设置错误(错误, AG_ERR_NOMEM, "out of memory");
             return false;
         }
@@ -608,6 +649,19 @@ static bool 取根目录(pkg状态 *状态, const ag_tool_exec *执行,
 static bool 包相对目录(const 仓库项 *项, char 输出[PATH_MAX],
                         ag_error *错误)
 {
+    if (项->目录 && *项->目录) {
+        if (!合法命令路径(项->目录)) {
+            设置错误(错误, AG_ERR_INVALID,
+                    "invalid package directory: %s", 项->目录);
+            return false;
+        }
+        int 长度 = snprintf(输出, PATH_MAX, "%s", 项->目录);
+        if (长度 < 0 || 长度 >= PATH_MAX) {
+            设置错误(错误, AG_ERR_LIMIT, "package path too long");
+            return false;
+        }
+        return true;
+    }
     if (!合法标识(项->名称) || !合法标识(项->版本)) {
         设置错误(错误, AG_ERR_INVALID,
                 "invalid package name or version: %s/%s", 项->名称,
@@ -829,6 +883,103 @@ static bool 解析安装顺序(仓库表 *仓库, const char *名称,
     return 列表追加(顺序, 名称);
 }
 
+static bool 收集目录文件(const char *目录, const char *相对,
+                          字符串列表 *列表, ag_error *错误)
+{
+    DIR *句柄 = opendir(目录);
+    if (!句柄) {
+        设置错误(错误, AG_ERR_IO, "cannot open %s: %s", 目录,
+                strerror(errno));
+        return false;
+    }
+    bool 成功 = true;
+    struct dirent *项;
+    while ((项 = readdir(句柄)) != NULL) {
+        if (strcmp(项->d_name, ".") == 0 || strcmp(项->d_name, "..") == 0) {
+            continue;
+        }
+        char 路径[PATH_MAX];
+        char 子相对[PATH_MAX];
+        if (!拼接路径(路径, sizeof(路径), 目录, 项->d_name) ||
+            (*相对
+                 ? snprintf(子相对, sizeof(子相对), "%s/%s", 相对,
+                            项->d_name) < 0
+                 : snprintf(子相对, sizeof(子相对), "%s", 项->d_name) < 0)) {
+            设置错误(错误, AG_ERR_LIMIT, "path too long");
+            成功 = false;
+            break;
+        }
+        struct stat 信息;
+        if (lstat(路径, &信息) != 0) {
+            continue;
+        }
+        if (S_ISDIR(信息.st_mode)) {
+            if (!收集目录文件(路径, 子相对, 列表, 错误)) {
+                成功 = false;
+                break;
+            }
+        } else if (!列表追加(列表, 子相对)) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            成功 = false;
+            break;
+        }
+    }
+    closedir(句柄);
+    return 成功;
+}
+
+static bool 文件被其他包拥有(const 已安装表 *表, const char *当前名称,
+                              const char *相对目录, const char *相对)
+{
+    for (size_t 索引 = 0; 索引 < 表->数量; 索引++) {
+        const 已安装项 *项 = &表->项[索引];
+        if (strcmp(项->名称, 当前名称) == 0 ||
+            strcmp(项->目录, 相对目录) != 0) {
+            continue;
+        }
+        if (列表包含(&项->文件, 相对)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void 删除包文件(const 已安装表 *表, const char *名称,
+                        const char *相对目录, const char *目录,
+                        const 字符串列表 *文件)
+{
+    for (size_t 索引 = 0; 索引 < 文件->数量; 索引++) {
+        const char *相对 = 文件->项[索引];
+        if (文件被其他包拥有(表, 名称, 相对目录, 相对)) {
+            continue;
+        }
+        char 路径[PATH_MAX];
+        int 长度 = snprintf(路径, sizeof(路径), "%s/%s", 目录, 相对);
+        if (长度 > 0 && (size_t)长度 < sizeof(路径)) {
+            unlink(路径);
+        }
+    }
+}
+
+static void 删除旧版本文件(const 已安装表 *表, const char *名称,
+                            const char *相对目录, const char *目录,
+                            const 字符串列表 *旧文件,
+                            const 字符串列表 *新文件)
+{
+    for (size_t 索引 = 0; 索引 < 旧文件->数量; 索引++) {
+        const char *相对 = 旧文件->项[索引];
+        if (列表包含(新文件, 相对) ||
+            文件被其他包拥有(表, 名称, 相对目录, 相对)) {
+            continue;
+        }
+        char 路径[PATH_MAX];
+        int 长度 = snprintf(路径, sizeof(路径), "%s/%s", 目录, 相对);
+        if (长度 > 0 && (size_t)长度 < sizeof(路径)) {
+            unlink(路径);
+        }
+    }
+}
+
 static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安装,
                       const char *已安装文件, const 安装选项 *选项,
                       const ag_tool_exec *执行, ag_buf *输出, ag_error *错误)
@@ -892,15 +1043,75 @@ static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安�
                 归档);
         return true;
     }
+    bool 共享 = 项->目录 && *项->目录;
     char 包目录[PATH_MAX];
     if (!拼接路径(包目录, sizeof(包目录), 根, 包目录相对)) {
         设置错误(错误, AG_ERR_LIMIT, "package path too long");
         return false;
     }
-    if (!pkg删除目录(包目录, 错误) || !创建目录(包目录, 错误)) {
+    if (共享) {
+        if (!创建目录(包目录, 错误)) {
+            return false;
+        }
+    } else if (!pkg删除目录(包目录, 错误) || !创建目录(包目录, 错误)) {
         return false;
     }
-    if (!pkg安全解包(归档, 包目录, 错误)) {
+    字符串列表 文件;
+    memset(&文件, 0, sizeof(文件));
+    char 暂存[PATH_MAX] = {0};
+    bool 成功 = true;
+    bool 已合并 = false;
+    if (共享) {
+        int 暂存长 = snprintf(暂存, sizeof(暂存), "%s/tmp/install-%s-%ld",
+                              根, 项->名称, (long)getpid());
+        if (暂存长 < 0 || (size_t)暂存长 >= sizeof(暂存)) {
+            设置错误(错误, AG_ERR_LIMIT, "install path too long");
+            成功 = false;
+        } else {
+            pkg删除目录(暂存, NULL);
+            if (!创建目录(暂存, 错误) ||
+                !pkg安全解包(归档, 暂存, 错误) ||
+                !收集目录文件(暂存, "", &文件, 错误)) {
+                成功 = false;
+            }
+        }
+        if (成功) {
+            if (现有) {
+                char 旧目录[PATH_MAX];
+                if (!拼接路径(旧目录, sizeof(旧目录), 根,
+                               现有->目录)) {
+                    设置错误(错误, AG_ERR_LIMIT, "old package path too long");
+                    成功 = false;
+                } else if (strcmp(现有->目录, 包目录相对) != 0) {
+                    if (现有->文件.数量 > 0) {
+                        删除包文件(已安装, 项->名称, 现有->目录, 旧目录,
+                                    &现有->文件);
+                    } else {
+                        pkg删除目录(旧目录, NULL);
+                    }
+                } else {
+                    删除旧版本文件(已安装, 项->名称, 包目录相对, 包目录,
+                                    &现有->文件, &文件);
+                }
+            }
+        }
+        if (成功 && !pkg合并目录(暂存, 包目录, 错误)) {
+            成功 = false;
+        }
+        if (成功) {
+            已合并 = true;
+        }
+        if (暂存[0]) {
+            pkg删除目录(暂存, NULL);
+        }
+        if (!成功) {
+            if (已合并) {
+                删除包文件(已安装, 项->名称, 包目录相对, 包目录, &文件);
+            }
+            列表释放(&文件);
+            return false;
+        }
+    } else if (!pkg安全解包(归档, 包目录, 错误)) {
         pkg删除目录(包目录, NULL);
         return false;
     }
@@ -911,14 +1122,15 @@ static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安�
             if (!列表追加(&命令, 项->命令.项[索引])) {
                 设置错误(错误, AG_ERR_NOMEM, "out of memory");
                 列表释放(&命令);
+                列表释放(&文件);
                 return false;
             }
         }
-    } else if (!列表追加(&命令, 项->名称)) {
+    } else if (!共享 && !列表追加(&命令, 项->名称)) {
         设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        列表释放(&文件);
         return false;
     }
-    bool 成功 = true;
     for (size_t 索引 = 0; 索引 < 命令.数量; 索引++) {
         if (!写包装脚本(根, 包目录相对, 命令.项[索引], &项->环境,
                        选项->垫片, 错误)) {
@@ -928,14 +1140,20 @@ static bool 安装一项(const char *根, 仓库项 *项, 已安装表 *已安�
     }
     if (成功 &&
         !注册已安装(已安装, 项->名称, 项->版本, 包目录相对, &命令,
-                    错误)) {
+                    共享 ? &文件 : NULL, &项->依赖, 错误)) {
         成功 = false;
     }
     列表释放(&命令);
     if (!成功) {
-        pkg删除目录(包目录, NULL);
+        if (共享) {
+            删除包文件(已安装, 项->名称, 包目录相对, 包目录, &文件);
+        } else {
+            pkg删除目录(包目录, NULL);
+        }
+        列表释放(&文件);
         return false;
     }
+    列表释放(&文件);
     if (!写已安装(已安装文件, 已安装, 错误)) {
         return false;
     }
@@ -1359,9 +1577,36 @@ static bool 命令已安装文件(const char *根, const char *已安装文件,
     char 完整[PATH_MAX];
     拼接路径(完整, sizeof(完整), 根, 项->目录);
     追加格式(输出, "%s\n", 完整);
-    bool 成功 = 遍历文件(完整, 项->目录, 输出, 错误);
+    bool 成功 = true;
+    if (项->文件.数量 > 0) {
+        for (size_t 索引 = 0; 索引 < 项->文件.数量; 索引++) {
+            追加格式(输出, "%s/%s/%s\n", 根, 项->目录,
+                     项->文件.项[索引]);
+        }
+    } else {
+        成功 = 遍历文件(完整, 项->目录, 输出, 错误);
+    }
     释放已安装(&已安装);
     return 成功;
+}
+
+static bool 命令被其他包拥有(const 已安装表 *表, const char *当前名称,
+                              const char *基名)
+{
+    for (size_t 索引 = 0; 索引 < 表->数量; 索引++) {
+        const 已安装项 *项 = &表->项[索引];
+        if (strcmp(项->名称, 当前名称) == 0) {
+            continue;
+        }
+        for (size_t 序号 = 0; 序号 < 项->命令.数量; 序号++) {
+            const char *斜杠 = strrchr(项->命令.项[序号], '/');
+            const char *其他 = 斜杠 ? 斜杠 + 1 : 项->命令.项[序号];
+            if (strcmp(其他, 基名) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static bool 命令卸载(const char *根, const char *已安装文件,
@@ -1382,9 +1627,27 @@ static bool 命令卸载(const char *根, const char *已安装文件,
             成功 = false;
             continue;
         }
+        bool 被依赖 = false;
+        for (size_t 序号 = 0; 序号 < 已安装.数量; 序号++) {
+            已安装项 *其他 = &已安装.项[序号];
+            if (strcmp(其他->名称, 项->名称) != 0 &&
+                列表包含(&其他->依赖, 项->名称)) {
+                追加格式(输出, ":: %s is required by %s\n", 项->名称,
+                        其他->名称);
+                被依赖 = true;
+                break;
+            }
+        }
+        if (被依赖) {
+            成功 = false;
+            continue;
+        }
         for (size_t 序号 = 0; 序号 < 项->命令.数量; 序号++) {
             const char *斜杠 = strrchr(项->命令.项[序号], '/');
             const char *基名 = 斜杠 ? 斜杠 + 1 : 项->命令.项[序号];
+            if (命令被其他包拥有(&已安装, 项->名称, 基名)) {
+                continue;
+            }
             char 包装[PATH_MAX];
             int 长度 = snprintf(包装, sizeof(包装), "%s/bin/%s", 根, 基名);
             if (长度 > 0 && (size_t)长度 < sizeof(包装)) {
@@ -1397,9 +1660,13 @@ static bool 命令卸载(const char *根, const char *已安装文件,
             成功 = false;
             break;
         }
-        if (!pkg删除目录(目录, 错误)) {
-            成功 = false;
-            break;
+        if (项->文件.数量 > 0) {
+            删除包文件(&已安装, 项->名称, 项->目录, 目录, &项->文件);
+        } else if (strncmp(项->目录, "pkg/", 4) == 0) {
+            if (!pkg删除目录(目录, 错误)) {
+                成功 = false;
+                break;
+            }
         }
         追加格式(输出, "  removed %s %s\n", 项->名称, 项->版本);
         移除已安装(&已安装, 项->名称);
