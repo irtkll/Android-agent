@@ -83,6 +83,7 @@ target_link_libraries(agent_host_exec PRIVATE
     ${android-log}
 )
 target_link_options(agent_host_exec PRIVATE
+    "LINKER:-rpath,$ORIGIN"
     -Wl,--gc-sections)
 
 set_target_properties(agent_host_exec PROPERTIES
@@ -125,5 +126,5 @@ target_link_libraries(agentnative PRIVATE
     ${CMAKE_DL_LIBS}
     ${android-log}
 )
-target_link_options(agentnative PRIVATE -Wl,--gc-sections)
+target_link_options(agentnative PRIVATE "LINKER:-rpath,$ORIGIN" -Wl,--gc-sections)
 set_target_properties(agentnative PROPERTIES C_VISIBILITY_PRESET hidden)
