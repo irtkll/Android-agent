@@ -54,8 +54,8 @@ android {
         /* 新宿主用 posix_spawn 启动插件 runner，bionic 从 API 28 提供。 */
         minSdk = 28
         targetSdk = 35
-        versionCode = 68
-        versionName = '0.7.1'
+        versionCode = 69
+        versionName = '0.7.2'
 
         ndk {
             abiFilters(*目标ABI)
@@ -89,7 +89,9 @@ android {
                     'proguard-rules.pro'
             externalNativeBuild {
                 cmake {
-                    arguments '-DCMAKE_BUILD_TYPE=Release'
+                    arguments '-DCMAKE_BUILD_TYPE=Release',
+                              '-DCMAKE_C_FLAGS_RELEASE=-Oz -DNDEBUG -fomit-frame-pointer',
+                              '-DCMAKE_CXX_FLAGS_RELEASE=-Oz -DNDEBUG -fomit-frame-pointer'
                 }
             }
         }
@@ -108,6 +110,10 @@ android {
 
     packaging {
         jniLibs {
+            useLegacyPackaging = true
+            excludes += ['**/sdk_example_*']
+        }
+        dex {
             useLegacyPackaging = true
         }
     }

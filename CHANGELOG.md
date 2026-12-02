@@ -1,5 +1,13 @@
 # 变更清单（2026-11-06）
 
+## APK 精简（0.7.2，2026-12-03）
+
+- 版本 0.7.2（versionCode 69）；release APK 从 6.26 MiB 降到 3.76 MiB（-40%）。
+- `yyjson`、`mbedtls`/`mbedx509`/`mbedcrypto` 在 Android 上改为共享库，所有插件共用一份；插件通过 `$ORIGIN` RUNPATH 从同目录加载，不再各自静态复制。
+- Release 改用 `-Oz` + `-Wl,--icf=safe`，`mbedtls`/`yyjson` 仍保留 `-O3`；移除 `cmake/ThirdParty.cmake` 里污染全局 CFLAGS 的 `-O3`。
+- `classes.dex` 使用 legacy packaging 压缩；APK 不再打包 `sdk_example_*.so` 测试插件。
+- 真机验证：全部 15 个插件在 App 安装目录下 `dlopen RTLD_NOW` 成功，App 正常启动。
+
 ## GCC 16.2.0 Android 宿主工具链（0.7.1，2026-12-03）
 
 - 版本 0.7.1（versionCode 68）。

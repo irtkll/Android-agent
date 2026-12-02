@@ -14,9 +14,13 @@ endif()
 
 set(CMAKE_C_FLAGS_DEBUG "-g -O1" CACHE STRING "" FORCE)
 # API 28 的 bionic 不导出 __tls_get_addr；-flto 会让 _Thread_local 从
-# emutls 降级成 general-dynamic TLS，链接直接失败。Android 发布版保留
-# -O3，但关闭 LTO。
-set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG -fomit-frame-pointer" CACHE STRING "" FORCE)
+# emutls 降级成 general-dynamic TLS，链接直接失败。Android 发布版关闭
+# LTO，用 -Oz 压缩体积。
+set(CMAKE_C_FLAGS_RELEASE "-Oz -DNDEBUG -fomit-frame-pointer" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_RELEASE "-Oz -DNDEBUG -fomit-frame-pointer" CACHE STRING "" FORCE)
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    add_link_options(-Wl,--icf=safe)
+endif()
 
 # App JNI 与宿主 frontend 共享的协议/构建 ID。versionCode 变化时 root 模式
 # 旧宿主会被拒绝 attach 并重启，避免加载上一版插件。
@@ -79,6 +83,7 @@ target_link_libraries(agent_host_exec PRIVATE
     ${android-log}
 )
 target_link_options(agent_host_exec PRIVATE
+    "LINKER:-rpath,$ORIGIN"
     -Wl,--gc-sections)
 
 set_target_properties(agent_host_exec PROPERTIES
@@ -121,5 +126,5 @@ target_link_libraries(agentnative PRIVATE
     ${CMAKE_DL_LIBS}
     ${android-log}
 )
-target_link_options(agentnative PRIVATE -Wl,--gc-sections)
+target_link_options(agentnative PRIVATE "LINKER:-rpath,$ORIGIN" -Wl,--gc-sections)
 set_target_properties(agentnative PROPERTIES C_VISIBILITY_PRESET hidden)
