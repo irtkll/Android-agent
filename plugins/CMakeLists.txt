@@ -93,7 +93,6 @@ function(add_agent_plugin target_name source_file descriptor_var plugin_id)
         -Wl,--exclude-libs,libp256m.a)
     if(ANDROID)
         target_link_options(${target_name} PRIVATE
-            "LINKER:-rpath,$ORIGIN"
             -Wl,--unresolved-symbols=ignore-all)
     endif()
     set_target_properties(${target_name} PROPERTIES
@@ -169,9 +168,6 @@ target_link_options(agent_plugin_core PRIVATE
     -Wl,--exclude-libs,libmbedcrypto.a
     -Wl,--exclude-libs,libeverest.a
     -Wl,--exclude-libs,libp256m.a)
-if(ANDROID)
-    target_link_options(agent_plugin_core PRIVATE "LINKER:-rpath,$ORIGIN")
-endif()
 set_target_properties(agent_plugin_core PROPERTIES
     PREFIX "lib"
     OUTPUT_NAME "agent_plugin_core"

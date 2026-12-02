@@ -843,6 +843,18 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
     }
     释放缓冲(&旧内容);
 
+    /* 宿主会在插件启动失败时把插件写进 disabled_plugins。换构建后旧列表
+     * 可能来自已经修复的旧版本（或坏版本），不能继续沿用；只保留同一
+     * build id 下的运行时启停状态。 */
+    bool 保留禁用 = false;
+    if (旧) {
+        yyjson_val *旧根 = yyjson_doc_get_root(旧);
+        yyjson_val *旧构建 = yyjson_obj_get(旧根, "build_id");
+        const char *构建 = yyjson_is_str(旧构建)
+                               ? yyjson_get_str(旧构建) : NULL;
+        保留禁用 = 构建 && strcmp(构建, AGENT_BUILD_ID) == 0;
+    }
+
     yyjson_mut_doc *文档 = yyjson_mut_doc_new(NULL);
     if (!文档) {
         yyjson_doc_free(旧);
@@ -852,6 +864,7 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
     yyjson_mut_val *根 = yyjson_mut_obj(文档);
     yyjson_mut_doc_set_root(文档, 根);
     yyjson_mut_obj_add_str(文档, 根, "log_level", "warn");
+    yyjson_mut_obj_add_strcpy(文档, 根, "build_id", AGENT_BUILD_ID);
     char 控制套接字[PATH_MAX];
     snprintf(控制套接字, sizeof(控制套接字), "%s/host.sock", 文件目录);
     yyjson_mut_obj_add_strcpy(文档, 根, "control_socket", 控制套接字);
@@ -954,7 +967,7 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
     yyjson_mut_val *禁用 = yyjson_mut_arr(文档);
     追加禁用列表(文档, 禁用,
                  yyjson_obj_get(源根, "disabled_plugins"));
-    if (旧) {
+    if (旧 && 保留禁用) {
         追加禁用列表(文档, 禁用,
                      yyjson_obj_get(yyjson_doc_get_root(旧),
                                    "disabled_plugins"));

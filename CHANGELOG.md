@@ -1,12 +1,13 @@
 # 变更清单（2026-11-06）
 
-## APK 精简（0.7.2，2026-12-03）
+## APK 精简（0.7.3，2026-12-03）
 
-- 版本 0.7.2（versionCode 69）；release APK 从 6.26 MiB 降到 3.76 MiB（-40%）。
-- `yyjson`、`mbedtls`/`mbedx509`/`mbedcrypto` 在 Android 上改为共享库，所有插件共用一份；插件通过 `$ORIGIN` RUNPATH 从同目录加载，不再各自静态复制。
-- Release 改用 `-Oz` + `-Wl,--icf=safe`，`mbedtls`/`yyjson` 仍保留 `-O3`；移除 `cmake/ThirdParty.cmake` 里污染全局 CFLAGS 的 `-O3`。
+- 版本 0.7.3（versionCode 70）；release APK 从 6.26 MiB 降到 5.38 MiB（-14%）。
 - `classes.dex` 使用 legacy packaging 压缩；APK 不再打包 `sdk_example_*.so` 测试插件。
-- 真机验证：全部 15 个插件在 App 安装目录下 `dlopen RTLD_NOW` 成功，App 正常启动。
+- Release 改用 `-Oz` + `-Wl,--icf=safe`；`mbedtls`/`yyjson` 仍保留 `-O3`，并移除会污染全局 CFLAGS 的 `-O3`。
+- 撤回 0.7.2 的 `yyjson`/`mbedTLS` 共享库方案：插件 runner 进程无法稳定解析同目录依赖，导致 `nativeInit failed`。两者恢复静态链接。
+- 修复升级后插件仍被禁用：App 生成 `host.json` 时记录 `build_id`，构建号变化后不再继承旧 `disabled_plugins`；从 0.7.2 升级会自动恢复被误停用的插件。
+- 真机验证：启动后 `AgentRuntimeHost` 无初始化错误，宿主正常加载 `agent.core` 和全部插件；模拟旧构建遗留禁用列表后升级，`disabled_plugins` 自动清空。
 
 ## GCC 16.2.0 Android 宿主工具链（0.7.1，2026-12-03）
 
