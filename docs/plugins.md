@@ -750,6 +750,30 @@ Gitee 仓库提供：`busybox`、`git`、`python`、`bash`、`coreutils`、`curl
 | `su` | 已 root 的 Android | 纯 adb（root shell）：`su -c` 执行 `uiautomator`/`input`/`screencap`，不调用无障碍 |
 | `auto` | 默认 | Android 只接受 accessibility；服务被系统关闭时明确报错，不再静默切 adb；桌面用 adb |
 
+### device_system（普通 App 系统能力）
+
+`device_system` 不依赖 root、ADB 或无障碍后端，直接在 App 进程里调用普通
+Android API：
+
+- `volume_get` / `volume_set` / `volume_adjust`：AudioManager，直接改媒体/
+  闹钟/通知/铃声/系统音量，不弹音量面板。
+- `alarm_set`：`AlarmClock.ACTION_SET_ALARM`，默认 `SKIP_UI=true`；支持
+  `hour`/`minute`/`days`/`message`/`vibrate`。标准闹钟 API 只保证新增。
+- `timer_set`：`AlarmClock.ACTION_SET_TIMER`，`seconds`，默认 `SKIP_UI=true`。
+- `calendar_list` / `calendar_events` / `calendar_add` / `calendar_update` /
+  `calendar_delete`：CalendarContract。需要 `READ_CALENDAR`/`WRITE_CALENDAR`
+  运行时权限；缺权限时先调用 `calendar_request`，用户在系统对话框授权一次，
+  之后直接读写，不打开日历界面。
+- `dial` / `sms_compose` / `settings_open`：公开 Intent，按语义会打开系统
+  界面；不需要 root，但不会静默完成。
+
+`calendar_events` 用 `begin_ms`/`end_ms`（epoch 毫秒）查实例；`calendar_add`
+需要 `title`、`begin_ms`、`end_ms`，可选 `calendar_id`、`timezone`、
+`description`、`location`、`all_day`、`reminder_minutes`；不传
+`calendar_id` 时自动选第一个可写日历。`calendar_update`/`calendar_delete`
+用 `event_id`。修改/删除时钟 App 里已有的闹钟不属于标准 API，不能用这套
+普通权限完成。
+
 Android 设置页把设备控制拆成四个模式：无障碍、经典 ADB、无线调试、Root，
 并有一个独立的“启用设备控制”开关。选择模式只保存选择，不立即切后端；
 打开开关时才调用 `device_backend` 激活。激活失败（无障碍服务没开、经典

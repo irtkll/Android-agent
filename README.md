@@ -46,6 +46,7 @@ Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `
 - 插件运行期启用/停用/卸载/重载；进程插件 SHA-256 校验 + `.verified/` 私有副本防 TOCTOU。
 - 工作区热切换、UI slot 热替换、字体热替换。
 - 内置安卓操作资料库（`skills/安卓操作手册.md` + 各品牌分册），随 APK 复制到全局技能目录，模型用 `skill_list` / `skill_read` 按需读取。
+- 普通 App 系统能力：`device_system` 直接调音量、新增闹钟/计时器、读写日历日程（日历首次授权一次），不需要 root/ADB，也不需要打开界面。
 
 ## 界面
 

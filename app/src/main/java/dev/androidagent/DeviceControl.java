@@ -6,6 +6,10 @@ public final class DeviceControl {
     }
 
     public static String handle(String requestJson) {
+        String system = SystemActions.handleIfSystem(requestJson);
+        if (system != null) {
+            return system;
+        }
         return DeviceAccessibilityService.handleRequest(
                 requestJson, DeviceAccessibilityService.getInstance());
     }

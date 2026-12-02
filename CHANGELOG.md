@@ -1,5 +1,20 @@
 # 变更清单（2026-11-06）
 
+## 普通 App 系统能力（0.7.0，2026-12-02）
+
+- 版本 0.7.0（versionCode 67）。
+- 新增 `device_system` 工具，走 App 进程普通权限，不需要 root/ADB/无障碍后端：
+  - `volume_get/set/adjust`：AudioManager 直接改媒体/闹钟/通知/铃声/系统音量，不弹音量面板。
+  - `alarm_set`：`AlarmClock.ACTION_SET_ALARM` + `SKIP_UI`；支持小时/分钟/重复日/标签/振动。
+  - `timer_set`：`ACTION_SET_TIMER` + `SKIP_UI`。
+  - `calendar_list/events/add/update/delete`：CalendarContract 直接读写日程；首次需要 `READ_CALENDAR`/`WRITE_CALENDAR` 运行时授权（`calendar_request`）。
+  - `dial/sms_compose/settings_open`：公开 Intent，按语义打开系统界面。
+- Java 前端新增 `SystemActions`，`DeviceControl.handle` 先处理 `system` 请求，再回落到无障碍服务；不依赖设备控制开关，也不要求无障碍服务开启。
+- 新增 `READ_CALENDAR`、`WRITE_CALENDAR`、`MODIFY_AUDIO_SETTINGS` 清单权限；日历只在首次使用时请求授权。
+- 真机验证：音量读取、日历列日历、在本地日历新增/修改/删除测试日程均成功；通过 `device_tool_probe` 验证 `device_system` 工具链。
+- 修复 App 进程被杀后 `frontend.android` 被宿主误标为停用：构造启动配置时继续过滤该 ID，并在 `AgentRuntimeHost.ensureStarted()` 复用已存活宿主时检查一次，发现停用就重新启用。依赖它的 `tools.device`/`device.sense`/`runtime.background` 是可选依赖，不会被级联停用，只是前端相关能力降级。
+- 标准 `AlarmClock` API 只保证新增闹钟；修改/删除时钟 App 里已有闹钟仍需 OEM 接口、无障碍或 root。
+
 ## 独立依赖包与转换工具（0.6.0，2026-12-02）
 
 - 版本 0.6.0（versionCode 66）。

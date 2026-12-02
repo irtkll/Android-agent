@@ -11,6 +11,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -70,6 +71,10 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         return INSTANCE;
     }
 
+    public NativeAgentActivity activity() {
+        return ui;
+    }
+
     /** 总开关只属于应用功能；宿主启动时把 device.sense 插件状态同步到偏好。 */
     private static void 同步感知插件状态(Context context) {
         final boolean 目标 = senseEnabled(context);
@@ -114,6 +119,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 context.getFilesDir().getAbsolutePath());
         if (AgentBridge.nativeInitialized()) {
             INSTANCE.startPump();
+            确保前端插件启用();
             同步感知插件状态(context);
             监听无线调试(context);
             尝试开启无线调试(context);
@@ -126,6 +132,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 context.getFilesDir().getAbsolutePath(), INSTANCE, root);
         if (成功) {
             INSTANCE.startPump();
+            确保前端插件启用();
             同步感知插件状态(context);
             监听无线调试(context);
             尝试开启无线调试(context);
@@ -134,6 +141,38 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
             Log.e("AgentRuntimeHost", "nativeInit failed mode=" + mode);
         }
         return 成功;
+    }
+
+    /** App 进程被杀时，frontend.android 的 runner 会因 UI socket EOF 退出；
+     * 宿主可能把它记为停用，而 nativeInit 复用还活着的宿主时不会重建配置。
+     * 这里在每次 attach 前检查一次并重新启用，避免 UI 永远连不上。 */
+    private static void 确保前端插件启用() {
+        try {
+            String json = AgentBridge.nativePlugins();
+            if (json == null) {
+                return;
+            }
+            JSONArray plugins = new JSONObject(json).optJSONArray("plugins");
+            if (plugins == null) {
+                return;
+            }
+            for (int 索引 = 0; 索引 < plugins.length(); 索引++) {
+                JSONObject 项 = plugins.optJSONObject(索引);
+                if (项 == null ||
+                        !"frontend.android".equals(项.optString("id", ""))) {
+                    continue;
+                }
+                if (!项.optBoolean("enabled", true)) {
+                    AgentBridge.nativePluginSetEnabledResult(
+                            "frontend.android", true);
+                    Log.i("AgentRuntimeHost",
+                            "re-enabled frontend.android after UI disconnect");
+                }
+                return;
+            }
+        } catch (Throwable 错误) {
+            Log.w("AgentRuntimeHost", "frontend plugin check failed", 错误);
+        }
     }
 
     /** ADB 助手以 shell 身份运行。debug 版由 shell 用 run-as 读私有目录；

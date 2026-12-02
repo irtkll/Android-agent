@@ -6346,6 +6346,54 @@ static const ag_tool_spec 外壳规格 = {
     .破坏性 = true,
 };
 
+static const ag_tool_spec 系统规格 = {
+    .名称 = "device_system",
+    .描述 = "用普通 App 权限直接调用系统能力，不需要 root/ADB："
+            "音量读写/调整、新增闹钟、新增计时器、日历日程列出/新增/修改/"
+            "删除。音量、闹钟、日历都不打开界面；日历第一次用需要调用 "
+            "calendar_request，让用户授权 READ_CALENDAR/WRITE_CALENDAR。"
+            "dial/sms_compose/settings_open 是公开 Intent，会打开系统界面。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"action\":{\"type\":\"string\",\"enum\":[\"volume_get\","
+        "\"volume_set\",\"volume_adjust\",\"alarm_set\",\"timer_set\","
+        "\"calendar_request\",\"calendar_list\",\"calendar_events\","
+        "\"calendar_add\",\"calendar_update\",\"calendar_delete\","
+        "\"dial\",\"sms_compose\",\"settings_open\"]},"
+        "\"stream\":{\"type\":\"string\",\"enum\":[\"music\",\"alarm\","
+        "\"notification\",\"ring\",\"system\"]},"
+        "\"level\":{\"type\":\"integer\"},"
+        "\"percent\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},"
+        "\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\"]},"
+        "\"hour\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":23},"
+        "\"minute\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":59},"
+        "\"days\":{\"type\":\"array\",\"items\":{\"type\":\"integer\","
+        "\"minimum\":1,\"maximum\":7}},"
+        "\"message\":{\"type\":\"string\"},"
+        "\"skip_ui\":{\"type\":\"boolean\"},"
+        "\"vibrate\":{\"type\":\"boolean\"},"
+        "\"seconds\":{\"type\":\"integer\",\"minimum\":1},"
+        "\"calendar_id\":{\"type\":\"integer\"},"
+        "\"event_id\":{\"type\":\"integer\"},"
+        "\"title\":{\"type\":\"string\"},"
+        "\"description\":{\"type\":\"string\"},"
+        "\"location\":{\"type\":\"string\"},"
+        "\"begin_ms\":{\"type\":\"integer\"},"
+        "\"end_ms\":{\"type\":\"integer\"},"
+        "\"timezone\":{\"type\":\"string\"},"
+        "\"all_day\":{\"type\":\"boolean\"},"
+        "\"reminder_minutes\":{\"type\":\"integer\",\"minimum\":0},"
+        "\"number\":{\"type\":\"string\"},"
+        "\"body\":{\"type\":\"string\"},"
+        "\"page\":{\"type\":\"string\",\"enum\":[\"settings\",\"wifi\","
+        "\"bluetooth\",\"apps\",\"notifications\",\"accessibility\","
+        "\"sound\",\"display\",\"battery\"]}},"
+        "\"required\":[\"action\"],\"additionalProperties\":false}",
+    .只读 = false,
+    .需要授权 = false,
+    .破坏性 = false,
+};
+
 static const ag_tool_spec 等待规格 = {
     .名称 = "device_wait",
     .描述 = "等待手机 UI 稳定（最多 10 秒）。",
@@ -6784,6 +6832,37 @@ static int 设备后端工具(void *用户, const char *参数JSON,
     return AG_OK;
 }
 
+static int 设备系统工具(void *用户, const char *参数JSON,
+                        ag_tool_output *输出, const ag_tool_exec *执行,
+                        ag_error *错误)
+{
+    设备状态 *状态 = (设备状态 *)用户;
+    yyjson_doc *参数 = 解析参数文档(参数JSON, 错误);
+    if (!参数) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_INVALID;
+    }
+    yyjson_mut_doc *请求 = 新无障碍请求("system");
+    bool 成功 = 请求 != NULL;
+    if (成功) {
+        yyjson_mut_val *副本 = yyjson_val_mut_copy(
+            请求, yyjson_doc_get_root(参数));
+        if (!副本) {
+            成功 = false;
+        } else {
+            yyjson_mut_val *根 = yyjson_mut_doc_get_root(请求);
+            yyjson_mut_obj_add_val(请求, 根, "params", 副本);
+        }
+    }
+    yyjson_doc_free(参数);
+    if (!成功) {
+        if (请求) {
+            yyjson_mut_doc_free(请求);
+        }
+        return 工具错误(输出, "out of memory");
+    }
+    return 无障碍动作(状态, 执行, 请求, 0, 输出, 错误);
+}
+
 typedef struct 设备工具入口 {
     const ag_tool_spec *规格;
     ag_tool_execute_fn 执行;
@@ -6808,6 +6887,7 @@ static const 设备工具入口 设备工具表[] = {
     {&浮窗规格, 设备浮窗工具},
     {&应用规格, 设备应用工具},
     {&外壳规格, 设备外壳工具},
+    {&系统规格, 设备系统工具},
     {&等待规格, 设备等待工具},
     {&音频规格, 设备音频工具},
     {&后端规格, 设备后端工具},
