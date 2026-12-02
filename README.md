@@ -112,15 +112,19 @@ Android 配置：`/data/data/dev.androidagent/files/config.json`；默认工作�
 - `pkg`：yay/pacman 风格命令，例如 `pkg -Sy --repo <url>`、`pkg -Ss python`、`pkg -Si python`、`pkg -S busybox git python`、`pkg -Q`、`pkg -Ql busybox`、`pkg -R busybox`、`pkg -Syu`、`pkg -Sc`。它只解析我们的 `repo.json` 和自包含 `.tar.gz`，不直接读取 `.deb`。
 - 包转换工具：`scripts/build-toolchain-bundles.py` 从 Termux 仓库解析依赖闭包，把每个 `.deb` 各自转换成我们的 `.tar.gz`，并在 `repo.json` 写入我们的 `deps` 边。例如 `python3 scripts/build-toolchain-bundles.py --package jq --package tree --output /tmp/aa-repo`，然后 `pkg -Sy --repo file:///tmp/aa-repo/repo.json`；`jq` 和 `oniguruma` 是独立包，可单独安装/升级/卸载。上传后把 `--base-url` 指到 CDN/Gitee 即可。
 - 预转换常用工具：busybox、git、python、python-pip、bash、coreutils、curl、jq、less、nano、openssh、tree 及其依赖包；都来自 Termux aarch64 包，安装到共享 `<toolchain>/usr`。旧 bundle 与拆分包同名同版本，`-Syu` 不会自动迁移，需要 `pkg -S <name>` 强制重装一次。
-- 默认索引（已写入插件 `repo_url`，`pkg -Sy` 即可）：`https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`；Gitee Release `toolchain-v2` 提供 49 个拆分包的直链（`toolchain-v1` 保留旧的 11 个 bundle）。早期 bundle 的蓝奏云镜像仍在 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），拆分包目前直接走 Gitee。
+- `gcc` 16.2.0：真正的 GCC C 编译器（Android bionic 动态宿主版，非 Clang wrapper），包含 `cc1`、binutils 和 bionic sysroot；`pkg -S gcc` 后可直接 `gcc hello.c -o hello`。当前只启用 C，暂不支持 C++，也不是静态版。
+- `gcc-mingw64` / `gcc-mingw32`：同样在 Android 上运行的 GCC 16.2.0，target 分别是 `x86_64-w64-mingw32` / `i686-w64-mingw32`，安装后命令为 `x86_64-w64-mingw32-gcc` / `i686-w64-mingw32-gcc`，可以直接生成 Windows `.exe`，可与 Android 的 `gcc` 共存。
+- `gcc-linux64` / `gcc-linux32` / `gcc-linux-arm64` / `gcc-linux-armhf`：Linux 交叉 GCC 16.2.0，target 为 `x86_64-linux-gnu` / `i686-linux-gnu` / `aarch64-linux-gnu` / `arm-linux-gnueabihf`。每个包自带目标 binutils、glibc sysroot 和同版本 libgcc/CRT，安装后使用 `x86_64-linux-gnu-gcc`、`i686-linux-gnu-gcc`、`aarch64-linux-gnu-gcc`、`arm-linux-gnueabihf-gcc` 生成对应架构的 Linux ELF，可与 Android `gcc`、MinGW 包同时安装。
+- 默认索引（已写入插件 `repo_url`，`pkg -Sy` 即可）：`https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`；Gitee Release `toolchain-v2` 提供 56 个包的直链（`toolchain-v1` 保留旧的 11 个 bundle）。早期 bundle 的蓝奏云镜像仍在 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），拆分包目前直接走 Gitee。
 - Android 上用 `LD_PRELOAD` 执行垫片（`platform/android/exec_shim.c`）接管工具链和 workspace 内的 `exec*`/`posix_spawn*`：ELF 交给 `/system/bin/linker64`，脚本按 shebang 解释，git helper、pip 子进程、编译产物和 venv 都能启动。不需要 root、ADB 或修改 targetSdk。
 - 安装前强制校验 `sha256`；解包前拒绝绝对路径、绝对链接和逃出包根的 `..`；转换工具在打包时已把 Termux 绝对符号链接改写成相对链接。`arch` 支持 `arm64-v8a`/`x86_64`/`armeabi-v7a`/`x86`/`any`。
 - 仓库索引 `repo.json` 和用法见 [docs/plugins.md](docs/plugins.md#toolspkg设备端工具链)。
-- 编译器和 `make` 暂未打包；后续补 TCC 或 NDK 交叉编译。
+- `make` 暂未打包；GCC 16.2.0 已提供。
 
 ## 文档
 
 - [核心设计](docs/design.md)
+- [GCC 16.2.0 Android 宿主构建记录](docs/gcc-android.md)
 - [DSH 对照与迁移](docs/dsh-alignment.md)
 - [运行架构](docs/architecture.md)
 - [插件开发](docs/plugins.md)

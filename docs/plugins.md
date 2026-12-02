@@ -683,14 +683,15 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
 - 当前公共仓库：
   - Gitee 索引 `https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`
   - Gitee Release `https://gitee.com/eeeeei/androidagent-toolchain/releases/tag/toolchain-v2`
-    （49 个拆分包的直链；`toolchain-v1` 保留旧 bundle）
+    （56 个包的直链；`toolchain-v1` 保留旧 bundle）
   - 蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），
     仅覆盖早期 bundle；拆分包目前直接走 Gitee
 - 预编译包：busybox 1.38.0、git 2.56.1、CPython 3.14.10、bash 5.3.20、
   coreutils 9.12、curl 8.23.0、jq 1.8.2、less 710、nano 9.3、openssh 10.6p2、
-  tree 2.3.2 及其依赖包，共 49 个独立包。全部由
-  `scripts/build-toolchain-bundles.py` 从 Termux aarch64 `.deb` 转换；需要
-  跨架构时再补 x86_64 包。编译器和 `make` 暂未打包。
+  tree 2.3.2 及其依赖包，共 49 个 Termux 转换包，另有 `gcc` / `gcc-mingw64` / `gcc-mingw32` /
+  `gcc-linux64` / `gcc-linux32` / `gcc-linux-arm64` / `gcc-linux-armhf` 宿主包。全部由
+  `scripts/build-toolchain-bundles.py`/GCC 构建流程生成；需要跨架构时再补 x86_64 包。
+  `make` 暂未打包。
 - 生成/转换工具：`scripts/build-toolchain-bundles.py`（默认清华 Termux 镜像；
   用 `--mirror`/`TERMUX_MIRROR` 换镜像，`LANZOU_BASE`/`FALLBACK_BASE` 生成
   Gitee 精选包的地址）。重新生成会改变归档哈希，需要重新上传并更新
@@ -736,6 +737,21 @@ pkg -S --needed jq tree
 Gitee 仓库提供：`busybox`、`git`、`python`、`bash`、`coreutils`、`curl`、
 `jq`、`less`、`nano`、`openssh`、`tree`，以及它们各自的依赖包。全部由同一
 转换脚本从 Termux aarch64 `.deb` 生成，安装到共享 `<toolchain>/usr`。
+
+另外提供 `gcc` 16.2.0：真正的 GCC（不是 Clang wrapper）Android bionic 动态
+宿主版，包含 `cc1`、`as`、`ld`、binutils、bionic sysroot 和 compiler-rt
+builtins。当前只启用 C 前端，暂不支持 C++，也不是静态版；通过执行垫片的
+`linker64` 运行，不依赖 root/ADB。`gcc-mingw64` / `gcc-mingw32` 是同一宿主
+上的 Windows 交叉 GCC，target 分别为 `x86_64-w64-mingw32` /
+`i686-w64-mingw32`，直接生成 PE `.exe`。`gcc-linux64` / `gcc-linux32` /
+`gcc-linux-arm64` / `gcc-linux-armhf` 是 Linux 交叉 GCC，target 分别为
+`x86_64-linux-gnu` / `i686-linux-gnu` / `aarch64-linux-gnu` /
+`arm-linux-gnueabihf`；每包自带目标 binutils、私有 glibc sysroot（x86_64/i686
+用宿主机 glibc 2.42，arm64/armhf 用 Debian 2.43）和配套 libgcc/CRT，生成对应
+架构的 Linux ELF，命令为
+`<target>-gcc`。`pkg` 会为每个包解到独立 `pkg/<name>-<version>` 目录；包内的
+`as`/`ld` 放在 `libexec/gcc/<target>/16.2.0/tools/`，驱动为
+`bin/xgcc-<target>`，因此四个包和 Android `gcc`、MinGW 包可以同时安装。
 
 ## tools.device（手机控制）
 

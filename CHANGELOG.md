@@ -1,5 +1,17 @@
 # 变更清单（2026-11-06）
 
+## GCC 16.2.0 Android 宿主工具链（0.7.1，2026-12-03）
+
+- 版本 0.7.1（versionCode 68）。
+- 新增 `gcc` 包：真正的 GCC 16.2.0 驱动 + `cc1`，运行在 Android aarch64/bionic 上，不是 Clang wrapper。
+- 构建方式：NDK r30 Clang 21 作为宿主编译器；`--host/--target=aarch64-linux-android28`；GMP/MPFR/MPC 用 NDK Clang 为 Android 重建；GNU binutils 2.45 同时构建 x86 target 版和 Android 宿主版；生成文件 `gcc/Makefile` 的 `PICFLAG/LD_PICFLAG` 改为 `-fPIE/-pie` 以通过 LLD。
+- 目标侧使用 NDK bionic sysroot（去掉头文件 Clang 专用宏）、compiler-rt builtins 作为 `libgcc.a`、Android `crtbegin_dynamic/crtend_android` 和 PIE 链接；GCC 驱动默认加 `-fno-use-linker-plugin -fPIE -pie -Wl,-dynamic-linker,/system/bin/linker64`。
+- 真机验证：`gcc --version` 输出 `GCC 16.2.0`；`gcc hello.c -o hello` 成功，`./hello` 打印 `hello gcc on android`。
+- 已上传 `gcc-16.2.0.tar.gz` 到 Gitee `toolchain-v2`，`repo.json` 现在 56 个包；`pkg -S gcc` 可安装。当前是 Android 动态 bionic 宿主版，只启用 C 前端，暂不支持 C++，不是静态版。
+- 新增 Android 宿主交叉 GCC：`gcc-mingw64`（target `x86_64-w64-mingw32`）和 `gcc-mingw32`（target `i686-w64-mingw32`）。安装后分别提供 `x86_64-w64-mingw32-gcc` / `i686-w64-mingw32-gcc`，可同时安装并与 Android `gcc` 共存；真机已验证 `win.c -> MS PE32+ executable`。
+- 新增 Linux 交叉 GCC 16.2.0：`gcc-linux64`（`x86_64-linux-gnu`）、`gcc-linux32`（`i686-linux-gnu`）、`gcc-linux-arm64`（`aarch64-linux-gnu`）、`gcc-linux-armhf`（`arm-linux-gnueabihf`）。每包自带目标 binutils、私有 glibc sysroot（x86 用宿主 glibc 2.42，arm 用 Debian 2.43）和配套 libgcc/CRT，入口为 `<target>-gcc`；四个包和 Android `gcc`、MinGW 包可同时安装。真机 App UID + 执行垫片已验证四种 target 均能编译；x86_64/i686 产物已在 Linux 主机实际运行。
+- Linux 交叉包使用 `--hard-dereference` 打包（避免 Android toybox/busybox tar 的硬链接兼容问题），并去掉 x86_64 sysroot CRT 的 `.sframe` 段以避免 binutils 2.45 告警；每目标的 `as`/`ld`/`xgcc` 都放在目标私有目录，不占用共享 `bin` 名。
+
 ## 普通 App 系统能力（0.7.0，2026-12-02）
 
 - 版本 0.7.0（versionCode 67）。
