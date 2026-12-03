@@ -763,12 +763,47 @@ static bool 同步无线端口(设备状态 *状态)
     adb无线配置 无线配置;
     ag_error 错误;
     清空错误(&错误);
-    if (adb读取无线配置(状态->ADB密钥, &无线配置, &错误) == AG_OK) {
-        无线配置.已配置 = true;
+    if (adb读取无线配置(状态->ADB密钥, &无线配置, &错误) == AG_OK &&
+        无线配置.已配置) {
         无线配置.端口 = 端口;
         (void)adb写入无线配置(状态->ADB密钥, &无线配置, &错误);
     }
     return true;
+}
+
+static void 清理无线运行态(设备状态 *状态)
+{
+    if (!状态) {
+        return;
+    }
+    状态->已准备 = false;
+    状态->ADB无线已配对 = false;
+    状态->ADB无线端口 = 0;
+    adb客户端关闭连接(&状态->内置ADB);
+}
+
+/* 配对被删除/系统撤销：清掉运行态和保存的 paired 标记，保留 wireless
+ * 认证方式，让设置页直接进入“重新配对”而不是反复重连旧端口。 */
+static void 标记无线配对失效(设备状态 *状态, ag_error *错误)
+{
+    清理无线运行态(状态);
+    adb无线配置 无线;
+    ag_error 忽略;
+    清空错误(&忽略);
+    if (adb读取无线配置(状态->ADB密钥, &无线, &忽略) == AG_OK) {
+        无线.已配置 = false;
+        无线.端口 = 0;
+        无线.设备GUID[0] = '\0';
+        if (strcmp(无线.授权, "wireless") != 0) {
+            复制字符串(无线.授权, "wireless", sizeof(无线.授权));
+        }
+        (void)adb写入无线配置(状态->ADB密钥, &无线, &忽略);
+    } else {
+        复制字符串(状态->ADB认证, "wireless", sizeof(状态->ADB认证));
+    }
+    设置错误(错误, AG_ERR_UNSUPPORTED,
+            "wireless adb pairing is missing or was revoked; open Device "
+            "control settings and re-pair Wireless debugging");
 }
 
 static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
@@ -781,6 +816,23 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
         return AG_ERR_UNSUPPORTED;
     }
     if (状态->已准备) {
+        /* 无线配对文件可能被用户删除/系统清理；不要让缓存的 已准备 继续
+         * 使用旧 TLS 连接。 */
+        if (状态->解析后端 == 设备后端_ADB && 状态->ADB内部 &&
+            strcmp(状态->ADB认证, "wireless") == 0) {
+            adb无线配置 无线;
+            ag_error 检查错误;
+            清空错误(&检查错误);
+            if (adb读取无线配置(状态->ADB密钥, &无线, &检查错误) ==
+                    AG_OK &&
+                (!无线.已配置 || 无线.端口 <= 0)) {
+                清理无线运行态(状态);
+                设置错误(错误, AG_ERR_UNSUPPORTED,
+                        "wireless adb pairing was removed; open Device "
+                        "control settings and re-pair Wireless debugging");
+                return AG_ERR_UNSUPPORTED;
+            }
+        }
         return AG_OK;
     }
     if (状态->后端 == 设备后端_自动) {
@@ -948,8 +1000,8 @@ static bool 刷新无线端点(设备状态 *状态)
     snprintf(状态->序列号, sizeof(状态->序列号), "127.0.0.1:%d", 端口);
     adb无线配置 无线;
     清空错误(&错误);
-    if (adb读取无线配置(状态->ADB密钥, &无线, &错误) == AG_OK) {
-        无线.已配置 = true;
+    if (adb读取无线配置(状态->ADB密钥, &无线, &错误) == AG_OK &&
+        无线.已配置) {
         复制字符串(无线.授权, "wireless", sizeof(无线.授权));
         复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
         无线.端口 = 端口;
@@ -1105,8 +1157,8 @@ static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
     }
     adb无线配置 无线配置;
     清空错误(错误);
-    if (adb读取无线配置(状态->ADB密钥, &无线配置, 错误) == AG_OK) {
-        无线配置.已配置 = true;
+    if (adb读取无线配置(状态->ADB密钥, &无线配置, 错误) == AG_OK &&
+        无线配置.已配置) {
         无线配置.端口 = 状态->ADB无线端口;
         (void)adb写入无线配置(状态->ADB密钥, &无线配置, 错误);
     }
@@ -1142,8 +1194,23 @@ static int 验证后端连接(设备状态 *状态, ag_error *错误)
         if (经典 == AG_OK) {
             return AG_OK;
         }
+        const char *消息 = 错误 && 错误->消息[0] ? 错误->消息 : "";
+        if (strstr(消息, "authenticate") || strstr(消息, "unauthorized") ||
+            strstr(消息, "permission") || strstr(消息, "handshake") ||
+            strstr(消息, "protocol fault") || strstr(消息, "TLS")) {
+            标记无线配对失效(状态, 错误);
+            return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+        }
+        状态->已准备 = false;
+        设置错误(错误, AG_ERR_IO,
+                "wireless adb is not reachable; turn on Wireless debugging "
+                "and retry, or re-pair if the pairing was removed");
+        return AG_ERR_IO;
     }
     if (结果码 != AG_OK) {
+        if (!错误 || !错误->消息[0]) {
+            设置错误(错误, AG_ERR_IO, "adb connection failed");
+        }
         return 结果码;
     }
     if (退出码 != 0) {
@@ -1185,6 +1252,28 @@ static int 执行设备命令(设备状态 *状态, const char *命令, int64_t 
         if (结果码 == AG_OK) {
             结果->退出码 = 退出码;
             清洗NUL(&结果->标准输出);
+            return AG_OK;
+        }
+        if (状态->ADB认证[0] &&
+            strcmp(状态->ADB认证, "wireless") == 0) {
+            const char *消息 = 错误 && 错误->消息[0] ? 错误->消息 : "";
+            if (strstr(消息, "authenticate") ||
+                strstr(消息, "unauthorized") ||
+                strstr(消息, "permission") ||
+                strstr(消息, "handshake") ||
+                strstr(消息, "protocol fault") ||
+                strstr(消息, "closed")) {
+                标记无线配对失效(状态, 错误);
+                return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+            }
+            状态->已准备 = false;
+            if (!消息[0]) {
+                设置错误(错误, AG_ERR_IO,
+                        "wireless adb connection failed; turn on Wireless "
+                        "debugging and retry, or re-pair if needed");
+            }
+        } else if (!错误 || !错误->消息[0]) {
+            设置错误(错误, AG_ERR_IO, "adb connection failed");
         }
         return 结果码;
     }
@@ -6699,10 +6788,13 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
     }
     bool 需要写入 = false;
     if (strcmp(动作, "forget") == 0) {
+        bool 原无线 = strcmp(状态->ADB认证, "wireless") == 0 ||
+                      strcmp(无线.授权, "wireless") == 0;
         无线.已配置 = false;
         无线.端口 = 0;
         无线.设备GUID[0] = '\0';
-        复制字符串(无线.授权, "classic", sizeof(无线.授权));
+        复制字符串(无线.授权, 原无线 ? "wireless" : "classic",
+                    sizeof(无线.授权));
         需要写入 = true;
     } else if (strcmp(动作, "set_port") == 0) {
         if (指定端口 <= 0 || 指定端口 > 65535) {
@@ -6812,6 +6904,9 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
     复制字符串(状态->ADB设备GUID, 无线.设备GUID,
                 sizeof(状态->ADB设备GUID));
     状态->已准备 = false;
+    if (strcmp(动作, "forget") == 0) {
+        adb客户端关闭连接(&状态->内置ADB);
+    }
     char *文本 = ADB状态JSON(状态);
     if (!文本) {
         return 工具错误(输出, "out of memory");

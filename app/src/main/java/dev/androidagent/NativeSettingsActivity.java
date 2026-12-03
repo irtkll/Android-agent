@@ -249,8 +249,12 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             int 状态 = 外壳.optInt("status", -1);
             String 错误 = 外壳.optString("error", "");
             if (状态 != 0) {
-                return new 工具结果(null,
-                        错误.isEmpty() ? "工具调用失败" : 错误);
+                return new 工具结果(
+                        null,
+                        错误.isEmpty()
+                                ? "工具调用失败（" + 工具 + "，status=" +
+                                        状态 + "）"
+                                : 错误);
             }
             String 文本 = 外壳.optString("text", "");
             JSONObject 数据;
