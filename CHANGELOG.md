@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## PROOT 容器（2026-12-03）
+
+- 从 Termux 转换并上传 `proot` 5.1.107.104 及其依赖 `libtalloc` 2.5.0、`libandroid-shmem` 0.7；`repo.json` 现在 59 个包。
+- `proot` 注册了 `PROOT_LOADER=@{PREFIX}/libexec/proot/loader` 和 `PROOT_TMP_DIR=@{PREFIX}/../tmp`，不依赖 Termux 目录。
+- 真机 App UID 验证：`proot --version` 和 `proot -r / /system/bin/sh` 正常；可运行 aarch64 Linux rootfs，x86_64 仍需 qemu/桌面环境。
+- 技能文档新增 PROOT 容器用法。
+
 ## APK 精简与初始化修复（0.7.4，2026-12-03）
 
 - 版本 0.7.4（versionCode 71）；恢复 `yyjson`/`mbedTLS` 共享库，APK 3.76 MiB。

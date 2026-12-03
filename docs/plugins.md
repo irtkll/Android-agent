@@ -683,12 +683,12 @@ Android 只禁止 App 对自己数据目录里的文件 `execve`；`linker64` �
 - 当前公共仓库：
   - Gitee 索引 `https://gitee.com/eeeeei/androidagent-toolchain/raw/master/repo.json`
   - Gitee Release `https://gitee.com/eeeeei/androidagent-toolchain/releases/tag/toolchain-v2`
-    （56 个包的直链；`toolchain-v1` 保留旧 bundle）
+    （59 个包的直链；`toolchain-v1` 保留旧 bundle）
   - 蓝奏云文件夹 `https://wwbqu.lanzoum.com/b004jxqwub`（密码 `arck`），
     仅覆盖早期 bundle；拆分包目前直接走 Gitee
 - 预编译包：busybox 1.38.0、git 2.56.1、CPython 3.14.10、bash 5.3.20、
   coreutils 9.12、curl 8.23.0、jq 1.8.2、less 710、nano 9.3、openssh 10.6p2、
-  tree 2.3.2 及其依赖包，共 49 个 Termux 转换包，另有 `gcc` / `gcc-mingw64` / `gcc-mingw32` /
+  tree 2.3.2、proot 5.1.107 及其依赖包，共 52 个 Termux 转换包，另有 `gcc` / `gcc-mingw64` / `gcc-mingw32` /
   `gcc-linux64` / `gcc-linux32` / `gcc-linux-arm64` / `gcc-linux-armhf` 宿主包。全部由
   `scripts/build-toolchain-bundles.py`/GCC 构建流程生成；需要跨架构时再补 x86_64 包。
   `make` 暂未打包。
@@ -752,6 +752,18 @@ builtins。当前只启用 C 前端，暂不支持 C++，也不是静态版；�
 `<target>-gcc`。`pkg` 会为每个包解到独立 `pkg/<name>-<version>` 目录；包内的
 `as`/`ld` 放在 `libexec/gcc/<target>/16.2.0/tools/`，驱动为
 `bin/xgcc-<target>`，因此四个包和 Android `gcc`、MinGW 包可以同时安装。
+
+`proot` 包从 Termux 转换，依赖 `libtalloc` 和 `libandroid-shmem`；`pkg -S proot`
+后命令在 `<toolchain>/bin/proot`。它没有 root 也能运行 aarch64 Linux rootfs：
+
+```sh
+proot -0 -r /path/to/alpine-rootfs -w / /bin/sh
+```
+
+包的环境里预置了 `PROOT_LOADER=@{PREFIX}/libexec/proot/loader` 和
+`PROOT_TMP_DIR=@{PREFIX}/../tmp`，不需要 Termux 的目录。PROOT 只做路径/权限
+虚拟化，不做 CPU 模拟：ARM 手机上只能运行 aarch64/arm Linux 程序，x86_64
+Linux 二进制仍需 qemu-user 或桌面环境。
 
 ## tools.device（手机控制）
 
