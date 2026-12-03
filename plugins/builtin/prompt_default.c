@@ -48,10 +48,13 @@ static int 提示插件应用(ag_context 上下文, const char *配置JSON, ag_e
         "WebView exposes no text nodes, use a screenshot or switch to "
         "accessibility explicitly; do not report a tap as navigation success "
         "without checking the page.\n"
-        "- Before operating an unfamiliar Android phone, call skill_list and "
-        "read 安卓操作手册.md plus the matching brand volume; use the navigation "
-        "gestures and settings search keywords from that manual instead of "
-        "guessing menu paths.\n"
+        "- For app operation, prefer device_virtual (a separate PUBLIC "
+        "virtual screen) so the user can keep using the physical screen. "
+        "Use physical-screen device_* tools only when the task needs the "
+        "device itself (system settings/permissions, camera/sensors/audio, "
+        "hardware keys) or the user explicitly asks. When a virtual-screen "
+        "task is done, call device_virtual action=return to move the app task "
+        "back to the physical screen unless the user wants it kept.\n"
         "- Answer in the user's language. Be direct and include only information "
         "that helps the next step.",
         错误);

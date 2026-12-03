@@ -49,13 +49,14 @@ public final class TraceSheet {
 
         root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(surface);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        root.addView(UiStyle.拖拽条(context));
 
         LinearLayout header = new LinearLayout(context);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding((int) (20 * density), (int) (16 * density),
-                (int) (20 * density), (int) (6 * density));
+        header.setPadding((int) (20 * density), (int) (8 * density),
+                (int) (12 * density), (int) (2 * density));
         root.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -65,37 +66,23 @@ public final class TraceSheet {
         header.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView title = new TextView(context);
-        title.setText("运行轨迹");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        title.setTextColor(onSurface);
-        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        TextView title = UiStyle.中粗(context, "运行轨迹", 19f, onSurface);
         titles.addView(title);
 
-        TextView sub = new TextView(context);
-        sub.setText(subtitle);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        sub.setTextColor(onSurfaceVariant);
+        TextView sub = UiStyle.文本(context, subtitle, 12f, onSurfaceVariant);
         sub.setSingleLine(true);
         sub.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        sub.setPadding(0, (int) (2 * density), 0, 0);
         titles.addView(sub);
 
-        TextView close = new TextView(context);
-        close.setText("关闭");
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        close.setTextColor(MaterialColors.getColor(context,
-                com.google.android.material.R.attr.colorPrimary, Color.WHITE));
-        close.setPadding((int) (12 * density), (int) (8 * density), 0,
-                (int) (8 * density));
+        android.widget.ImageButton close = UiStyle.图标按钮(context,
+                R.drawable.ic_close, onSurfaceVariant, "关闭");
         close.setOnClickListener(v -> dismiss());
-        header.addView(close);
+        header.addView(close, new LinearLayout.LayoutParams(
+                (int) (36 * density), (int) (36 * density)));
 
-        stats = new TextView(context);
-        stats.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        stats.setTextColor(onSurfaceVariant);
-        stats.setLineSpacing(0, 1.2f);
-        stats.setPadding((int) (20 * density), (int) (3 * density),
+        stats = UiStyle.文本(context, "", 11.5f, onSurfaceVariant);
+        stats.setLineSpacing(0, 1.25f);
+        stats.setPadding((int) (20 * density), (int) (4 * density),
                 (int) (20 * density), (int) (6 * density));
         root.addView(stats, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -109,19 +96,19 @@ public final class TraceSheet {
         recycler.setLayoutManager(new LinearLayoutManager(context));
         recycler.setAdapter(adapter);
         recycler.setClipToPadding(false);
-        recycler.setPadding((int) (16 * density), (int) (2 * density),
-                (int) (16 * density), (int) (20 * density));
+        recycler.setBackgroundColor(Color.TRANSPARENT);
+        recycler.setPadding((int) (16 * density), (int) (4 * density),
+                (int) (16 * density), (int) (24 * density));
         recycler.setItemAnimator(null);
         container.addView(recycler, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        empty = new TextView(context);
-        empty.setText("还没有可展示的轨迹。\n发送一条消息后，模型响应和工具调用会记录在这里。");
-        empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        empty.setTextColor(onSurfaceVariant);
+        empty = UiStyle.文本(context,
+                "还没有可展示的轨迹。\n发送一条消息后，模型响应和工具调用会记录在这里。",
+                13f, onSurfaceVariant);
         empty.setGravity(Gravity.CENTER);
-        empty.setLineSpacing(0, 1.3f);
+        empty.setLineSpacing(0, 1.35f);
         empty.setPadding((int) (32 * density), 0, (int) (32 * density), 0);
         container.addView(empty, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -151,7 +138,7 @@ public final class TraceSheet {
             sheet.setLayoutParams(params);
             BottomSheetBehavior<FrameLayout> behavior =
                     BottomSheetBehavior.from(sheet);
-            behavior.setHideable(false);
+            behavior.setHideable(true);
             behavior.setDraggable(false);
             behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
             behavior.setSkipCollapsed(true);
@@ -160,9 +147,10 @@ public final class TraceSheet {
                 parent.setBackgroundColor(sheet.getContext().getResources()
                         .getColor(android.R.color.transparent));
             }
-            sheet.setPadding(0, 0, 0, 0);
+            UiStyle.样式面板(sheet, context);
         });
         dialog.show();
+        面板返回.绑定(dialog);
     }
 
     public boolean isShowing() {

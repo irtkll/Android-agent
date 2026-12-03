@@ -767,15 +767,21 @@ Linux 二进制仍需 qemu-user 或桌面环境。
 
 ## tools.device（手机控制）
 
-`tools.device` 提供 computer-use 风格的手机操作：读取无障碍 UI 层级、坐标点击、
+> 设备控制只使用 ADB/root；无障碍服务只保留给 `device.sense` 的事件采集，不再作为设备控制后端。下文中提到“无障碍后端/无障碍 device_ui/无障碍输入”的旧描述仅作为历史实现参考，当前工具不会走这些路径。
+
+`tools.device` 提供 computer-use 风格的手机操作：读取 UI 层级、坐标点击、
 滑动、按键、输入文本、启动应用和截屏。操作陌生 ROM 前，模型可先
 `skill_read` 内置的 `安卓操作手册.md` 和对应品牌分册。后端按配置选择：
 
 | backend | 适用场景 | 说明 |
 | --- | --- | --- |
 | `accessibility` | Android 普通手机 | 免 root；App 内 `DeviceAccessibilityService` 通过 `frontend.android` 的 `device.control` 接口执行 |
-| `adb` | 桌面宿主 / Android 无线 ADB | 纯 adb + 内嵌 UiAutomation 助手：多窗口 dump、`ACTION_SET_TEXT`、选区删除、多段/停留手势；助手不可用时回退 `uiautomator dump`/`input`，非 ASCII 或会被输入法重写的文本会明确报出助手与 ADBKeyboard 两条路径的状态。有 `adb` 可执行文件时走 adb；没有时走内置客户端，按 `adb_auth` 分为经典 TCP 和 Android 11 无线调试 TLS |
+| `adb` | 桌面宿主 / Android 无线 ADB | 设备控制的默认/唯一基础后端：纯 adb + 内嵌 UiAutomation 助手，多窗口 dump、`ACTION_SET_TEXT`、选区删除、多段/停留手势；助手不可用时回退 `uiautomator dump`/`input`。有 `adb` 可执行文件时走 adb；没有时走内置客户端，按 `adb_auth` 分为经典 TCP 和 Android 11 无线调试 TLS |
 | `su` | 已 root 的 Android | 纯 adb（root shell）：`su -c` 执行 `uiautomator`/`input`/`screencap`，不调用无障碍 |
+
+设备控制不再提供 `accessibility` 后端；App 的无障碍服务只保留给 `device.sense` 的事件采集和 `device.access` 状态展示，不参与设备操作。`auto` 在 Android 上也走 ADB/root。
+
+所有屏幕操作工具都支持 `display` 参数：省略或 `0` 是物理屏，`device_virtual open` 返回的 id 是虚拟屏。`device_ui`、`device_screenshot`、`device_tap`、`device_long_press`、`device_swipe`、`device_scroll`、`device_type`、`device_key`、`device_open`、`device_tap_text`、`device_wait` 共用同一套参数，不再需要单独的虚拟屏操作工具。
 | `auto` | 默认 | Android 只接受 accessibility；服务被系统关闭时明确报错，不再静默切 adb；桌面用 adb |
 
 ### device_system（普通 App 系统能力）
@@ -802,11 +808,11 @@ Android API：
 用 `event_id`。修改/删除时钟 App 里已有的闹钟不属于标准 API，不能用这套
 普通权限完成。
 
-Android 设置页把设备控制拆成四个模式：无障碍、经典 ADB、无线调试、Root，
+Android 设置页把设备控制拆成三个模式：经典 ADB、无线调试、Root；
 并有一个独立的“启用设备控制”开关。选择模式只保存选择，不立即切后端；
-打开开关时才调用 `device_backend` 激活。激活失败（无障碍服务没开、经典
+打开开关时才调用 `device_backend` 激活。激活失败（经典
 adbd 不可达、无线调试没配对/Root 不可用）时开关自动回到关闭状态，设备工具
-返回明确错误；无障碍例外：开关保持打开并跳到系统无障碍设置，用户开启服务
+返回明确错误；不再有“无障碍例外”，设备控制不使用无障碍服务。
 返回后自动激活；如果返回时服务仍未开启，开关会关回。关闭开关调用
 `device_backend mode=off`，普通设备工具在
 `准备后端` 阶段直接返回“device control is disabled”，但 `device_adb_*`
@@ -871,9 +877,38 @@ ADB 模式只连接**已有**的 adbd（无线调试或手动 `adb tcpip 5555`�
 工具：`device_info`、`device_ui`、`device_screenshot`、`device_tap`、
 `device_tap_text`、`device_long_press`、`device_swipe`、`device_scroll`、
 `device_type`、`device_key`、`device_open`、`device_float`、`device_apps`、`device_shell`、
-`device_wait`、`device_backend`、`device_adb_status`、`device_adb_config`、
-`device_adb_pair`。`device_backend` 在运行期选择
-`accessibility` / `adb` / `root` / `off`；`root` 需要 root 宿主/su，无障碍后端要求服务已开启。切换到 `adb` 时只探测已有 adbd 的 `echo` 连通性，连不上就把运行时开关标记为关闭并返回真实错误，不静默回退到无障碍；不会用 su 启动 adbd，设备有 Root 时直接用 `root` 模式。设置页的开关只在激活成功后保持开启，App 下次启动会按保存的模式重新应用。无障碍 `device_ui` 使用真实物理分辨率，遍历所有可读窗口并按面积从大到小输出：每个窗口以 `# window i/n type=... package=... bounds=... focused=...` 开头，浮窗 Agent 和背后的应用会同时出现（`floating=true` 只标应用窗口，系统栏不参与浮窗判定），默认等待 400ms 并跳过零宽零高/重复节点。`device_ui` 支持 `package` 只输出目标包窗口。`device_tap_text` 也跨窗口查找，并跳过坐标在屏幕外的节点（桌面第二页、虚拟化列表），可用 `package` 指定只搜背后应用的窗口；贴边最近任务卡的“更多”会先横向居中卡片，然后在同一窗口重新定位节点（不把位移叠加到旧 bounds 上）。回执带 `matched_bounds`、`target_bounds`、`coord_source=node_bounds|gesture` 和 `occluded_by`；如果目标被更高层窗口（通常是 Agent 浮窗）盖住且 `ACTION_CLICK` 失败，会返回 `occluded` 错误而不是注入一个会打到浮窗上的坐标点击。`device_scroll` 使用目标窗口 bounds 而不是物理屏幕，浮窗模式下默认滚背后的应用，可用 `package` 指定窗口。`device_swipe` 支持 `points`（2..16 个 `[x,y]` 或 `{x,y}`）和 `hold_ms`：多段路径用 `StrokeDescription.continueStroke` 注入，时间轴连续，可做 L 形手势和“上滑后停留看最近任务”；多段/停留需要无障碍，纯 adb 的 `input swipe` 只能两点直线。`device_open` 在浮窗模式下额外加 `FLAG_ACTIVITY_NEW_DOCUMENT|FLAG_ACTIVITY_MULTIPLE_TASK` 和全屏 launch bounds，并用目标应用是否有可见窗口校验，避免把新应用塞进 Agent 的浮窗任务把会话顶掉；adb 后端的 `device_open` 会读 `dumpsys` 回报 `foreground` 和 `foreground_verified`。`device_float`（仅 ADB/root）读取 Agent 窗口真实 frame，按 frame 计算迷你浮窗的可见点击点并点击展开；迷你窗贴边隐藏时尝试点屏幕边缘，已展开时直接返回，全屏时提示走最近任务“更多 → 浮窗”。ADB/root 的 `device_swipe`、`device_scroll`、`device_long_press` 结束后也会自动做同样的检查，ColorOS/realme 迷你窗会立即展开并在回执标 `float_restored:true`；只有窗口在两个方向上都明显小于屏幕时才判定为迷你，分屏和普通小窗不会误触。frame 查询优先用 `dumpsys window windows | grep -A80` 截取窗口段，OEM grep 不支持时再回退完整 dumpsys。不使用 Android freeform，因为 ColorOS 会对 freeform 二次缩放，布局比例不正确。截屏固定抓整块默认显示屏（`full_screen=true`，附带 `screen_width/screen_height`），写入工作区 `.agent/device/`；`device_ui` 返回带 bounds 的紧凑文本，通常先 `device_ui` 再 `device_tap`/`device_tap_text`。无障碍服务和 UiAutomation 助手都启用 `FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY`，WebView/浏览器页面内部的文本节点会出现在 `device_ui` 中；仍是自绘/canvas 且没有可读节点时，`device_screenshot` 支持 `attach=true`，把 PNG 作为内部多模态 user 消息注入下一轮模型请求（只对支持图片输入的模型使用），UI 历史会跳过这条内部消息。
+`device_wait`、`device_play_sound`、`device_virtual`、`device_backend`、`device_adb_status`、
+`device_adb_config`、`device_adb_pair`。`device_backend` 在运行期选择
+`adb` / `root` / `off`；`root` 需要 root 宿主/su，`adb` 需要已授权的 adb 连接。设备控制不再使用无障碍后端。切换到 `adb` 时只探测已有 adbd 的 `echo` 连通性，连不上就把运行时开关标记为关闭并返回真实错误，不静默回退到无障碍；不会用 su 启动 adbd，设备有 Root 时直接用 `root` 模式。设置页的开关只在激活成功后保持开启，App 下次启动会按保存的模式重新应用。无障碍 `device_ui` 使用真实物理分辨率，遍历所有可读窗口并按面积从大到小输出：每个窗口以 `# window i/n type=... package=... bounds=... focused=...` 开头，浮窗 Agent 和背后的应用会同时出现（`floating=true` 只标应用窗口，系统栏不参与浮窗判定），默认等待 400ms 并跳过零宽零高/重复节点。`device_ui` 支持 `package` 只输出目标包窗口。`device_tap_text` 也跨窗口查找，并跳过坐标在屏幕外的节点（桌面第二页、虚拟化列表），可用 `package` 指定只搜背后应用的窗口；贴边最近任务卡的“更多”会先横向居中卡片，然后在同一窗口重新定位节点（不把位移叠加到旧 bounds 上）。回执带 `matched_bounds`、`target_bounds`、`coord_source=node_bounds|gesture` 和 `occluded_by`；如果目标被更高层窗口（通常是 Agent 浮窗）盖住且 `ACTION_CLICK` 失败，会返回 `occluded` 错误而不是注入一个会打到浮窗上的坐标点击。`device_scroll` 使用目标窗口 bounds 而不是物理屏幕，浮窗模式下默认滚背后的应用，可用 `package` 指定窗口。`device_swipe` 支持 `points`（2..16 个 `[x,y]` 或 `{x,y}`）和 `hold_ms`：多段路径用 `StrokeDescription.continueStroke` 注入，时间轴连续，可做 L 形手势和“上滑后停留看最近任务”；多段/停留需要无障碍，纯 adb 的 `input swipe` 只能两点直线。`device_open` 在浮窗模式下额外加 `FLAG_ACTIVITY_NEW_DOCUMENT|FLAG_ACTIVITY_MULTIPLE_TASK` 和全屏 launch bounds，并用目标应用是否有可见窗口校验，避免把新应用塞进 Agent 的浮窗任务把会话顶掉；adb 后端的 `device_open` 会读 `dumpsys` 回报 `foreground` 和 `foreground_verified`。`device_float`（仅 ADB/root）读取 Agent 窗口真实 frame，按 frame 计算迷你浮窗的可见点击点并点击展开；迷你窗贴边隐藏时尝试点屏幕边缘，已展开时直接返回，全屏时提示走最近任务“更多 → 浮窗”。ADB/root 的 `device_swipe`、`device_scroll`、`device_long_press` 结束后也会自动做同样的检查，ColorOS/realme 迷你窗会立即展开并在回执标 `float_restored:true`；只有窗口在两个方向上都明显小于屏幕时才判定为迷你，分屏和普通小窗不会误触。frame 查询优先用 `dumpsys window windows | grep -A80` 截取窗口段，OEM grep 不支持时再回退完整 dumpsys。不使用 Android freeform，因为 ColorOS 会对 freeform 二次缩放，布局比例不正确。截屏固定抓整块默认显示屏（`full_screen=true`，附带 `screen_width/screen_height`），写入工作区 `.agent/device/`；`device_ui` 返回带 bounds 的紧凑文本，通常先 `device_ui` 再 `device_tap`/`device_tap_text`。无障碍服务和 UiAutomation 助手都启用 `FLAG_REQUEST_ENHANCED_WEB_ACCESSIBILITY`，WebView/浏览器页面内部的文本节点会出现在 `device_ui` 中；仍是自绘/canvas 且没有可读节点时，`device_screenshot` 支持 `attach=true`，把 PNG 作为内部多模态 user 消息注入下一轮模型请求（只对支持图片输入的模型使用），UI 历史会跳过这条内部消息。
+
+`device_virtual` 只负责独立虚拟屏幕的生命周期：`open` 创建（默认 720×1600
+@320dpi、PUBLIC），`state` 查询，`return` 把虚拟屏上的应用任务搬回物理屏并
+释放，`close` 直接释放。屏幕上的操作不再有单独工具，而是给现有工具加
+`display=<id>`：
+
+- `device_ui {display}`：uiauto 助手按 display 读 UI 树（text/desc/id/bounds/
+  clickable/editable），和物理屏格式一致。
+- `device_screenshot {display, attach}`：`ImageReader` 抓虚拟屏帧，默认
+  `attach=true` 交给视觉模型。
+- `device_tap` / `device_long_press` / `device_swipe` / `device_scroll` /
+  `device_key`：`input -d <display>`。
+- `device_type {display, text}`：uiauto 的 `ACTION_SET_TEXT`，支持中文/
+  Unicode；没有可读输入框时回退 `input -d text`（仅 ASCII）。
+- `device_tap_text {display, text}`：uiauto 按 display 查找节点并点击。
+- `device_open {display, package}`：把该应用已有任务整体搬到虚拟屏（保留
+  状态，物理屏不再显示，绕过 singleTask/singleInstance 不能开第二实例的
+  限制）；没有已有任务时才后台 `am start --display` 并校验。
+- `device_wait {display, ms}`：在虚拟屏上等待。
+
+ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
+`ACTIVITY_EMBEDDING`/`MANAGE_ACTIVITY_TASKS` 签名权限，直接
+`startActivity` 带 `launchDisplayId` 或搬任务会被 `SafeActivityOptions`
+拒绝，所以启动/搬任务必须走 adb shell 或 root。截图只需要普通 App 权限；
+`ui`/`type`/`tap`/`launch` 需要 adb/root 的 uiauto/input。虚拟屏里的应用仍
+共享设备的音频输出、通知和震动；`return` 会把应用交还物理屏，`close` 会
+结束其中的应用。
+
+`device_play_sound` 不经过无障碍/ADB/root：App 进程直接用 `AudioTrack` 生成 `source=tone` 提示音（100–12000 Hz、50–10000 ms），或用 `MediaPlayer` 播放 `source=file` 的本地音频文件；`action=stop` 停止由它启动的播放。播放使用媒体音量，设备控制总开关关闭时工具拒绝执行。
 
 内置 ADB 客户端在同一个 App 进程内复用一条持久 TCP/TLS transport，每条命令使用递增 local-id，避免频繁重连导致系统反复弹出“已连接到无线调试”；遇到超时/截断/IO 错误才断开，下一条命令重连。无线端点失败回退经典 adbd 时固定使用 5555，不会误用无线动态端口。adb/root 模式在纯 adb 基础上内嵌 UiAutomation 助手（`scripts/build-uiauto.sh` 生成 JAR 并放入 APK assets；App 启动时同时复制到内部私有目录和 `/sdcard/Android/data/dev.androidagent/files`，debug 版 shell 用 `run-as` 读内部文件，release 版 `run-as` 不可用时从外部私有目录复制到 `/data/local/tmp/aa-uiauto.jar`；由设备上的 `app_process ... uiautomator runtest` 以 shell 身份运行，不依赖用户开启无障碍服务，也不依赖 ADBKeyboard）：`device_ui` 可读多窗口并按 package 过滤，`device_tap_text` 跨窗口精确定位，`device_type` 用 `ACTION_SET_TEXT` 支持中文，`device_key` 的 `select_all`+`delete` 回读选区，`device_swipe` 支持 `points`+`hold_ms`。助手不可用（无 `app_process`、旧系统、写入失败）时回退 `uiautomator dump`/`input`；回执标 `ui_backend=adb-uiautomator` 或 `uiautomator`。无线 TLS 端点连接失败时会自动尝试同主机的经典 adbd（默认 5555，同一 RSA key），避免无线调试关闭后保存的端点永久失效。`device_backend` 和 `device_info` 都会报告当前 `ui:` 路径。`device_shell` 只在 adb/su 后端可用；无障碍后端会返回明确错误。所有命令输出都会清除 NUL 字节，避免 `dumpsys` 结果截断 JSON 或 grep。`device_type` 在无障碍后端用 `ACTION_SET_TEXT`，支持中文，`replace=true` 替换整个输入框、`clear=true` 清空；adb/su 后端优先走 UiAutomation 助手的 `ACTION_SET_TEXT`，助手不可用时才用 `input keycombination 113 29`（Ctrl+A）+ `KEYCODE_DEL` 并读回校验。`device_key` 的 `count` 会真正重复执行（删除键一次删除 count 个字符，批量 `ACTION_SET_TEXT` 避免连续逐字写入污染 IME 组合态）。`select_all` 通过 `ACTION_SET_SELECTION` 实现并回读选区，返回 `selected_length` 和 `selection_verified`；之后按 `delete` 会删除整个选区（`deleted`/`selection_used`），不会只删末尾一两个字符。只有 UiAutomation 助手也不可用时，纯 adb 才回退 Ctrl+A，并标 `selection_verified=false`；`notifications` 和数字 83 都可打开通知栏。
 
@@ -893,7 +928,7 @@ ADB 模式只连接**已有**的 adbd（无线调试或手动 `adb tcpip 5555`�
 
 `device.access` 是设备权限的唯一事实源，不实现设备控制或事件采集：
 
-- 汇总无障碍服务、通知使用权、root/su 可见性、ADB/原始输入后端和后台模式；
+- 汇总无障碍服务、通知使用权、root/su 可见性、ADB/原始输入后端、相机/活动识别/传感器数量和后台模式；
 - 工具 `device_permissions` 返回 JSON 状态，模型可据此告诉用户缺什么权限；
 - 工具 `device_permission_request` 打开对应 Android 设置页（无障碍、通知使用权、
   开发者选项/无线调试、应用详情、本 App 的设备控制开关页）；root 只能在
@@ -935,10 +970,14 @@ ADB 模式只连接**已有**的 adbd（无线调试或手动 `adb tcpip 5555`�
 - 事件带全局递增 `seq` 和时间戳，App 保留最近 `max_events` 条；插件按
   `after_seq` 增量拉取，所以模型不在线时也不会丢最近的上下文。
 - 工具 `device_activity`：返回最近事件、当前前台应用/屏幕/传感器状态；
-  `kinds` 过滤类型，`after_seq` 从 `next_after` 继续读；`wait_ms` 在有
-  `after_seq` 时等待游标之后的新事件，无游标且已有内容时立即返回。
-  输出默认 100 条、最多 300 条、最多 96 KiB；需要更多历史时用
-  `after_seq` 分页。
+  `kinds` 过滤类型（新增 `motion`/`sensor`/`input`），`after_seq` 从
+  `next_after` 继续读；`wait_ms` 在有 `after_seq` 时等待游标之后的新事件，
+  无游标且已有内容时立即返回。输出默认 100 条、最多 300 条、最多 96 KiB；
+  需要更多历史时用 `after_seq` 分页。
+- 工具 `device_sensors`：一次读取传感器/输入设备的当前快照
+  （`motion`/`environment`/`steps`/`input`/`available` 可过滤），输出人类
+  可读的数值和状态；系统提示里也会自动带同一份摘要。连续变化不需要工具
+  轮询，会以事件形式出现。
 - 动态提示段 `device.activity`：每次模型请求前刷新，把当前状态和
   **保留窗口内的全部活动事件**拼进系统提示，不再只取最近 8 条；
   `prompt_max_chars` 默认 12000、上限 24000，超出预算时才截断并提示用
@@ -972,13 +1011,40 @@ ADB 模式只连接**已有**的 adbd（无线调试或手动 `adb tcpip 5555`�
   消息不再重发音频；生成的 WAV 超过 10 分钟由 App 清理。仅 OpenAI
   兼容的 `input_audio` 端点支持音频；Anthropic 当前不接受音频。不保存/
   上传音频，不做语音识别。
+- “摄像头（拍照/视觉输入）”开启并授予 `CAMERA` 后，工具 `device_camera`
+  用 Camera2 按需打开一次相机、拍一张 JPEG（可指定 `lens=back|front` 和
+  `max_dim`），拍完立即关闭，不做预览或持续采集。照片写入
+  `<filesDir>/workspace/sense-camera/`，超过 10 分钟或超过 24 张自动清理。
+  `attach=true`（默认）会把照片作为内部多模态 user 消息附加到下一次模型
+  请求，让支持图片输入的模型看到画面；不需要无障碍、ADB 或 root。设备
+  感知总开关或该类别关闭时工具直接返回 `camera_disabled`，未授权时返回
+  `camera_permission_denied`。
+- “运动与姿态传感器”开启后，`SensorSense` 以 `SENSOR_DELAY_NORMAL`
+  采样加速度、陀螺仪、旋转矢量和步数（磁力计只用于可用性探测；步数需要
+  `ACTIVITY_RECOGNITION`），在本机做低通滤波后输出语义状态：
+  `still`/`moving`/`active`、`screen up`/`screen down`/`upright`/`tilted`、
+  `portrait`/`landscape`、倾斜角、动态加速度 g、角速度 °/s、朝向角；
+  同时产生 `motion` 事件（拿起点亮、晃动、翻面、显著运动、静止/恢复
+  运动），阈值和节流都在 App 侧完成，不把原始高频采样塞给模型。
+- “环境传感器”开启后采样光照、距离、气压、环境温度和相对湿度；心率
+  只在设备存在心率传感器且授予 `BODY_SENSORS` 时读取。光照按
+  dark/dim/indoor/bright/daylight 分级，距离产生 near/far 事件，气压/
+  温湿度只在明显变化且超过 30 秒时写事件。
+- 输入设备始终枚举：`SensorSense` 用 `InputManager` 列出触摸屏、触控笔、
+  键盘、鼠标、触控板、手柄、摇杆、DPAD、轨迹球、旋钮和虚拟设备，连接/
+  断开写成 `input` 事件。root `getevent -lt` 路径额外解析设备能力
+  （`getevent -p`）：手柄按键/摇杆/扳机/十字键、触控笔笔尖/压感/倾斜/
+  侧键、鼠标滚轮、耳机插入/拔出、翻盖、平板模式、镜头盖等 `EV_SW`
+  开关都会成为模型可读的 `input` 事件；设备名（如 Xbox 手柄、耳机孔）
+  会带在文本里。没有 root 时仍保留输入设备列表和无障碍层的触摸/按键。
 - 解析配置只保留插件级 `enabled`/`prompt`/`root_input`/`max_events`/
   `prompt_max_chars`/`prompt_repeat_steps`。触摸、物理键盘、鼠标、输入文本、
   界面/控件、通知、屏幕状态、屏幕内容变化（视觉检测）、环境声音（听觉）、
-  系统声音这 10 类采集由 Android 设置页“感知类别”独立开关
-  控制，开关写入 App 偏好并同步给 `DeviceSense`；插件不再用配置覆盖这些
-  类别。通知监听/无障碍服务/root/录音/投屏任缺一时，对应来源标记为不可
-  观测，其他来源仍工作。
+  系统声音、摄像头、运动与姿态传感器、环境传感器这 13 类采集由 Android
+  设置页“感知类别”独立开关控制，开关写入 App 偏好并同步给
+  `DeviceSense`；插件不再用配置覆盖这些类别。通知监听/无障碍服务/root/
+  录音/投屏/相机/活动识别/身体传感器任缺一时，对应来源标记为不可观测，
+  其他来源仍工作。
 
 ## context.recall（历史回忆）
 
@@ -1003,7 +1069,7 @@ ADB 模式只连接**已有**的 adbd（无线调试或手动 `adb tcpip 5555`�
   `background_start` 返回错误。开关真实反映“前台服务正在前台 + 宿主存活”，
   不再用“服务进程存在”冒充保活。
 - 后台只有两种模式：`root`（Root 宿主，无需前台服务）和 `normal`（普通宿主 + 前台服务 + 电池优化白名单）。
-- `accessibility` / `adb` 属于设备控制后端，不是后台运行模式；无障碍/ADB 不再影响后台开关。
+- `adb` / `root` 属于设备控制后端，不是后台运行模式；无障碍服务只用于 `device.sense`，不再影响设备控制或后台开关。
 - root 模式：宿主用 KSU 显式 su 授权启动为 UID 0，`setsid` 脱离 App；
   App 被 `force-stop` 后宿主继续运行，重新打开 App 时 attach 到同一宿主。
   插件在 root 宿主里启动权限修正线程，把 workspace 文件 chown 到 App UID。

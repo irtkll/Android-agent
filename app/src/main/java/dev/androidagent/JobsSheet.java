@@ -67,58 +67,49 @@ public final class JobsSheet {
 
         root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(surface);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        root.addView(UiStyle.拖拽条(context));
 
         LinearLayout header = new LinearLayout(context);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding((int) (20 * density), (int) (16 * density),
-                (int) (20 * density), (int) (4 * density));
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding((int) (20 * density), (int) (8 * density),
+                (int) (12 * density), (int) (2 * density));
         root.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout 标题行 = new LinearLayout(context);
+        标题行.setOrientation(LinearLayout.HORIZONTAL);
+        标题行.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(标题行);
+
         LinearLayout titles = new LinearLayout(context);
         titles.setOrientation(LinearLayout.VERTICAL);
-        header.addView(titles, new LinearLayout.LayoutParams(
+        标题行.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView title = new TextView(context);
-        title.setText("后台任务");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        title.setTextColor(onSurface);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView title = UiStyle.中粗(context, "后台任务", 19f, onSurface);
         titles.addView(title);
 
-        TextView subtitle = new TextView(context);
-        subtitle.setText("shell_run background=true");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        subtitle.setTextColor(onSurfaceVariant);
+        TextView subtitle = UiStyle.文本(context,
+                "shell_run background=true", 12f, onSurfaceVariant);
         titles.addView(subtitle);
 
-        TextView refresh = new TextView(context);
-        refresh.setText("刷新");
-        refresh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        refresh.setTextColor(primary);
-        refresh.setPadding((int) (12 * density), (int) (8 * density), 0,
-                (int) (8 * density));
+        android.widget.ImageButton refresh = UiStyle.图标按钮(context,
+                R.drawable.ic_refresh, onSurfaceVariant, "刷新");
         refresh.setOnClickListener(v -> 刷新());
-        header.addView(refresh);
+        标题行.addView(refresh, new LinearLayout.LayoutParams(
+                (int) (36 * density), (int) (36 * density)));
 
-        TextView close = new TextView(context);
-        close.setText("关闭");
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        close.setTextColor(primary);
-        close.setPadding((int) (12 * density), (int) (8 * density), 0,
-                (int) (8 * density));
+        android.widget.ImageButton close = UiStyle.图标按钮(context,
+                R.drawable.ic_close, onSurfaceVariant, "关闭");
         close.setOnClickListener(v -> dismiss());
-        header.addView(close);
+        标题行.addView(close, new LinearLayout.LayoutParams(
+                (int) (36 * density), (int) (36 * density)));
 
-        统计 = new TextView(context);
-        统计.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        统计.setTextColor(onSurfaceVariant);
-        统计.setPadding((int) (20 * density), (int) (2 * density),
-                (int) (20 * density), (int) (8 * density));
+        统计 = UiStyle.文本(context, "", 11.5f, onSurfaceVariant);
+        统计.setPadding((int) (20 * density), (int) (4 * density),
+                (int) (20 * density), (int) (6 * density));
         root.addView(统计, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -159,6 +150,9 @@ public final class JobsSheet {
         }
         dialog = new BottomSheetDialog(context);
         dialog.setContentView(root);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setDimAmount(0.6f);
+        }
         dialog.setOnShowListener(v -> {
             FrameLayout sheet = dialog.findViewById(
                     com.google.android.material.R.id.design_bottom_sheet);
@@ -171,11 +165,11 @@ public final class JobsSheet {
             sheet.setLayoutParams(params);
             BottomSheetBehavior<FrameLayout> behavior =
                     BottomSheetBehavior.from(sheet);
-            behavior.setHideable(false);
+            behavior.setHideable(true);
             behavior.setDraggable(false);
             behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
             behavior.setSkipCollapsed(true);
-            sheet.setPadding(0, 0, 0, 0);
+            UiStyle.样式面板(sheet, context);
         });
         dialog.setOnDismissListener(d -> {
             main.removeCallbacks(刷新任务);
@@ -183,6 +177,7 @@ public final class JobsSheet {
             dialog = null;
         });
         dialog.show();
+        面板返回.绑定(dialog);
         刷新();
     }
 
@@ -265,9 +260,9 @@ public final class JobsSheet {
 
     private View 构建任务(JSONObject 任务) {
         float density = context.getResources().getDisplayMetrics().density;
-        int surfaceHigh = MaterialColors.getColor(context,
-                com.google.android.material.R.attr.colorSurfaceContainerHigh,
-                Color.DKGRAY);
+        int 卡片色 = MaterialColors.getColor(context,
+                com.google.android.material.R.attr.colorSurfaceContainer,
+                0xFF12171D);
         int onSurface = MaterialColors.getColor(context,
                 com.google.android.material.R.attr.colorOnSurface, Color.WHITE);
         int onSurfaceVariant = MaterialColors.getColor(context,
@@ -277,8 +272,9 @@ public final class JobsSheet {
                 com.google.android.material.R.attr.colorPrimary, Color.WHITE);
         int error = MaterialColors.getColor(context,
                 com.google.android.material.R.attr.colorError, Color.RED);
-        int 成功色 = 0xFF81C784;
-        int 警告色 = 0xFFFFB74D;
+        int 成功色 = context.getColor(R.color.chat_diff_add);
+        int 警告色 = MaterialColors.getColor(context,
+                com.google.android.material.R.attr.colorTertiary, 0xFFF4C77B);
 
         String 标识 = 任务.optString("id", "");
         boolean 运行中 = 任务.optBoolean("running", false);
@@ -305,17 +301,17 @@ public final class JobsSheet {
         }
 
         MaterialCardView card = new MaterialCardView(context);
-        card.setRadius(12 * density);
+        card.setRadius(16 * density);
         card.setCardElevation(0);
         card.setStrokeWidth(0);
         card.setUseCompatPadding(false);
         card.setPreventCornerOverlap(false);
         card.setContentPadding(0, 0, 0, 0);
-        card.setCardBackgroundColor(surfaceHigh);
+        card.setCardBackgroundColor(卡片色);
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding((int) (12 * density), (int) (9 * density),
-                (int) (12 * density), (int) (9 * density));
+        content.setPadding((int) (14 * density), (int) (10 * density),
+                (int) (14 * density), (int) (10 * density));
         card.addView(content);
 
         LinearLayout 头 = new LinearLayout(context);
@@ -325,9 +321,14 @@ public final class JobsSheet {
 
         TextView 状态视图 = new TextView(context);
         状态视图.setText(状态);
-        状态视图.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        状态视图.setTypeface(Typeface.DEFAULT_BOLD);
+        状态视图.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        状态视图.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
         状态视图.setTextColor(状态色);
+        状态视图.setPadding((int) (8 * density), (int) (3 * density),
+                (int) (8 * density), (int) (3 * density));
+        状态视图.setBackground(UiStyle.圆角(context,
+                UiStyle.透明度(状态色, 0.14f), 99f));
         头.addView(状态视图, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -410,12 +411,20 @@ public final class JobsSheet {
 
         if (展开) {
             TextView 输出视图 = new TextView(context);
-            输出视图.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            输出视图.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
             输出视图.setTextColor(onSurface);
             输出视图.setTypeface(Typeface.MONOSPACE);
-            输出视图.setLineSpacing(0, 1.15f);
-            输出视图.setPadding((int) (6 * density), (int) (6 * density),
-                    0, (int) (2 * density));
+            输出视图.setLineSpacing(0, 1.2f);
+            输出视图.setBackground(UiStyle.描边圆角(context,
+                    context.getColor(R.color.chat_code_surface),
+                    UiStyle.透明度(onSurfaceVariant, 0.2f), 10f, 1f));
+            输出视图.setPadding((int) (10 * density), (int) (8 * density),
+                    (int) (10 * density), (int) (8 * density));
+            LinearLayout.LayoutParams 输出参数 =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            输出参数.topMargin = (int) (4 * density);
             String 原始 = 任务输出.get(标识);
             String 文本 = "加载输出…";
             if (原始 != null) {
@@ -438,13 +447,13 @@ public final class JobsSheet {
             输出视图.setText(文本);
             输出视图.setMaxLines(80);
             输出视图.setEllipsize(TextUtils.TruncateAt.END);
-            content.addView(输出视图);
+            content.addView(输出视图, 输出参数);
         }
 
         LinearLayout.LayoutParams 卡片参数 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        卡片参数.bottomMargin = (int) (6 * density);
+        卡片参数.bottomMargin = (int) (8 * density);
         card.setLayoutParams(卡片参数);
         return card;
     }

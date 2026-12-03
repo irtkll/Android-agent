@@ -28,6 +28,47 @@ static void 添加测试感知状态(yyjson_mut_doc *文档, yyjson_mut_val *对
     yyjson_mut_obj_add_int(文档, 状态, "last_key_ms", 现在 - 20000);
     yyjson_mut_obj_add_int(文档, 状态, "last_mouse_ms", 0);
     yyjson_mut_obj_add_int(文档, 状态, "last_activity_ms", 现在 - 3000);
+    yyjson_mut_obj_add_bool(文档, 状态, "capture_motion", true);
+    yyjson_mut_obj_add_bool(文档, 状态, "capture_environment", true);
+
+    yyjson_mut_val *传感器 = yyjson_mut_obj(文档);
+    yyjson_mut_obj_add_bool(文档, 传感器, "available", true);
+    yyjson_mut_obj_add_bool(文档, 传感器, "motion_enabled", true);
+    yyjson_mut_obj_add_bool(文档, 传感器, "environment_enabled", true);
+    yyjson_mut_obj_add_str(文档, 传感器, "motion", "still");
+    yyjson_mut_obj_add_str(文档, 传感器, "posture", "screen up");
+    yyjson_mut_obj_add_str(文档, 传感器, "orientation", "portrait");
+    yyjson_mut_obj_add_real(文档, 传感器, "tilt_deg", 12.5);
+    yyjson_mut_obj_add_real(文档, 传感器, "accel_g", 0.03);
+    yyjson_mut_obj_add_real(文档, 传感器, "gyro_dps", 0.6);
+    yyjson_mut_obj_add_real(文档, 传感器, "light_lux", 120);
+    yyjson_mut_obj_add_str(文档, 传感器, "proximity", "near");
+    yyjson_mut_obj_add_real(文档, 传感器, "proximity_cm", 0);
+    yyjson_mut_obj_add_real(文档, 传感器, "pressure_hpa", 1012.3);
+    yyjson_mut_obj_add_real(文档, 传感器, "ambient_c", 23.1);
+    yyjson_mut_obj_add_real(文档, 传感器, "humidity_pct", 45);
+    yyjson_mut_obj_add_int(文档, 传感器, "steps_total", 1234);
+    yyjson_mut_obj_add_bool(文档, 传感器, "steps_available", true);
+    yyjson_mut_val *清单 = yyjson_mut_arr(文档);
+    yyjson_mut_arr_add_str(文档, 清单, "accelerometer");
+    yyjson_mut_arr_add_str(文档, 清单, "gyroscope");
+    yyjson_mut_arr_add_str(文档, 清单, "light");
+    yyjson_mut_arr_add_str(文档, 清单, "step counter");
+    yyjson_mut_obj_add_val(文档, 传感器, "sensors", 清单);
+    yyjson_mut_obj_add_val(文档, 状态, "sensors", 传感器);
+
+    yyjson_mut_val *输入 = yyjson_mut_arr(文档);
+    yyjson_mut_val *触摸屏 = yyjson_mut_obj(文档);
+    yyjson_mut_obj_add_str(文档, 触摸屏, "name", "touchpanel");
+    yyjson_mut_obj_add_str(文档, 触摸屏, "kind", "touchscreen");
+    yyjson_mut_obj_add_bool(文档, 触摸屏, "virtual", false);
+    yyjson_mut_arr_add_val(输入, 触摸屏);
+    yyjson_mut_val *键盘 = yyjson_mut_obj(文档);
+    yyjson_mut_obj_add_str(文档, 键盘, "name", "mtk-kpd");
+    yyjson_mut_obj_add_str(文档, 键盘, "kind", "keyboard");
+    yyjson_mut_obj_add_bool(文档, 键盘, "virtual", false);
+    yyjson_mut_arr_add_val(输入, 键盘);
+    yyjson_mut_obj_add_val(文档, 状态, "inputs", 输入);
     yyjson_mut_obj_add_val(文档, 对象, "state", 状态);
 }
 
@@ -229,6 +270,38 @@ static int 设备请求(void *状态, const char *请求JSON, ag_buf *响应,
                strcmp(操作, "sense_control") == 0) {
         yyjson_mut_obj_add_uint(回包, 对象, "last_seq", 3);
         添加测试感知状态(回包, 对象);
+    } else if (strcmp(操作, "virtual_screen") == 0) {
+        const char *动作值 = "";
+        yyjson_val *动作 = yyjson_obj_get(根, "action");
+        if (yyjson_is_str(动作)) {
+            动作值 = yyjson_get_str(动作);
+        }
+        bool 关闭 = strcmp(动作值, "close") == 0;
+        yyjson_mut_obj_add_bool(回包, 对象, "created", !关闭);
+        if (!关闭) {
+            yyjson_mut_obj_add_int(回包, 对象, "display_id", 42);
+            yyjson_mut_obj_add_int(回包, 对象, "width", 720);
+            yyjson_mut_obj_add_int(回包, 对象, "height", 1600);
+            yyjson_mut_obj_add_int(回包, 对象, "density", 320);
+            yyjson_mut_obj_add_bool(回包, 对象, "has_frame", true);
+        }
+        if (strcmp(动作值, "screenshot") == 0) {
+            yyjson_mut_obj_add_str(回包, 对象, "path",
+                                   "/tmp/fake-virtual.jpg");
+            yyjson_mut_obj_add_str(回包, 对象, "mime", "image/jpeg");
+            yyjson_mut_obj_add_int(回包, 对象, "width", 720);
+            yyjson_mut_obj_add_int(回包, 对象, "height", 1600);
+            yyjson_mut_obj_add_int(回包, 对象, "bytes", 4321);
+            yyjson_mut_obj_add_int(回包, 对象, "age_ms", 100);
+        }
+    } else if (strcmp(操作, "sense_camera") == 0) {
+        yyjson_mut_obj_add_str(回包, 对象, "path",
+                               "/tmp/fake-camera.jpg");
+        yyjson_mut_obj_add_str(回包, 对象, "mime", "image/jpeg");
+        yyjson_mut_obj_add_str(回包, 对象, "lens", "back");
+        yyjson_mut_obj_add_int(回包, 对象, "width", 1280);
+        yyjson_mut_obj_add_int(回包, 对象, "height", 720);
+        yyjson_mut_obj_add_int(回包, 对象, "bytes", 1234);
     } else {
         yyjson_mut_obj_add_bool(回包, 对象, "ok", false);
         yyjson_mut_obj_add_str(回包, 对象, "code", "unsupported");

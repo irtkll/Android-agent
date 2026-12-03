@@ -14,9 +14,9 @@ import java.util.Locale;
 
 /** 把 shell 的 status/exit_code/stdout/stderr 元信息与真正输出区分开。 */
 public final class ToolOutputHighlighter {
-    private static final int 成功色 = 0xFF81C784;
-    private static final int 警告色 = 0xFFFFB74D;
-    private static final int 错误输出色 = 0xFFEF9A9A;
+    private static final int 成功色 = 0xFF7EE7A8;
+    private static final int 警告色 = 0xFFF4C77B;
+    private static final int 错误输出色 = 0xFFFF9E97;
 
     private ToolOutputHighlighter() {
     }

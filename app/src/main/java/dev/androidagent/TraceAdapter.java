@@ -49,8 +49,8 @@ public final class TraceAdapter extends RecyclerView.Adapter<TraceAdapter.Holder
         surface = MaterialColors.getColor(context,
                 com.google.android.material.R.attr.colorSurface, Color.BLACK);
         surfaceHigh = MaterialColors.getColor(context,
-                com.google.android.material.R.attr.colorSurfaceContainerHigh,
-                Color.DKGRAY);
+                com.google.android.material.R.attr.colorSurfaceContainer,
+                0xFF12171D);
         onSurface = MaterialColors.getColor(context,
                 com.google.android.material.R.attr.colorOnSurface, Color.WHITE);
         onSurfaceVariant = MaterialColors.getColor(context,
@@ -69,7 +69,7 @@ public final class TraceAdapter extends RecyclerView.Adapter<TraceAdapter.Holder
     public Holder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
         float density = context.getResources().getDisplayMetrics().density;
         MaterialCardView card = new MaterialCardView(context);
-        card.setRadius(12 * density);
+        card.setRadius(16 * density);
         card.setCardElevation(0);
         card.setStrokeWidth(0);
         card.setUseCompatPadding(false);
@@ -81,13 +81,13 @@ public final class TraceAdapter extends RecyclerView.Adapter<TraceAdapter.Holder
         RecyclerView.LayoutParams cardParams = new RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardParams.bottomMargin = (int) (3 * density);
+        cardParams.bottomMargin = (int) (6 * density);
         card.setLayoutParams(cardParams);
 
         LinearLayout body = new LinearLayout(context);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding((int) (12 * density), (int) (8 * density),
-                (int) (12 * density), (int) (9 * density));
+        body.setPadding((int) (14 * density), (int) (10 * density),
+                (int) (14 * density), (int) (10 * density));
         card.addView(body, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));

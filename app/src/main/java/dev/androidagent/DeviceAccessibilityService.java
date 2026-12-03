@@ -183,6 +183,12 @@ public final class DeviceAccessibilityService extends AccessibilityService {
                 return apps(request);
             case "screenshot":
                 return screenshot();
+            case "virtual_ui":
+                return ui(request);
+            case "virtual_tap":
+                return virtualTap(request);
+            case "virtual_type":
+                return virtualType(request);
             case "shell":
                 return error("unsupported",
                         "无障碍后端不能执行 shell；请使用 adb 或 root 后端。");
@@ -235,6 +241,11 @@ public final class DeviceAccessibilityService extends AccessibilityService {
     private static String strField(JSONObject request, String key) {
         String value = request.optString(key, "");
         return value.isEmpty() ? null : value;
+    }
+
+    private static double doubleField(JSONObject request, String key,
+                                      double fallback) {
+        return request.has(key) ? request.optDouble(key, fallback) : fallback;
     }
 
     /* ---------------------------- 屏幕信息 ---------------------------- */
@@ -410,13 +421,55 @@ public final class DeviceAccessibilityService extends AccessibilityService {
      * 同时看到背后的应用，所以按窗口面积从大到小返回所有可交互窗口；默认
      * 跳过输入法和无障碍浮层，避免键盘/侧边栏把真正的应用节点挤掉。
      */
+    private List<AccessibilityWindowInfo> 全部窗口列表() {
+        List<AccessibilityWindowInfo> 全部 = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            android.util.SparseArray<List<AccessibilityWindowInfo>> 按显示 =
+                    getWindowsOnAllDisplays();
+            if (按显示 != null) {
+                for (int 索引 = 0; 索引 < 按显示.size(); 索引++) {
+                    List<AccessibilityWindowInfo> 列表 =
+                            按显示.valueAt(索引);
+                    if (列表 != null) {
+                        全部.addAll(列表);
+                    }
+                }
+            }
+            return 全部;
+        }
+        List<AccessibilityWindowInfo> 旧 = getWindows();
+        return 旧 == null ? 全部 : 旧;
+    }
+
+    private Rect screenBoundsFor(int 显示号) {
+        if (显示号 == Display.DEFAULT_DISPLAY) {
+            return screenBounds();
+        }
+        try {
+            DisplayManager 管理器 = (DisplayManager) getSystemService(
+                    DISPLAY_SERVICE);
+            Display 显示 = 管理器 == null ? null : 管理器.getDisplay(显示号);
+            if (显示 != null) {
+                DisplayMetrics 指标 = new DisplayMetrics();
+                显示.getRealMetrics(指标);
+                return new Rect(0, 0, 指标.widthPixels, 指标.heightPixels);
+            }
+        } catch (Throwable ignored) {
+        }
+        return screenBounds();
+    }
+
     private List<窗口快照> 窗口快照集(boolean 全部) {
+        return 窗口快照集(全部, Display.DEFAULT_DISPLAY);
+    }
+
+    private List<窗口快照> 窗口快照集(boolean 全部, int 显示号) {
         List<窗口快照> 结果 = new ArrayList<>();
-        List<AccessibilityWindowInfo> windows = getWindows();
+        List<AccessibilityWindowInfo> windows = 全部窗口列表();
         if (windows == null) {
             return 结果;
         }
-        Rect 屏幕 = screenBounds();
+        Rect 屏幕 = screenBoundsFor(显示号);
         long 屏幕面积 = (long) 屏幕.width() * 屏幕.height();
         boolean 有应用窗口 = false;
         for (AccessibilityWindowInfo window : windows) {
@@ -430,6 +483,13 @@ public final class DeviceAccessibilityService extends AccessibilityService {
         for (AccessibilityWindowInfo window : windows) {
             if (window == null || !已见.add(window.getId())) {
                 continue;
+            }
+            if (显示号 >= 0) {
+                int 窗口显示 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? window.getDisplayId() : Display.DEFAULT_DISPLAY;
+                if (窗口显示 != 显示号) {
+                    continue;
+                }
             }
             int 类型 = window.getType();
             if (!全部) {
@@ -510,6 +570,214 @@ public final class DeviceAccessibilityService extends AccessibilityService {
                 边界.bottom > 屏幕.top && 边界.top < 屏幕.bottom;
     }
 
+    private static final class 可点节点 {
+        AccessibilityNodeInfo 节点;
+        int 深度;
+
+        可点节点(AccessibilityNodeInfo 节点, int 深度) {
+            this.节点 = 节点;
+            this.深度 = 深度;
+        }
+    }
+
+    private static 可点节点 找可点递归(AccessibilityNodeInfo 节点, float x,
+                                      float y, int 深度, boolean 长按) {
+        if (节点 == null || !节点.isVisibleToUser()) {
+            return null;
+        }
+        Rect 边界 = new Rect();
+        节点.getBoundsInScreen(边界);
+        if (!边界.contains((int) x, (int) y)) {
+            return null;
+        }
+        可点节点 最佳 = null;
+        int 子数 = 节点.getChildCount();
+        for (int 索引 = 0; 索引 < 子数; 索引++) {
+            AccessibilityNodeInfo 子 = null;
+            try {
+                子 = 节点.getChild(索引);
+            } catch (Throwable ignored) {
+            }
+            if (子 == null) {
+                continue;
+            }
+            可点节点 候选 = 找可点递归(子, x, y, 深度 + 1, 长按);
+            if (候选 != null && (最佳 == null || 候选.深度 > 最佳.深度)) {
+                最佳 = 候选;
+            }
+        }
+        boolean 可点 = 长按 ? 节点.isLongClickable() : 节点.isClickable();
+        if (可点 && (最佳 == null || 深度 > 最佳.深度)) {
+            最佳 = new 可点节点(节点, 深度);
+        }
+        return 最佳;
+    }
+
+    private AccessibilityNodeInfo 找可点节点(int 显示号, float x, float y,
+                                            boolean 长按) {
+        可点节点 最佳 = null;
+        for (窗口快照 快照 : 窗口快照集(true, 显示号)) {
+            可点节点 候选 = 找可点递归(快照.根, x, y, 0, 长按);
+            if (候选 != null && (最佳 == null || 候选.深度 > 最佳.深度)) {
+                最佳 = 候选;
+            }
+        }
+        return 最佳 == null ? null : 最佳.节点;
+    }
+
+    private String virtualTap(JSONObject request) throws JSONException {
+        int 显示号 = intField(request, "display", Display.DEFAULT_DISPLAY);
+        double x = doubleField(request, "x", -1);
+        double y = doubleField(request, "y", -1);
+        boolean 长按 = boolField(request, "long_press", false);
+        if (x < 0 || y < 0) {
+            return error("invalid_point", "x and y are required");
+        }
+        AccessibilityNodeInfo 目标 = 找可点节点(显示号, (float) x, (float) y,
+                                               长按);
+        if (目标 == null) {
+            return error("no_node",
+                    "no clickable accessible node under the point; use "
+                    + "device_virtual swipe/tap through input -d for "
+                    + "self-drawn content");
+        }
+        boolean 成功 = 目标.performAction(
+                长按 ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                     : AccessibilityNodeInfo.ACTION_CLICK);
+        if (!成功 && !长按) {
+            目标.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            成功 = 目标.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        }
+        if (!成功) {
+            return error("click_failed",
+                    "the node rejected the click action; use input -d");
+        }
+        Rect 边界 = new Rect();
+        目标.getBoundsInScreen(边界);
+        JSONObject 结果 = okObject();
+        结果.put("action", 长按 ? "accessibility_long_click"
+                               : "accessibility_click");
+        结果.put("display", 显示号);
+        结果.put("x", x);
+        结果.put("y", y);
+        结果.put("package", String.valueOf(目标.getPackageName()));
+        结果.put("class", String.valueOf(目标.getClassName()));
+        结果.put("text", 目标.getText() != null ? 目标.getText().toString() : "");
+        结果.put("desc", 目标.getContentDescription() != null
+                ? 目标.getContentDescription().toString() : "");
+        结果.put("bounds", 边界.left + "," + 边界.top + "," +
+                边界.right + "," + 边界.bottom);
+        return 结果.toString();
+    }
+
+    private static final class 编辑节点 {
+        AccessibilityNodeInfo 节点;
+        boolean 聚焦;
+        int 深度;
+
+        编辑节点(AccessibilityNodeInfo 节点, boolean 聚焦, int 深度) {
+            this.节点 = 节点;
+            this.聚焦 = 聚焦;
+            this.深度 = 深度;
+        }
+    }
+
+    private static 编辑节点 找编辑递归(AccessibilityNodeInfo 节点, Rect 点,
+                                      int 深度) {
+        if (节点 == null || !节点.isVisibleToUser()) {
+            return null;
+        }
+        Rect 边界 = new Rect();
+        节点.getBoundsInScreen(边界);
+        boolean 包含 = 点 == null || 边界.contains(点.centerX(), 点.centerY());
+        if (!包含) {
+            return null;
+        }
+        编辑节点 最佳 = null;
+        int 子数 = 节点.getChildCount();
+        for (int 索引 = 0; 索引 < 子数; 索引++) {
+            AccessibilityNodeInfo 子 = null;
+            try {
+                子 = 节点.getChild(索引);
+            } catch (Throwable ignored) {
+            }
+            if (子 == null) {
+                continue;
+            }
+            编辑节点 候选 = 找编辑递归(子, 点, 深度 + 1);
+            if (候选 != null &&
+                (最佳 == null || (候选.聚焦 && !最佳.聚焦) ||
+                 (候选.聚焦 == 最佳.聚焦 && 候选.深度 > 最佳.深度))) {
+                最佳 = 候选;
+            }
+        }
+        if (节点.isEditable() && (最佳 == null || 节点.isFocused())) {
+            最佳 = new 编辑节点(节点, 节点.isFocused(), 深度);
+        }
+        return 最佳;
+    }
+
+    private AccessibilityNodeInfo 找编辑节点(int 显示号, Rect 点) {
+        编辑节点 最佳 = null;
+        for (窗口快照 快照 : 窗口快照集(true, 显示号)) {
+            编辑节点 候选 = 找编辑递归(快照.根, 点, 0);
+            if (候选 != null &&
+                (最佳 == null || (候选.聚焦 && !最佳.聚焦) ||
+                 (候选.聚焦 == 最佳.聚焦 && 候选.深度 > 最佳.深度))) {
+                最佳 = 候选;
+            }
+        }
+        return 最佳 == null ? null : 最佳.节点;
+    }
+
+    private String virtualType(JSONObject request) throws JSONException {
+        int 显示号 = intField(request, "display", Display.DEFAULT_DISPLAY);
+        String 文本 = strField(request, "text");
+        if (文本 == null) {
+            return error("missing_text", "text is required");
+        }
+        Rect 点 = null;
+        if (request.has("x") && request.has("y")) {
+            点 = new Rect((int) doubleField(request, "x", 0),
+                          (int) doubleField(request, "y", 0),
+                          (int) doubleField(request, "x", 0) + 1,
+                          (int) doubleField(request, "y", 0) + 1);
+        }
+        AccessibilityNodeInfo 目标 = 找编辑节点(显示号, 点);
+        if (目标 == null) {
+            return error("no_editable",
+                    "no editable accessible node on this display; use "
+                    + "input -d text for ASCII on self-drawn fields");
+        }
+        try {
+            目标.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        } catch (Throwable ignored) {
+        }
+        android.os.Bundle 参数 = new android.os.Bundle();
+        参数.putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                文本);
+        boolean 成功 = 目标.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT, 参数);
+        if (!成功) {
+            目标.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            成功 = 目标.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_TEXT, 参数);
+        }
+        if (!成功) {
+            return error("set_text_failed",
+                    "the editable node rejected ACTION_SET_TEXT; use "
+                    + "input -d text for ASCII");
+        }
+        JSONObject 结果 = okObject();
+        结果.put("action", "accessibility_set_text");
+        结果.put("display", 显示号);
+        结果.put("text_length", 文本.length());
+        结果.put("package", String.valueOf(目标.getPackageName()));
+        结果.put("class", String.valueOf(目标.getClassName()));
+        return 结果.toString();
+    }
+
     private String info() throws JSONException {
         Rect bounds = screenBounds();
         JSONObject result = okObject();
@@ -562,8 +830,9 @@ public final class DeviceAccessibilityService extends AccessibilityService {
         int max = intField(request, "max_nodes", 300);
         if (max <= 0) max = 300;
         if (max > 最大节点) max = 最大节点;
-        Rect bounds = screenBounds();
-        List<窗口快照> 原始窗口 = 窗口快照集(all);
+        int 显示号 = intField(request, "display", Display.DEFAULT_DISPLAY);
+        Rect bounds = screenBoundsFor(显示号);
+        List<窗口快照> 原始窗口 = 窗口快照集(all, 显示号);
         List<窗口快照> 窗口列表 = 原始窗口;
         String 包名 = strField(request, "package");
         if (包名 != null) {
@@ -604,8 +873,9 @@ public final class DeviceAccessibilityService extends AccessibilityService {
         }
         DumpState state = new DumpState(max, all, bounds.width(),
                 bounds.height());
-        state.text.append("# ui backend=accessibility rotation=")
-                .append(rotation())
+        state.text.append("# ui backend=accessibility display=")
+                .append(显示号)
+                .append(" rotation=").append(rotation())
                 .append(" screen=").append(bounds.width()).append('x')
                 .append(bounds.height())
                 .append(" windows=").append(窗口列表.size());
@@ -651,6 +921,10 @@ public final class DeviceAccessibilityService extends AccessibilityService {
                 state.text.append("# window ").append(序号).append('/')
                         .append(窗口列表.size())
                         .append(" type=").append(窗口类型名(快照.类型))
+                        .append(" display=")
+                        .append(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                                ? 快照.窗口.getDisplayId()
+                                : Display.DEFAULT_DISPLAY)
                         .append(" package=").append(快照.包名)
                         .append(" layer=").append(快照.层级)
                         .append(" focused=").append(快照.聚焦)

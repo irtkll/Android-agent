@@ -71,6 +71,9 @@ public final class AttachmentPreview {
                 ImageView 视图 = new ImageView(context);
                 视图.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 视图.setImageBitmap(位图);
+                视图.setBackground(UiStyle.圆角(context,
+                        UiStyle.透明度(主色, 0.12f), 10f));
+                视图.setClipToOutline(true);
                 缩略图 = 视图;
             } else {
                 缩略图 = 图标(context, "🖼", 主色);
@@ -78,8 +81,12 @@ public final class AttachmentPreview {
         } else {
             缩略图 = 图标(context, "📄", 主色);
         }
+        if (缩略图 instanceof TextView) {
+            缩略图.setBackground(UiStyle.圆角(context,
+                    UiStyle.透明度(主色, 0.1f), 10f));
+        }
         行.addView(缩略图, new LinearLayout.LayoutParams(
-                (int) (48 * density), (int) (48 * density)));
+                (int) (42 * density), (int) (42 * density)));
 
         LinearLayout 文本区 = new LinearLayout(context);
         文本区.setOrientation(LinearLayout.VERTICAL);

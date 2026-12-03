@@ -3,30 +3,30 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
         android:id="@+id/action_sessions"
-        android:icon="@drawable/ic_history"
+        android:icon="@drawable/ic_menu"
         android:title="会话"
         app:showAsAction="always" />
     <item
         android:id="@+id/action_new_chat"
-        android:icon="@android:drawable/ic_menu_add"
+        android:icon="@drawable/ic_new_chat"
         android:title="新对话"
         app:showAsAction="always" />
     <item
-        android:id="@+id/action_jobs"
-        android:title="后台任务"
+        android:id="@+id/action_settings"
+        android:icon="@drawable/ic_tune"
+        android:title="设置"
         app:showAsAction="never" />
     <item
         android:id="@+id/action_trace"
         android:icon="@drawable/ic_trace"
         android:title="轨迹"
-        app:showAsAction="ifRoom" />
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_jobs"
+        android:title="后台任务"
+        app:showAsAction="never" />
     <item
         android:id="@+id/action_sense"
         android:title="感知"
         app:showAsAction="never" />
-    <item
-        android:id="@+id/action_settings"
-        android:icon="@android:drawable/ic_menu_preferences"
-        android:title="设置"
-        app:showAsAction="always" />
 </menu>

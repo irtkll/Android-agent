@@ -1,5 +1,71 @@
 # 变更清单（2026-11-06）
 
+## 设备感知、虚拟屏幕与 ADB-only 设备控制（0.7.6，2026-12-03）
+
+- 版本 0.7.6（versionCode 73）。
+- 设备感知扩展：新增运动/环境传感器类别、`SensorSense` 语义状态（运动/姿态/光照/距离/气压/温湿度/步数/心率）、`device_sensors` 工具；输入设备枚举与 root getevent 手柄/触控笔/开关事件；摄像头感知类别和 `device_camera`。
+- 设备控制新增声音输出 `device_play_sound`（提示音/本地文件，支持 stop）。
+- 新增独立 PUBLIC 虚拟屏 `device_virtual`（open/state/return/close），配合现有 `device_*` 工具的 `display` 参数操作；uiauto 助手支持 `getWindowsOnAllDisplays`/display，虚拟屏 UI 树与中文输入走 ADB，不再依赖 App 无障碍。
+- 设备控制后端收敛为 ADB/root：移除 accessibility 控制后端和对应测试，`auto` 在 Android 上也走 ADB；App 无障碍服务只保留给 `device.sense`/`device.access`。
+- `device_open display=<id>` 默认把已有应用任务整体搬到虚拟屏（保留状态，绕过单实例限制）；任务完成后 `device_virtual action=return` 把应用任务搬回物理屏并释放虚拟屏。
+- 提示词优先使用虚拟屏：`device_* {display}` 操作，物理屏工具只用于必须使用设备本身的场景。
+
+## 屏幕无关的工具设计（2026-12-03）
+
+- 现有设备工具统一增加 `display` 参数：`device_ui`/`device_screenshot`/`device_tap`/`device_long_press`/`device_swipe`/`device_scroll`/`device_type`/`device_key`/`device_open`/`device_tap_text`/`device_wait` 共用同一套参数，`0`/省略为物理屏，`device_virtual open` 返回的 id 为虚拟屏；不再为虚拟屏单独维护一套操作工具。
+- `device_virtual` 收敛为生命周期：`open`/`state`/`return`/`close`；`return` 把虚拟屏上的应用任务搬回物理屏并释放。
+- 设备控制后端收敛为 ADB/root：删除 `accessibility` 控制后端和对应测试；`auto` 在 Android 上也走 ADB。App 的无障碍服务只保留给 `device.sense`/`device.access`，不再参与设备操作。
+- `prompt.default` 提示模型优先在虚拟屏上用 `device_* {display}` 操作应用，完成后 `device_virtual action=return` 交还物理屏。
+
+## 独立虚拟屏幕（2026-12-03）
+
+- 新增 `VirtualScreen`：App 进程创建并持有私有 `VirtualDisplay`（默认 720×1600 @320dpi，`ImageReader` 直接取帧），用户继续使用物理屏幕；`device.control` 新增 `virtual_screen` 的 create/launch/screenshot/close/state op。
+- `tools.device` 新增 `device_virtual` 工具：`open/close/state` 管理屏幕，`launch` 用 `am start --display <id>` 启动应用（adb shell/root 持有 `INTERNAL_SYSTEM_WINDOW`；无障碍后端不可启动），`screenshot` 默认 `attach=true` 把画面交给视觉模型，`tap/swipe/long_press/key/type` 用 `input -d <id>` 注入；坐标基于虚拟屏幕截图。
+- 虚拟屏幕应用不在物理屏幕的无障碍树里，按“截图 → 视觉定位 → 坐标输入”工作；`type` 只支持可打印 ASCII。
+- 虚拟屏保持 PUBLIC，但 UI/输入改为 **ADB-only**：扩展 uiauto 助手支持 `getWindowsOnAllDisplays()` 和 `display` 参数，`device_virtual action=ui` 直接读虚拟屏 UI 树，`type` 用 uiauto 的 `ACTION_SET_TEXT` 支持中文，`tap/swipe/long_press/key` 走 `input -d`。不再需要 App 的无障碍服务。
+- 新增 `device_virtual action=return`：任务完成后把虚拟屏上的任务用 `am display move-stack` 全部搬回默认显示器，再释放虚拟屏；`close` 仍只释放（其中的应用结束）。
+- `prompt.default` 增加规则：控制应用时优先使用 `device_virtual`，物理屏 `device_*` 只在必须使用设备本身或用户明确要求时使用；虚拟屏任务完成后调用 `action=return` 把应用交还物理屏。
+- `launch` 默认优先把应用已有任务用 `am display move-stack` 整体搬到虚拟屏（保留状态，物理屏不再显示），从而绕过 singleTask/singleInstance 不能开第二实例的限制；实测 Bilibili 漫画任务搬家后正常渲染和操作。没有已有任务时才后台 `am start --display` 并用 `am stack list` 校验；`fresh=true` 强制新实例。启动/搬任务仍需要 adb shell 或 root。
+- 真机验证：设置应用在虚拟屏启动、滑动/点击导航、ASCII 文字输入、720×1600 JPEG 抓帧均正常，物理屏幕不受影响。
+
+## 全量传感器与输入设备感知（2026-12-03）
+
+- 新增 `SensorSense`：以 `SENSOR_DELAY_NORMAL` 采样加速度、陀螺仪、旋转矢量、步数、显著运动/静止检测，以及光照、距离、气压、温湿度和心率（有传感器且授权时）；本机低通滤波后输出 `still/moving/active`、`screen up/down`、`upright/tilted`、`portrait/landscape`、倾斜角、加速度、角速度、朝向角等语义状态，并产生 `motion`/`sensor` 事件（拿起、晃动、翻面、显著运动、near/far、光照分级、步数里程碑等），避免把高频原始采样塞给模型。
+- 设置页新增“运动与姿态传感器”“环境传感器”两个感知类别（默认关闭）；分别按需申请 `ACTIVITY_RECOGNITION`（步数）和 `BODY_SENSORS`（心率）。
+- `InputManager` 枚举所有输入设备（触摸屏、触控笔、键盘、鼠标、触控板、手柄、摇杆、DPAD、轨迹球、旋钮等），连接/断开写入 `input` 事件。
+- root `getevent` 路径扩展为按设备能力解析（`getevent -p`）：手柄按键/摇杆/扳机/十字键、触控笔压感/倾斜/侧键、鼠标滚轮、耳机/翻盖/平板模式/镜头盖等 `EV_SW` 开关都会成为模型可读事件，并带设备名。
+- `device.sense` 新增工具 `device_sensors`，并在系统提示和 `device_activity` 状态行中加入运动/姿态、环境、步数、输入设备摘要；`device_activity` 事件类型新增 `motion`/`sensor`/`input`。
+
+## 设备声音输出与摄像头感知（2026-12-03）
+
+- `tools.device` 新增 `device_play_sound`：App 进程用 `AudioTrack` 生成提示音（`source=tone`，100–12000 Hz、50–10000 ms）或用 `MediaPlayer` 播放本地音频文件（`source=file`+`path`），`action=stop` 停止播放；走媒体音量，不经无障碍/ADB/root，仍受设备控制总开关约束。
+- `device.sense` 新增“摄像头”感知类别和 `device_camera` 工具：Camera2 按需打开一次相机拍 JPEG（`lens=back|front`、`max_dim`），拍完立即关闭；`attach=true`（默认）把照片作为内部多模态消息附加到下一次模型请求。需要 `CAMERA` 权限，类别默认关闭；未开启/未授权分别返回 `camera_disabled` / `camera_permission_denied`。
+- `DeviceSense` 权限回执新增 `camera_available`/`camera_granted`/`camera_capture`，随 `device_permissions` 一起暴露。
+
+## 聊天性能与“本轮修改”UI（0.7.5，2026-12-03）
+
+- 版本 0.7.5（versionCode 72）。
+- 折叠进“工作过程”的消息不再进入 RecyclerView（按可见消息建索引），避免大量 0 高度行参与测量/绑定；长时间运行后上下滑动明显更稳。
+- 聊天列表关闭 item 动画，开启 `setHasFixedSize`、增大 view cache，并预取 4 条。
+- “本轮修改”卡片改为文件列表：卡片里只保留路径、+/- 和入口，点击文件打开独立差异面板；面板用 RecyclerView 按行虚拟化（行号 + `+/-` + 行级底色），1684 行的大 diff 也只创建屏幕内的十几行 View。
+- `Message.fileSummary` 不再预先解析每个文件的 diff；`Message.diff` 不再构造带行号的格式化文本和行内高亮，只在事件到达时做一次行扫描统计，完整渲染延后到打开差异面板。
+- 工作过程时间线最多渲染最近 120 步；每条思考/工具/回复的详情改为展开时才渲染，避免一次 bind 构造大量 span。
+- 折叠状态的 DIFF 只着色前 12 行。
+- 全局换成「墨曜 · Jade」深色设计系统：近黑分层表面（#07090C → #1F262F）+ 青玉主色 #7BEAC5，用层次而不是到处描边区分卡片；启动图标、品牌球、用量环、diff、工具输出同步同一套配色。
+- 顶部改为品牌球 + 当前会话名 + 项目副标题（青玉圆点 + 下拉箭头）；右上角固定会话抽屉、新建、更多三个入口，轨迹/任务/感知/设置收进更多菜单。
+- 空会话加入品牌球光晕、任务说明和四个可一键填入的起步建议；有消息后自动隐藏，不再用占位气泡。
+- 消息流重做：用户气泡改为青玉描边深绿气泡，助手消息改为品牌球 + AGENT 标签 + 全宽 Markdown；工作过程/工具/推理/差异统一为 16dp 圆角低对比卡片，工具详情用等宽代码块，折叠箭头统一为 ›/⌄。
+- 输入区拆成两层：悬浮圆角输入卡只放附件、输入和发送/停止按钮；模型/思考/模式药丸与用量环移到卡片下方的工具条，输入区不再三层堆叠。
+- 会话列表从满屏 BottomSheet 改为左侧滑出抽屉：固定标题和底部“新建会话”，整行点击切换，当前会话有青玉标记；空闲时点击会话直接切换，不再每次都弹确认。
+- 其他底部面板统一 28dp 顶部圆角、拖拽条、19sp 标题和圆形关闭按钮；任务/轨迹/感知共用同一头部样式。
+- 设置页同步：section 收敛为 20dp 圆角无描边卡片，字段改为内嵌深色输入井，按钮统一药丸形，接口格式选中态改为青玉色；工作区路径在未配置时回退到默认 workspace。
+- 开启 `enableOnBackInvokedCallback`，移除 `NativeSettingsActivity` 的旧 `onBackPressed` 覆盖。
+- 设置页改为半透明窗口 + 自定义返回滑动：边缘手势时整页跟手右移、露出聊天页，取消回弹，松手滑出后关闭；返回箭头也走同一动画。
+- 给运行轨迹、感知、后台任务、插件管理、会话列表等 BottomSheetDialog 注册 `OnBackAnimationCallback`：API 34+ 返回手势时面板跟手下滑，取消回弹，松手关闭；API 33 用普通 callback 兜底。
+- 模拟器 40 轮长会话实测：连续 fling 后 modern janky frames 0.93%，90 分位 18ms。
+- 修复设备控制开关开启后长时间无响应：系统无线调试开关关闭时，旧链路会先等 6 秒 mDNS 发现超时，再把“发现不到端口”误判为需要配对，最后才打开系统设置。现在会先读本地 `adb_wifi_enabled`，关闭时立即打开无线调试设置，不再跑 ADB 状态/发现；返回时若已打开则自动继续启用。
+- 已配对但 mDNS 发现失败不再进入配对页；`device_adb_config discover` 和无线端点刷新在 `service.adb.tls.port` 已知时直接使用该端口，跳过 4–6 秒 mDNS 等待。
+
 ## PROOT 容器（2026-12-03）
 
 - 从 Termux 转换并上传 `proot` 5.1.107.104 及其依赖 `libtalloc` 2.5.0、`libandroid-shmem` 0.7；`repo.json` 现在 59 个包。

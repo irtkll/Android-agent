@@ -110,6 +110,17 @@ typedef struct 感知状态 {
     int64_t 最近视觉变化毫秒;
     char 原始输入错误[256];
     char 最后错误[256];
+    bool 运动采集启用;
+    bool 环境采集启用;
+    char 运动摘要[320];
+    char 环境摘要[320];
+    char 输入摘要[640];
+    char 传感器清单[512];
+    size_t 输入设备数量;
+    long long 步数;
+    bool 步数可用;
+    long long 步数基线;
+    bool 步数基线有效;
     ag_perception_media_binding 媒体绑定;
 } 感知状态;
 
@@ -210,6 +221,76 @@ static char *复制有界文本(const char *文本, size_t 上限)
     return 结果;
 }
 
+static void 复制UTF8有界(char *目标, size_t 容量, const char *源)
+{
+    if (!目标 || 容量 == 0) {
+        return;
+    }
+    if (!源) {
+        目标[0] = '\0';
+        return;
+    }
+    size_t 长度 = strlen(源);
+    if (长度 >= 容量) {
+        长度 = 容量 - 1;
+        while (长度 > 0 &&
+               ((unsigned char)源[长度] & 0xC0) == 0x80) {
+            长度--;
+        }
+    }
+    memcpy(目标, 源, 长度);
+    目标[长度] = '\0';
+}
+
+static const char *JSON字符串(yyjson_val *对象, const char *键)
+{
+    yyjson_val *值 = yyjson_obj_get(对象, 键);
+    return yyjson_is_str(值) ? yyjson_get_str(值) : NULL;
+}
+
+static bool JSON实数(yyjson_val *对象, const char *键, double *输出)
+{
+    yyjson_val *值 = yyjson_obj_get(对象, 键);
+    if (yyjson_is_real(值)) {
+        *输出 = yyjson_get_real(值);
+        return true;
+    }
+    if (yyjson_is_int(值)) {
+        *输出 = (double)yyjson_get_sint(值);
+        return true;
+    }
+    if (yyjson_is_uint(值)) {
+        *输出 = (double)yyjson_get_uint(值);
+        return true;
+    }
+    return false;
+}
+
+static bool JSON整数(yyjson_val *对象, const char *键, long long *输出)
+{
+    yyjson_val *值 = yyjson_obj_get(对象, 键);
+    if (yyjson_is_int(值)) {
+        *输出 = (long long)yyjson_get_sint(值);
+        return true;
+    }
+    if (yyjson_is_uint(值)) {
+        *输出 = (long long)yyjson_get_uint(值);
+        return true;
+    }
+    return false;
+}
+
+static void 摘要追加(ag_buf *缓冲, const char *文本)
+{
+    if (!文本 || !*文本) {
+        return;
+    }
+    if (缓冲->长度 > 0) {
+        缓冲追加字符串(缓冲, "; ");
+    }
+    缓冲追加字符串(缓冲, 文本);
+}
+
 static void 清洗事件文本(char *文本)
 {
     if (!文本) {
@@ -304,6 +385,172 @@ static void 追加事件(感知状态 *状态, yyjson_val *根)
     }
 }
 
+static void 构建运动摘要(感知状态 *状态, yyjson_val *传感器)
+{
+    ag_buf 缓冲;
+    初始化缓冲(&缓冲);
+    const char *运动 = JSON字符串(传感器, "motion");
+    const char *姿态 = JSON字符串(传感器, "posture");
+    const char *朝向 = JSON字符串(传感器, "orientation");
+    double 数值;
+    if (运动 && *运动 && strcmp(运动, "unknown") != 0) {
+        摘要追加(&缓冲, 运动);
+    }
+    if (姿态 && *姿态 && strcmp(姿态, "unknown") != 0) {
+        摘要追加(&缓冲, 姿态);
+    }
+    if (朝向 && *朝向 && strcmp(朝向, "unknown") != 0) {
+        摘要追加(&缓冲, 朝向);
+    }
+    if (JSON实数(传感器, "tilt_deg", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "tilt=%.0fdeg", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "accel_g", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "accel=%.2fg", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "gyro_dps", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "gyro=%.1fdps", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "heading_deg", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "heading=%.0fdeg", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    复制UTF8有界(状态->运动摘要, sizeof(状态->运动摘要),
+                 缓冲.数据 ? 缓冲.数据 : "");
+    释放缓冲(&缓冲);
+}
+
+static void 构建环境摘要(感知状态 *状态, yyjson_val *传感器)
+{
+    ag_buf 缓冲;
+    初始化缓冲(&缓冲);
+    double 数值;
+    long long 整数;
+    if (JSON实数(传感器, "light_lux", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "light=%.0flx", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    const char *距离 = JSON字符串(传感器, "proximity");
+    if (距离 && *距离) {
+        char 项[80];
+        if (JSON实数(传感器, "proximity_cm", &数值)) {
+            snprintf(项, sizeof(项), "proximity=%s(%.0fcm)", 距离, 数值);
+        } else {
+            snprintf(项, sizeof(项), "proximity=%s", 距离);
+        }
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "pressure_hpa", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "pressure=%.1fhPa", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "ambient_c", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "temperature=%.1fC", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON实数(传感器, "humidity_pct", &数值)) {
+        char 项[64];
+        snprintf(项, sizeof(项), "humidity=%.0f%%", 数值);
+        摘要追加(&缓冲, 项);
+    }
+    if (JSON整数(传感器, "heart_bpm", &整数) && 整数 > 0) {
+        char 项[64];
+        snprintf(项, sizeof(项), "heart=%lldbpm", 整数);
+        摘要追加(&缓冲, 项);
+    }
+    复制UTF8有界(状态->环境摘要, sizeof(状态->环境摘要),
+                 缓冲.数据 ? 缓冲.数据 : "");
+    释放缓冲(&缓冲);
+}
+
+static void 构建输入摘要(感知状态 *状态, yyjson_val *输入)
+{
+    ag_buf 缓冲;
+    初始化缓冲(&缓冲);
+    size_t 数量 = yyjson_is_arr(输入) ? yyjson_arr_size(输入) : 0;
+    状态->输入设备数量 = 数量;
+    size_t 已列 = 0;
+    for (size_t 索引 = 0; 索引 < 数量 && 已列 < 8; 索引++) {
+        yyjson_val *项 = yyjson_arr_get(输入, 索引);
+        const char *名称 = JSON字符串(项, "name");
+        const char *类型 = JSON字符串(项, "kind");
+        if (!名称 || !*名称) {
+            continue;
+        }
+        yyjson_val *虚拟 = yyjson_obj_get(项, "virtual");
+        char 段[240];
+        snprintf(段, sizeof(段), "%s \"%s\"%s",
+                 类型 && *类型 ? 类型 : "device", 名称,
+                 yyjson_is_bool(虚拟) && yyjson_get_bool(虚拟)
+                         ? " (virtual)" : "");
+        if (缓冲.长度 > 0) {
+            缓冲追加字符串(&缓冲, "; ");
+        }
+        缓冲追加字符串(&缓冲, 段);
+        已列++;
+        if (缓冲.长度 > 560) {
+            break;
+        }
+    }
+    if (已列 < 数量) {
+        缓冲追加格式(&缓冲, "; +%zu more", 数量 - 已列);
+    }
+    复制UTF8有界(状态->输入摘要, sizeof(状态->输入摘要),
+                 缓冲.数据 ? 缓冲.数据 : "");
+    释放缓冲(&缓冲);
+}
+
+static void 构建传感器清单(感知状态 *状态, yyjson_val *数组)
+{
+    ag_buf 缓冲;
+    初始化缓冲(&缓冲);
+    if (yyjson_is_arr(数组)) {
+        size_t 数量 = yyjson_arr_size(数组);
+        for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+            yyjson_val *值 = yyjson_arr_get(数组, 索引);
+            if (!yyjson_is_str(值) || !*yyjson_get_str(值)) {
+                continue;
+            }
+            if (缓冲.长度 > 0) {
+                缓冲追加字符串(&缓冲, ", ");
+            }
+            缓冲追加字符串(&缓冲, yyjson_get_str(值));
+            if (缓冲.长度 > 420) {
+                break;
+            }
+        }
+    }
+    复制UTF8有界(状态->传感器清单, sizeof(状态->传感器清单),
+                 缓冲.数据 ? 缓冲.数据 : "");
+    释放缓冲(&缓冲);
+}
+
+static long long 取步数增量(感知状态 *状态, bool 更新)
+{
+    if (!状态 || !状态->步数可用) {
+        return -1;
+    }
+    long long 增量 = -1;
+    if (状态->步数基线有效 && 状态->步数 >= 状态->步数基线) {
+        增量 = 状态->步数 - 状态->步数基线;
+    }
+    if (更新) {
+        状态->步数基线 = 状态->步数;
+        状态->步数基线有效 = true;
+    }
+    return 增量;
+}
+
 static void 应用状态对象(感知状态 *状态, yyjson_val *状态值)
 {
     if (!状态 || !yyjson_is_obj(状态值)) {
@@ -393,6 +640,57 @@ static void 应用状态对象(感知状态 *状态, yyjson_val *状态值)
     if (yyjson_is_int(最近) && yyjson_get_sint(最近) >
                                状态->最近事件毫秒) {
         状态->最近事件毫秒 = yyjson_get_sint(最近);
+    }
+    yyjson_val *运动采集 = yyjson_obj_get(状态值, "capture_motion");
+    if (yyjson_is_bool(运动采集)) {
+        状态->运动采集启用 = yyjson_get_bool(运动采集);
+    }
+    yyjson_val *环境采集 = yyjson_obj_get(状态值, "capture_environment");
+    if (yyjson_is_bool(环境采集)) {
+        状态->环境采集启用 = yyjson_get_bool(环境采集);
+    }
+    yyjson_val *传感器 = yyjson_obj_get(状态值, "sensors");
+    if (yyjson_is_obj(传感器)) {
+        yyjson_val *值 = yyjson_obj_get(传感器, "motion_enabled");
+        if (yyjson_is_bool(值)) {
+            状态->运动采集启用 = yyjson_get_bool(值);
+        }
+        值 = yyjson_obj_get(传感器, "environment_enabled");
+        if (yyjson_is_bool(值)) {
+            状态->环境采集启用 = yyjson_get_bool(值);
+        }
+        if (状态->运动采集启用) {
+            构建运动摘要(状态, 传感器);
+        } else {
+            状态->运动摘要[0] = '\0';
+        }
+        if (状态->环境采集启用) {
+            构建环境摘要(状态, 传感器);
+        } else {
+            状态->环境摘要[0] = '\0';
+        }
+        long long 步数 = 0;
+        状态->步数可用 = JSON整数(传感器, "steps_total", &步数);
+        if (状态->步数可用) {
+            状态->步数 = 步数;
+        }
+        值 = yyjson_obj_get(传感器, "steps_available");
+        if (yyjson_is_bool(值) && !yyjson_get_bool(值)) {
+            状态->步数可用 = false;
+        }
+        构建传感器清单(状态, yyjson_obj_get(传感器, "sensors"));
+    } else {
+        状态->运动摘要[0] = '\0';
+        状态->环境摘要[0] = '\0';
+        状态->传感器清单[0] = '\0';
+        状态->步数可用 = false;
+    }
+    yyjson_val *输入 = yyjson_obj_get(状态值, "inputs");
+    if (yyjson_is_arr(输入)) {
+        构建输入摘要(状态, 输入);
+    } else {
+        状态->输入摘要[0] = '\0';
+        状态->输入设备数量 = 0;
     }
 }
 
@@ -1156,6 +1454,18 @@ static void 追加状态行(ag_buf *输出, 感知状态 *状态, int64_t 现在
             缓冲追加字符串(输出, "sound: no sound events yet\n");
         }
     }
+    if (状态->运动采集启用 && 状态->运动摘要[0]) {
+        缓冲追加格式(输出, "motion: %s\n", 状态->运动摘要);
+    }
+    if (状态->环境采集启用 && 状态->环境摘要[0]) {
+        缓冲追加格式(输出, "environment: %s\n", 状态->环境摘要);
+    }
+    if (状态->步数可用) {
+        缓冲追加格式(输出, "steps: %lld total\n", 状态->步数);
+    }
+    if (状态->输入摘要[0]) {
+        缓冲追加格式(输出, "inputs: %s\n", 状态->输入摘要);
+    }
     if (状态->原始输入错误[0]) {
         缓冲追加格式(输出, "raw_input_error: %s\n", 状态->原始输入错误);
     }
@@ -1439,7 +1749,9 @@ static bool 提示类型(const char *类型)
            strcmp(类型, "type") == 0 || strcmp(类型, "scroll") == 0 ||
            strcmp(类型, "window") == 0 || strcmp(类型, "notification") == 0 ||
            strcmp(类型, "screen") == 0 || strcmp(类型, "mouse") == 0 ||
-           strcmp(类型, "visual") == 0 || strcmp(类型, "sound") == 0;
+           strcmp(类型, "visual") == 0 || strcmp(类型, "sound") == 0 ||
+           strcmp(类型, "motion") == 0 || strcmp(类型, "sensor") == 0 ||
+           strcmp(类型, "input") == 0;
 }
 
 static void 追加提示行(ag_buf *输出, 感知状态 *状态, size_t 索引,
@@ -1543,6 +1855,28 @@ static char *感知提示提供(void *用户, ag_error *错误)
             char 年龄[48];
             格式化年龄(现在 - 状态->最近事件毫秒, 年龄, sizeof(年龄));
             缓冲追加格式(&输出, "- last user activity: %s\n", 年龄);
+        }
+        if (状态->运动采集启用 && 状态->运动摘要[0]) {
+            缓冲追加格式(&输出, "- motion/posture: %s\n",
+                         状态->运动摘要);
+        }
+        if (状态->环境采集启用 && 状态->环境摘要[0]) {
+            缓冲追加格式(&输出, "- environment: %s\n",
+                         状态->环境摘要);
+        }
+        if (状态->步数可用) {
+            long long 增量 = 取步数增量(状态, true);
+            if (增量 >= 0) {
+                缓冲追加格式(&输出,
+                             "- steps: %lld total (+%lld since the last "
+                             "request)\n", 状态->步数, 增量);
+            } else {
+                缓冲追加格式(&输出, "- steps: %lld total\n", 状态->步数);
+            }
+        }
+        if (状态->输入摘要[0]) {
+            缓冲追加格式(&输出, "- input devices (%zu): %s\n",
+                         状态->输入设备数量, 状态->输入摘要);
         }
         if (状态->视觉采集启用) {
             if (状态->最近视觉变化毫秒) {
@@ -1715,7 +2049,9 @@ static const ag_tool_spec 设备活动规格 = {
         "physical keyboard key presses, mouse movement and clicks, text typed "
         "through the keyboard/IME, foreground app and window changes, "
         "notifications that popped up, and screen on/off/rotation/content "
-        "changes. Also returns foreground app, screen state, and which "
+        "changes, plus motion/posture, environment sensor changes, and input "
+        "device events (gamepad, stylus, headset, keyboard). Also returns "
+        "foreground app, screen state, sensor/posture summary, and which "
         "sensors currently have permission. The system prompt includes every "
         "activity event retained for the last few requests; this tool returns "
         "the same log on demand (default 100 events, max 300). Page with "
@@ -1736,7 +2072,7 @@ static const ag_tool_spec 设备活动规格 = {
         "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\","
         "\"enum\":[\"touch\",\"key\",\"mouse\",\"type\",\"scroll\","
         "\"window\",\"content\",\"notification\",\"screen\",\"visual\","
-        "\"sound\"]},"
+        "\"sound\",\"motion\",\"sensor\",\"input\"]},"
         "\"description\":\"Optional event kind filter.\"},"
         "\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":120000,"
         "\"default\":0,\"description\":\"Wait up to this many milliseconds "
@@ -1750,6 +2086,280 @@ static const ag_tool_spec 设备活动规格 = {
     .只读 = true,
     .需要授权 = false,
 };
+
+static const ag_tool_spec 设备摄像规格 = {
+    .名称 = "device_camera",
+    .描述 =
+        "拍一张摄像头照片（back/front），保存为 JPEG 并返回路径。"
+        "attach=true 会把照片作为内部 user 消息附加到下一次模型请求，"
+        "让支持视觉的模型真正看到画面。需要设备感知开启、设置里打开"
+        "“摄像头”类别并授予相机权限；不依赖无障碍、ADB 或 root。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"lens\":{\"type\":\"string\",\"enum\":[\"back\",\"front\"],"
+        "\"default\":\"back\"},"
+        "\"max_dim\":{\"type\":\"integer\",\"minimum\":320,"
+        "\"maximum\":4096,\"default\":1280},"
+        "\"attach\":{\"type\":\"boolean\",\"default\":true,"
+        "\"description\":\"把 JPEG 附加到下一次模型请求。\"}},"
+        "\"additionalProperties\":false}",
+    /* 每次拍摄都会新增 JPEG 并清理旧文件，不是纯只读。 */
+    .只读 = false,
+    .需要授权 = false,
+    .可附加媒体 = true,
+};
+
+static int 设备摄像工具(void *用户, const char *参数JSON,
+                      ag_tool_output *输出, const ag_tool_exec *执行,
+                      ag_error *错误)
+{
+    感知状态 *状态 = (感知状态 *)用户;
+    (void)执行;
+    if (!状态 || !状态->启用) {
+        return 工具错误(输出, "device sensing is disabled");
+    }
+    yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
+    if (!文档) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_INVALID;
+    }
+    char 镜头[16];
+    复制字符串(镜头, 取字符串参数(文档, "lens", "back"), sizeof(镜头));
+    int64_t 最大边长 = 取整数参数(文档, "max_dim", 1280);
+    bool 附加 = 取布尔参数(文档, "attach", true);
+    yyjson_mut_doc *调用文档 = yyjson_mut_doc_new(NULL);
+    if (!调用文档) {
+        yyjson_doc_free(文档);
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_val *调用根 = yyjson_mut_obj(调用文档);
+    yyjson_mut_doc_set_root(调用文档, 调用根);
+    yyjson_mut_obj_add_str(调用文档, 调用根, "op", "sense_camera");
+    yyjson_mut_obj_add_strcpy(调用文档, 调用根, "lens", 镜头);
+    yyjson_mut_obj_add_int(调用文档, 调用根, "max_dim", 最大边长);
+    yyjson_mut_obj_add_int(调用文档, 调用根, "timeout_ms", 20000);
+    yyjson_doc_free(文档);
+    size_t 请求长度 = 0;
+    char *请求 = yyjson_mut_write(调用文档, YYJSON_WRITE_NOFLAG,
+                                   &请求长度);
+    yyjson_mut_doc_free(调用文档);
+    if (!请求) {
+        return 工具错误(输出, "out of memory");
+    }
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 调用错误;
+    清空错误(&调用错误);
+    int 结果码 = 调用设备控制(状态, 请求, &响应, &调用错误);
+    free(请求);
+    if (结果码 != AG_OK || 响应.长度 == 0) {
+        释放缓冲(&响应);
+        return 工具错误(输出, 调用错误.消息[0]
+                                  ? 调用错误.消息
+                                  : "camera capture failed");
+    }
+    yyjson_doc *响应文档 = yyjson_read(响应.数据, 响应.长度, 0);
+    释放缓冲(&响应);
+    if (!响应文档) {
+        return 工具错误(输出, "invalid camera response");
+    }
+    yyjson_val *根 = yyjson_doc_get_root(响应文档);
+    bool 成功 = yyjson_is_obj(根) &&
+                yyjson_get_bool(yyjson_obj_get(根, "ok"));
+    const char *路径 = yyjson_get_str(yyjson_obj_get(根, "path"));
+    const char *MIME = yyjson_get_str(yyjson_obj_get(根, "mime"));
+    if (!成功 || !路径 || !*路径) {
+        const char *消息 = yyjson_get_str(yyjson_obj_get(根, "error"));
+        设置错误(错误, AG_ERR_IO, "%s",
+                 消息 && *消息 ? 消息 : "camera capture failed");
+        yyjson_doc_free(响应文档);
+        return 工具错误(输出, "%s",
+                        错误 && 错误->消息[0] ? 错误->消息
+                                              : "camera capture failed");
+    }
+    yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+    if (!回包) {
+        yyjson_doc_free(响应文档);
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_val *回根 = yyjson_mut_obj(回包);
+    yyjson_mut_doc_set_root(回包, 回根);
+    yyjson_mut_obj_add_bool(回包, 回根, "ok", true);
+    yyjson_mut_obj_add_strcpy(回包, 回根, "path", 路径);
+    yyjson_mut_obj_add_strcpy(回包, 回根, "mime",
+                              MIME && *MIME ? MIME : "image/jpeg");
+    const char *实际镜头 = yyjson_get_str(yyjson_obj_get(根, "lens"));
+    yyjson_mut_obj_add_strcpy(回包, 回根, "lens",
+                              实际镜头 && *实际镜头 ? 实际镜头 : 镜头);
+    yyjson_val *宽度 = yyjson_obj_get(根, "width");
+    yyjson_val *高度 = yyjson_obj_get(根, "height");
+    yyjson_val *字节 = yyjson_obj_get(根, "bytes");
+    if (yyjson_is_int(宽度)) {
+        yyjson_mut_obj_add_int(回包, 回根, "width", yyjson_get_sint(宽度));
+    }
+    if (yyjson_is_int(高度)) {
+        yyjson_mut_obj_add_int(回包, 回根, "height", yyjson_get_sint(高度));
+    }
+    if (yyjson_is_int(字节)) {
+        yyjson_mut_obj_add_int(回包, 回根, "bytes", yyjson_get_sint(字节));
+    }
+    yyjson_mut_obj_add_bool(回包, 回根, "attach", 附加);
+    yyjson_doc_free(响应文档);
+    size_t 回包长度 = 0;
+    char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, &回包长度);
+    yyjson_mut_doc_free(回包);
+    if (!JSON) {
+        return 工具错误(输出, "out of memory");
+    }
+    工具文本(输出, JSON);
+    return AG_OK;
+}
+
+static const ag_tool_spec 传感器规格 = {
+    .名称 = "device_sensors",
+    .描述 =
+        "读取手机传感器与输入设备的当前快照：运动状态/姿态/朝向、加速度、"
+        "角速度、光照、距离、气压、温湿度、步数、心率，以及已连接的键盘/"
+        "鼠标/手柄/触控笔等输入设备。连续变化也会自动出现在系统提示和 "
+        "device_activity 的 motion/sensor/input 事件里。运动和环境数据需要"
+        "在设置里打开对应感知类别；输入设备列表始终可读。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\","
+        "\"enum\":[\"motion\",\"environment\",\"steps\",\"input\","
+        "\"available\",\"all\"]},"
+        "\"description\":\"只输出指定部分；省略或 all 返回全部。\"}},"
+        "\"additionalProperties\":false}",
+    .只读 = true,
+    .需要授权 = false,
+};
+
+static int 设备传感器工具(void *用户, const char *参数JSON,
+                        ag_tool_output *输出, const ag_tool_exec *执行,
+                        ag_error *错误)
+{
+    感知状态 *状态 = (感知状态 *)用户;
+    (void)执行;
+    if (!状态 || !状态->启用) {
+        return 工具错误(输出, "device sensing is disabled");
+    }
+    bool 要运动 = true;
+    bool 要环境 = true;
+    bool 要步数 = true;
+    bool 要输入 = true;
+    bool 要清单 = true;
+    yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
+    if (!文档) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_INVALID;
+    }
+    yyjson_val *种类 = yyjson_obj_get(yyjson_doc_get_root(文档), "kinds");
+    if (yyjson_is_arr(种类) && yyjson_arr_size(种类) > 0) {
+        要运动 = false;
+        要环境 = false;
+        要步数 = false;
+        要输入 = false;
+        要清单 = false;
+        size_t 数量 = yyjson_arr_size(种类);
+        for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+            yyjson_val *值 = yyjson_arr_get(种类, 索引);
+            if (!yyjson_is_str(值)) {
+                continue;
+            }
+            const char *名称 = yyjson_get_str(值);
+            if (strcmp(名称, "all") == 0) {
+                要运动 = 要环境 = 要步数 = 要输入 = 要清单 = true;
+            } else if (strcmp(名称, "motion") == 0) {
+                要运动 = true;
+            } else if (strcmp(名称, "environment") == 0) {
+                要环境 = true;
+            } else if (strcmp(名称, "steps") == 0) {
+                要步数 = true;
+            } else if (strcmp(名称, "input") == 0) {
+                要输入 = true;
+            } else if (strcmp(名称, "available") == 0) {
+                要清单 = true;
+            }
+        }
+    }
+    yyjson_doc_free(文档);
+
+    ag_error 刷新错误;
+    清空错误(&刷新错误);
+    (void)刷新事件(状态, &刷新错误);
+
+    pthread_mutex_lock(&状态->锁);
+    if (!状态->有状态) {
+        pthread_mutex_unlock(&状态->锁);
+        return 工具错误(输出,
+                       "device sensing is not connected; open the Android "
+                       "app and enable device sensing");
+    }
+    ag_buf 结果;
+    初始化缓冲(&结果);
+    缓冲追加字符串(&结果, "device sensor snapshot:\n");
+    if (要运动) {
+        if (状态->运动摘要[0]) {
+            缓冲追加格式(&结果, "- motion: %s\n", 状态->运动摘要);
+        } else {
+            缓冲追加字符串(
+                &结果,
+                "- motion: not available (enable the motion sensor "
+                "category in Device sense settings)\n");
+        }
+    }
+    if (要环境) {
+        if (状态->环境摘要[0]) {
+            缓冲追加格式(&结果, "- environment: %s\n",
+                         状态->环境摘要);
+        } else {
+            缓冲追加字符串(
+                &结果,
+                "- environment: not available (enable the environment "
+                "sensor category in Device sense settings)\n");
+        }
+    }
+    if (要步数) {
+        if (状态->步数可用) {
+            long long 增量 = 取步数增量(状态, true);
+            if (增量 >= 0) {
+                缓冲追加格式(&结果,
+                             "- steps: %lld total (+%lld since the last "
+                             "check)\n", 状态->步数, 增量);
+            } else {
+                缓冲追加格式(&结果, "- steps: %lld total\n",
+                             状态->步数);
+            }
+        } else {
+            缓冲追加字符串(
+                &结果,
+                "- steps: not available (enable the motion sensor category "
+                "and grant activity recognition to read the step counter)\n");
+        }
+    }
+    if (要输入) {
+        if (状态->输入摘要[0]) {
+            缓冲追加格式(&结果, "- inputs (%zu): %s\n",
+                         状态->输入设备数量, 状态->输入摘要);
+        } else {
+            缓冲追加字符串(&结果, "- inputs: none\n");
+        }
+    }
+    if (要清单 && 状态->传感器清单[0]) {
+        缓冲追加格式(&结果, "- available sensors: %s\n",
+                     状态->传感器清单);
+    }
+    pthread_mutex_unlock(&状态->锁);
+    缓冲追加字符串(
+        &结果,
+        "Continuous changes also appear as motion/sensor/input events in "
+        "device_activity and the system prompt; gamepad, stylus, headset, "
+        "and switch events require root getevent capture.\n");
+    char *文本 = 取出缓冲(&结果);
+    if (!文本) {
+        return 工具错误(输出, "out of memory");
+    }
+    工具文本(输出, 文本);
+    return AG_OK;
+}
 
 static int 感知插件应用(ag_context 上下文, const char *配置JSON,
                         ag_error *错误)
@@ -1807,6 +2417,14 @@ static int 感知插件应用(ag_context 上下文, const char *配置JSON,
         return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
     }
     结果码 = 添加上下文工具(域, &设备活动规格, 设备活动工具, 状态, 错误);
+    if (结果码 == AG_OK) {
+        结果码 = 添加上下文工具(域, &设备摄像规格, 设备摄像工具, 状态,
+                                 错误);
+    }
+    if (结果码 == AG_OK) {
+        结果码 = 添加上下文工具(域, &传感器规格, 设备传感器工具, 状态,
+                                 错误);
+    }
     if (结果码 == AG_OK && 状态->提示启用) {
         /* 提示绑定持有自己的引用；域清理时会回调释放。 */
         感知状态_引用(状态);
@@ -1842,9 +2460,11 @@ const ag_plugin_v2 ag_plugin_sense = {
     .标识 = "device.sense",
     .名称 = "Device sense",
     .版本 = "1.0.0",
-    .描述 = "Passive awareness of human activity on the Android device: "
-            "touches, physical keys, mouse, typed text, foreground window "
-            "changes, notifications, and screen changes.",
+    .描述 = "Passive awareness of human activity and the device state: "
+            "touches, keys, mouse, gamepad, stylus, switches, typed text, "
+            "foreground windows, notifications, screen changes, motion and "
+            "environment sensors, step count, input devices, and on-demand "
+            "camera stills.",
     .配置模式JSON =
         "{\"type\":\"object\",\"properties\":{"
         "\"enabled\":{\"type\":\"boolean\",\"default\":true},"

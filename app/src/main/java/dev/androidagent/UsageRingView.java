@@ -36,7 +36,7 @@ public final class UsageRingView extends View {
     public UsageRingView(Context context, AttributeSet attrs) {
         super(context, attrs);
         trackColor = MaterialColors.getColor(this,
-                com.google.android.material.R.attr.colorSurfaceContainerHigh);
+                com.google.android.material.R.attr.colorOutline);
         primaryColor = MaterialColors.getColor(this,
                 com.google.android.material.R.attr.colorPrimary);
         textColor = MaterialColors.getColor(this,
@@ -117,7 +117,7 @@ public final class UsageRingView extends View {
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         float density = getResources().getDisplayMetrics().density;
-        float radius = Math.min(getWidth(), getHeight()) * 0.5f - 4 * density;
+        float radius = Math.min(getWidth(), getHeight()) * 0.5f - 3 * density;
         float cx = getWidth() * 0.5f;
         float cy = getHeight() * 0.5f;
         arc.set(cx - radius, cy - radius, cx + radius, cy + radius);
@@ -126,10 +126,6 @@ public final class UsageRingView extends View {
             canvas.drawArc(arc, -90, 360 * displayedFraction, false,
                     progressPaint);
         }
-        String label = percentText();
-        float textWidth = textPaint.measureText(label);
-        canvas.drawText(label, cx - textWidth * 0.5f,
-                cy + textPaint.getTextSize() * 0.36f, textPaint);
     }
 
     @Override

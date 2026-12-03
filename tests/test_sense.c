@@ -137,6 +137,32 @@ static int 测试主体(void *参数)
     CHECK(包含(文本, "next_after=3"));
     free(文本);
 
+    文本 = 调用远端工具("device_sensors", "{}", &状态, &错误);
+    if (!文本 || 状态 != AG_OK) {
+        fprintf(stderr, "device_sensors: %d %s\n", 状态,
+                文本 ? 文本 : (错误.消息[0] ? 错误.消息 : "no output"));
+        free(文本);
+        return 1;
+    }
+    CHECK(包含(文本, "screen up"));
+    CHECK(包含(文本, "light=120lx"));
+    CHECK(包含(文本, "steps: 1234"));
+    CHECK(包含(文本, "touchpanel"));
+    CHECK(包含(文本, "accelerometer"));
+    free(文本);
+
+    文本 = 调用远端工具("device_camera", "{\"attach\":true}", &状态, &错误);
+    if (!文本 || 状态 != AG_OK) {
+        fprintf(stderr, "device_camera: %d %s\n", 状态,
+                文本 ? 文本 : (错误.消息[0] ? 错误.消息 : "no output"));
+        free(文本);
+        return 1;
+    }
+    CHECK(包含(文本, "/tmp/fake-camera.jpg"));
+    CHECK(包含(文本, "image/jpeg"));
+    CHECK(包含(文本, "\"attach\":true"));
+    free(文本);
+
     文本 = 调用远端工具("prompt_probe", "{}", &状态, &错误);
     if (!文本 || 状态 != AG_OK) {
         fprintf(stderr, "prompt_probe: %d %s\n", 状态,
@@ -147,6 +173,9 @@ static int 测试主体(void *参数)
     CHECK(包含(文本, "Live device context"));
     CHECK(包含(文本, "Alice: hello"));
     CHECK(包含(文本, "com.example.chat"));
+    CHECK(包含(文本, "motion/posture"));
+    CHECK(包含(文本, "screen up"));
+    CHECK(包含(文本, "touchpanel"));
     free(文本);
 
     文本 = 调用远端工具("device_activity",

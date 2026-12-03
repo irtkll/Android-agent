@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.util.SparseArray;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -188,6 +189,24 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
         return 结果.toString();
     }
 
+    private static Rect 显示屏幕矩形(int 显示号, List<窗口> 窗口列表) {
+        if (显示号 == 0) {
+            return 屏幕矩形();
+        }
+        Rect 结果 = new Rect();
+        for (窗口 项 : 窗口列表) {
+            if (项.边界.width() <= 0 || 项.边界.height() <= 0) {
+                continue;
+            }
+            if (结果.isEmpty()) {
+                结果.set(项.边界);
+            } else {
+                结果.union(项.边界);
+            }
+        }
+        return 结果;
+    }
+
     private static Rect 屏幕矩形() {
         if (显示宽 > 0 && 显示高 > 0) {
             return new Rect(0, 0, 显示宽, 显示高);
@@ -228,10 +247,25 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
     }
 
     private static List<窗口> 窗口列表(UiAutomation 自动化) {
+        return 窗口列表(自动化, 0);
+    }
+
+    private static List<窗口> 窗口列表(UiAutomation 自动化, int 显示号) {
         List<窗口> 结果 = new ArrayList<窗口>();
-        List<AccessibilityWindowInfo> 原始;
+        List<AccessibilityWindowInfo> 原始 = null;
         try {
-            原始 = 自动化.getWindows();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                SparseArray<List<AccessibilityWindowInfo>> 按显示 =
+                        自动化.getWindowsOnAllDisplays();
+                if (按显示 != null) {
+                    原始 = 按显示.get(显示号);
+                }
+                if ((原始 == null || 原始.isEmpty()) && 显示号 == 0) {
+                    原始 = 自动化.getWindows();
+                }
+            } else if (显示号 == 0) {
+                原始 = 自动化.getWindows();
+            }
         } catch (Throwable 异常) {
             return 结果;
         }
@@ -327,7 +361,7 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
 
     private static void 导出界面(UiAutomation 自动化, JSONObject 请求,
                               JSONObject 结果) throws Exception {
-        Rect 屏幕 = 屏幕矩形();
+        int 显示号 = Math.max(0, 请求.optInt("display", 0));
         String 包名 = 请求.optString("package", "");
         boolean 全部 = 请求.optBoolean("all", false);
         int 上限 = 请求.optInt("max_nodes", 300);
@@ -337,7 +371,8 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
         if (上限 > 最大节点) {
             上限 = 最大节点;
         }
-        List<窗口> 全部窗口 = 窗口列表(自动化);
+        List<窗口> 全部窗口 = 窗口列表(自动化, 显示号);
+        Rect 屏幕 = 显示屏幕矩形(显示号, 全部窗口);
         List<窗口> 选中 = new ArrayList<窗口>();
         for (窗口 项 : 全部窗口) {
             if (包名.isEmpty() || 包名.equals(项.包名)) {
@@ -351,7 +386,9 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
             return;
         }
         StringBuilder 文本 = new StringBuilder();
-        文本.append("# ui backend=adb-uiautomator ui=uiautomator rotation=")
+        文本.append("# ui backend=adb-uiautomator ui=uiautomator display=")
+                .append(显示号)
+                .append(" rotation=")
                 .append(屏幕.width() > 屏幕.height() ? 1 : 0)
                 .append(" screen=").append(屏幕.width()).append('x')
                 .append(屏幕.height())
@@ -795,14 +832,15 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
         boolean 精确 = 请求.optBoolean("exact", false);
         int 序号 = Math.max(0, 请求.optInt("index", 0));
         int 等待 = Math.max(0, Math.min(5000, 请求.optInt("wait_ms", 0)));
+        int 显示号 = Math.max(0, 请求.optInt("display", 0));
         if ((文本 == null || 文本.isEmpty()) &&
                 (标识 == null || 标识.isEmpty()) &&
                 (描述 == null || 描述.isEmpty())) {
             错误(结果, "invalid_args", "tap_text requires text, resource_id, or desc");
             return;
         }
-        Rect 屏幕 = 屏幕矩形();
         List<窗口> 全部窗口 = 窗口列表(自动化);
+        Rect 屏幕 = 屏幕矩形();
         List<窗口> 选中 = new ArrayList<窗口>();
         for (窗口 项 : 全部窗口) {
             if (包名.isEmpty() || 包名.equals(项.包名)) {
@@ -977,7 +1015,12 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
     }
 
     private static AccessibilityNodeInfo 聚焦输入框(UiAutomation 自动化) {
-        List<窗口> 窗口列表 = 窗口列表(自动化);
+        return 聚焦输入框(自动化, 0);
+    }
+
+    private static AccessibilityNodeInfo 聚焦输入框(UiAutomation 自动化,
+                                                  int 显示号) {
+        List<窗口> 窗口列表 = 窗口列表(自动化, 显示号);
         for (窗口 项 : 窗口列表) {
             AccessibilityNodeInfo 焦点 = 项.根.findFocus(
                     AccessibilityNodeInfo.FOCUS_INPUT);
@@ -1042,7 +1085,12 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
 
     private static AccessibilityNodeInfo 坐标节点(
             UiAutomation 自动化, int x, int y) {
-        for (窗口 项 : 窗口列表(自动化)) {
+        return 坐标节点(自动化, x, y, 0);
+    }
+
+    private static AccessibilityNodeInfo 坐标节点(
+            UiAutomation 自动化, int x, int y, int 显示号) {
+        for (窗口 项 : 窗口列表(自动化, 显示号)) {
             AccessibilityNodeInfo 找到 = 坐标节点(项.根, x, y);
             if (找到 != null) {
                 return 找到;
@@ -1059,6 +1107,7 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
         boolean 提交 = 请求.optBoolean("submit", false);
         int x = 请求.optInt("x", -1);
         int y = 请求.optInt("y", -1);
+        int 显示号 = Math.max(0, 请求.optInt("display", 0));
         if (清空) {
             值 = "";
         }
@@ -1067,7 +1116,7 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
             return;
         }
         if (x >= 0 && y >= 0) {
-            AccessibilityNodeInfo 目标 = 坐标节点(自动化, x, y);
+            AccessibilityNodeInfo 目标 = 坐标节点(自动化, x, y, 显示号);
             boolean 聚焦 = false;
             if (目标 != null) {
                 聚焦 = 目标.performAction(
@@ -1077,13 +1126,20 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
                             AccessibilityNodeInfo.ACTION_FOCUS);
                 }
             }
-            if (!聚焦 && !点按(自动化, x, y, 60)) {
+            if (!聚焦 && 显示号 == 0 &&
+                    !点按(自动化, x, y, 60)) {
                 错误(结果, "gesture_failed", "cannot tap input field");
+                return;
+            }
+            if (!聚焦 && 显示号 != 0) {
+                错误(结果, "no_focus",
+                        "no editable node under x,y on display " + 显示号
+                        + "; tap through input -d first");
                 return;
             }
             Thread.sleep(180);
         }
-        AccessibilityNodeInfo 焦点 = 聚焦输入框(自动化);
+        AccessibilityNodeInfo 焦点 = 聚焦输入框(自动化, 显示号);
         if (焦点 == null) {
             错误(结果, "no_focus",
                     "no focused editable field; tap it first or pass x,y");
@@ -1541,8 +1597,8 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
                     "direction must be up, down, left, or right");
             return;
         }
-        Rect 屏幕 = 屏幕矩形();
         List<窗口> 全部窗口 = 窗口列表(自动化);
+        Rect 屏幕 = 屏幕矩形();
         List<窗口> 选中 = new ArrayList<窗口>();
         for (窗口 项 : 全部窗口) {
             if (包名.isEmpty() || 包名.equals(项.包名)) {

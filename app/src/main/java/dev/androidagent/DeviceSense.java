@@ -1,5 +1,6 @@
 package dev.androidagent;
 
+import android.Manifest;
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.content.Intent;
@@ -7,6 +8,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Rect;
 import android.net.Uri;
+import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.accessibility.AccessibilityEvent;
@@ -22,11 +24,15 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 设备感知采集器：把用户在这台手机上的活动收集成有序事件。
@@ -64,6 +70,10 @@ public final class DeviceSense {
     };
     private final Map<String, Long> 最近同类事件 = new HashMap<>();
     private final Map<String, 原始设备> 原始设备表 = new HashMap<>();
+    private final Map<String, 原始设备信息> 原始设备信息表 = new HashMap<>();
+    private long 最后信息刷新;
+    private static final Pattern 信息代码模式 =
+            Pattern.compile("\\b([0-9a-fA-F]{4})\\b");
 
     private Context 应用上下文;
     private long 下一序号 = 1;
@@ -101,6 +111,9 @@ public final class DeviceSense {
     private volatile boolean 采集视觉 = false;
     private volatile boolean 采集听觉 = false;
     private volatile boolean 采集系统听觉 = false;
+    private volatile boolean 采集摄像头 = false;
+    private volatile boolean 采集运动 = false;
+    private volatile boolean 采集环境 = false;
     private volatile double 声音级别;
     private volatile long 最后声音毫秒;
     private volatile long 声音事件数;
@@ -158,12 +171,21 @@ public final class DeviceSense {
             采集听觉 = AgentRuntimeHost.senseCategory(context, "audio", false);
             采集系统听觉 = AgentRuntimeHost.senseCategory(
                     context, "audio_system", false);
+            采集摄像头 = AgentRuntimeHost.senseCategory(
+                    context, "camera", false);
+            采集运动 = AgentRuntimeHost.senseCategory(
+                    context, "motion", false);
+            采集环境 = AgentRuntimeHost.senseCategory(
+                    context, "environment", false);
             已启动 = true;
             刷新屏幕状态锁定();
         }
-        /* 原始输入按需启动：等 device.sense 插件第一次发 sense_control
-         * 配置，避免插件被停用/模型未使用时仍在后台读 /dev/input。无障碍、
-         * 通知和屏幕状态从 App 启动就开始记录。 */
+        /* 传感器类别是用户显式打开的，App 启动就开始低频采样，让插件第一次
+         * 轮询时已经有一帧姿态/环境数据；插件停用时事件会被 记录 丢弃。
+         * 原始输入仍按需启动，等 device.sense 第一次发 sense_control 配置，
+         * 避免未使用时读 /dev/input。 */
+        SensorSense.启动(应用上下文, 采集运动, 采集环境,
+                DeviceSense::记录传感器事件);
     }
 
     public static void attachAccessibility(boolean connected) {
@@ -228,6 +250,9 @@ public final class DeviceSense {
         if ("screen".equals(类型)) return 采集屏幕;
         if ("visual".equals(类型)) return 采集视觉;
         if ("sound".equals(类型)) return 采集听觉;
+        if ("motion".equals(类型)) return 采集运动;
+        if ("sensor".equals(类型)) return 采集环境;
+        if ("input".equals(类型)) return true;
         return true;
     }
 
@@ -477,7 +502,8 @@ public final class DeviceSense {
             事件列表.add(项);
             最后序号 = 项.序号;
             if ("touch".equals(类型) || "key".equals(类型) ||
-                    "mouse".equals(类型) || "type".equals(类型)) {
+                    "mouse".equals(类型) || "type".equals(类型) ||
+                    "motion".equals(类型) || "input".equals(类型)) {
                 最近事件毫秒 = Math.max(最近事件毫秒, 项.时间毫秒);
             }
             if ("touch".equals(类型)) {
@@ -548,7 +574,206 @@ public final class DeviceSense {
         return "/system/bin/su";
     }
 
+    /** 读 getevent -p 的设备能力表，区分触摸屏/鼠标/手柄/触控笔和轴范围。 */
+    private void 刷新原始设备信息() {
+        long 现在 = System.currentTimeMillis();
+        if (现在 - 最后信息刷新 < 4000) {
+            return;
+        }
+        最后信息刷新 = 现在;
+        Process 进程 = null;
+        try {
+            ProcessBuilder 构造 = new ProcessBuilder(查找su(), "-c",
+                    "/system/bin/getevent -p");
+            构造.redirectErrorStream(true);
+            进程 = 构造.start();
+            BufferedReader 读取 = new BufferedReader(
+                    new InputStreamReader(进程.getInputStream(),
+                            StandardCharsets.UTF_8));
+            Map<String, 原始设备信息> 新表 = new HashMap<>();
+            原始设备信息 当前 = null;
+            String 段 = "";
+            String 行;
+            while ((行 = 读取.readLine()) != null) {
+                行 = 行.trim();
+                if (行.isEmpty()) {
+                    continue;
+                }
+                if (行.startsWith("add device")) {
+                    int 冒号 = 行.indexOf(": ");
+                    if (冒号 > 0) {
+                        String 节点 = 行.substring(冒号 + 2).trim();
+                        当前 = new 原始设备信息();
+                        当前.节点 = 节点;
+                        新表.put(节点, 当前);
+                    }
+                    段 = "";
+                    continue;
+                }
+                if (当前 == null) {
+                    continue;
+                }
+                if (行.startsWith("name:")) {
+                    String 名称 = 行.substring(5).trim();
+                    if (名称.length() >= 2 && 名称.startsWith("\"") &&
+                            名称.endsWith("\"")) {
+                        名称 = 名称.substring(1, 名称.length() - 1);
+                    }
+                    当前.名称 = 名称;
+                    continue;
+                }
+                if (行.startsWith("KEY (")) {
+                    段 = "KEY";
+                    解析信息行(当前.键, null, 行);
+                } else if (行.startsWith("ABS (")) {
+                    段 = "ABS";
+                    解析信息行(当前.绝对轴, 当前.轴范围, 行);
+                } else if (行.startsWith("REL (")) {
+                    段 = "REL";
+                    解析信息行(当前.相对轴, null, 行);
+                } else if (行.startsWith("SW")) {
+                    段 = "SW";
+                    解析信息行(当前.开关, null, 行);
+                } else if (行.startsWith("input props")) {
+                    段 = "";
+                } else if ("ABS".equals(段)) {
+                    解析信息行(当前.绝对轴, 当前.轴范围, 行);
+                } else if ("KEY".equals(段)) {
+                    解析信息行(当前.键, null, 行);
+                } else if ("REL".equals(段)) {
+                    解析信息行(当前.相对轴, null, 行);
+                } else if ("SW".equals(段)) {
+                    解析信息行(当前.开关, null, 行);
+                }
+            }
+            for (原始设备信息 信息 : 新表.values()) {
+                分类信息(信息);
+            }
+            synchronized (锁) {
+                原始设备信息表.clear();
+                原始设备信息表.putAll(新表);
+            }
+        } catch (Throwable 忽略) {
+            /* 拿不到设备能力时退回按事件编码启发式分类。 */
+        } finally {
+            if (进程 != null) {
+                进程.destroy();
+            }
+        }
+    }
+
+    private static void 解析信息行(Set<Integer> 集合, Map<Integer, int[]> 范围,
+                                   String 行) {
+        String 内容 = 行;
+        if (内容.startsWith("ABS (") || 内容.startsWith("KEY (") ||
+                内容.startsWith("REL (") || 内容.startsWith("SW")) {
+            int 冒号 = 内容.indexOf(':');
+            if (冒号 >= 0) {
+                内容 = 内容.substring(冒号 + 1);
+            }
+        }
+        Matcher 匹配 = 信息代码模式.matcher(内容);
+        if (范围 != null) {
+            /* ABS 行带 min/max 十进制值，只取第一个 ':' 前的 4 位十六进制
+             * 轴编码，避免把 4319 这类范围数字当成编码。 */
+            if (匹配.find()) {
+                int 代码;
+                try {
+                    代码 = Integer.parseInt(匹配.group(1), 16);
+                } catch (NumberFormatException 忽略) {
+                    return;
+                }
+                集合.add(代码);
+                int 最小 = 取信息整数(行, "min ");
+                int 最大 = 取信息整数(行, "max ");
+                if (最大 > 最小) {
+                    范围.put(代码, new int[]{最小, 最大});
+                }
+            }
+            return;
+        }
+        while (匹配.find()) {
+            try {
+                集合.add(Integer.parseInt(匹配.group(1), 16));
+            } catch (NumberFormatException 忽略) {
+            }
+        }
+    }
+
+    private static int 取信息整数(String 行, String 键) {
+        int 位置 = 行.indexOf(键);
+        if (位置 < 0) {
+            return Integer.MIN_VALUE;
+        }
+        位置 += 键.length();
+        int 结束 = 位置;
+        while (结束 < 行.length()) {
+            char 字符 = 行.charAt(结束);
+            if (!Character.isDigit(字符) && 字符 != '-') {
+                break;
+            }
+            结束++;
+        }
+        if (结束 == 位置) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return Integer.parseInt(行.substring(位置, 结束));
+        } catch (NumberFormatException 忽略) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    private static void 分类信息(原始设备信息 信息) {
+        信息.触摸屏 = 信息.绝对轴.contains(0x35) ||
+                信息.绝对轴.contains(0x36) ||
+                信息.绝对轴.contains(0x2f) ||
+                信息.键.contains(0x14a);
+        信息.触控笔 = 信息.键.contains(0x140) ||
+                信息.键.contains(0x14b) ||
+                信息.键.contains(0x14c) ||
+                信息.绝对轴.contains(0x1a);
+        信息.鼠标 = 信息.相对轴.contains(0x00) ||
+                信息.相对轴.contains(0x01) ||
+                信息.键.contains(0x110);
+        信息.游戏手柄 = 信息.键.contains(0x12f) ||
+                信息.键.contains(0x130) ||
+                信息.键.contains(0x131) ||
+                信息.键.contains(0x133) ||
+                信息.键.contains(0x134) ||
+                信息.键.contains(0x220) ||
+                信息.绝对轴.contains(0x10);
+        if (信息.游戏手柄) {
+            信息.触摸屏 = false;
+        }
+        信息.有开关 = !信息.开关.isEmpty();
+    }
+
+    private void 应用设备信息(原始设备 设备, String 设备键) {
+        设备.节点 = 设备键;
+        原始设备信息 信息 = 设备.信息;
+        if (信息 == null) {
+            return;
+        }
+        设备.触摸屏 = 信息.触摸屏;
+        设备.鼠标 = 信息.鼠标;
+        设备.游戏手柄 = 信息.游戏手柄;
+        /* 触控笔能力不等于当前就是笔输入：同一块触摸屏也会收到手指。
+         * 由 BTN_TOOL_PEN/FINGER、ABS_TILT 在实际事件里切换。 */
+        设备.触控笔 = false;
+    }
+
+    private static String 设备前缀(原始设备 设备) {
+        if (设备.信息 != null && 设备.信息.名称 != null) {
+            return 设备.信息.名称 + ": ";
+        }
+        return "";
+    }
+
     private void 原始输入循环(long 代数) {
+        if (原始设备信息表.isEmpty()) {
+            刷新原始设备信息();
+        }
         int 连续失败 = 0;
         while (!停止原始 && 代数 == 原始代数.get()) {
             Process 进程 = null;
@@ -613,10 +838,17 @@ public final class DeviceSense {
     }
 
     private static final class 原始设备 {
+        原始设备信息 信息;
+        String 节点 = "";
         boolean 触摸屏 = false;
         boolean 鼠标 = false;
+        boolean 游戏手柄 = false;
+        boolean 触控笔 = false;
         int x = 0;
         int y = 0;
+        int 压力 = 0;
+        int 倾斜x = 0;
+        int 倾斜y = 0;
         boolean 按下 = false;
         boolean 待按下 = false;
         boolean 待抬起 = false;
@@ -624,7 +856,28 @@ public final class DeviceSense {
         int 累计dy = 0;
         long 最后鼠标记录 = 0;
         long 最后触摸移动 = 0;
+        long 最后轴事件 = 0;
+        long 最后滚轮记录 = 0;
+        boolean 轴变化 = false;
+        final Map<String, Integer> 轴值 = new HashMap<>();
+        final Map<String, Integer> 轴上次 = new HashMap<>();
         boolean shift = false;
+    }
+
+    /** getevent -p 解析出的设备能力，用来区分触摸屏/鼠标/手柄/触控笔。 */
+    private static final class 原始设备信息 {
+        String 节点 = "";
+        String 名称 = "";
+        final Set<Integer> 键 = new HashSet<>();
+        final Set<Integer> 绝对轴 = new HashSet<>();
+        final Set<Integer> 相对轴 = new HashSet<>();
+        final Set<Integer> 开关 = new HashSet<>();
+        final Map<Integer, int[]> 轴范围 = new HashMap<>();
+        boolean 触摸屏;
+        boolean 鼠标;
+        boolean 游戏手柄;
+        boolean 触控笔;
+        boolean 有开关;
     }
 
     private void 解析原始输入行(String 行) {
@@ -653,9 +906,26 @@ public final class DeviceSense {
         原始设备 设备;
         synchronized (锁) {
             设备 = 原始设备表.get(设备键);
-            if (设备 == null) {
-                设备 = new 原始设备();
-                原始设备表.put(设备键, 设备);
+        }
+        if (设备 == null) {
+            原始设备信息 信息;
+            synchronized (锁) {
+                信息 = 原始设备信息表.get(设备键);
+            }
+            if (信息 == null) {
+                刷新原始设备信息();
+                synchronized (锁) {
+                    信息 = 原始设备信息表.get(设备键);
+                }
+            }
+            synchronized (锁) {
+                设备 = 原始设备表.get(设备键);
+                if (设备 == null) {
+                    设备 = new 原始设备();
+                    原始设备表.put(设备键, 设备);
+                }
+                设备.信息 = 信息;
+                应用设备信息(设备, 设备键);
             }
         }
         if ("EV_ABS".equals(类型)) {
@@ -667,9 +937,24 @@ public final class DeviceSense {
             } else if ("REL_Y".equals(编码)) {
                 设备.累计dy += 有符号十六进制(值);
                 设备.鼠标 = true;
+            } else if ("REL_WHEEL".equals(编码) ||
+                       "REL_HWHEEL".equals(编码)) {
+                设备.鼠标 = true;
+                long 现在 = System.currentTimeMillis();
+                if (现在 - 设备.最后滚轮记录 >= 120) {
+                    设备.最后滚轮记录 = 现在;
+                    记录("input", "", "",
+                            设备前缀(设备) + "wheel " +
+                                    ("REL_HWHEEL".equals(编码)
+                                            ? "horizontal" : "vertical") +
+                                    " " + 有符号十六进制(值),
+                            现在, false);
+                }
             }
         } else if ("EV_KEY".equals(类型)) {
             解析按键(设备, 编码, 值);
+        } else if ("EV_SW".equals(类型)) {
+            解析开关(设备, 编码, 值);
         } else if ("EV_SYN".equals(类型) &&
                    ("SYN_REPORT".equals(编码) || "SYN_DROPPED".equals(编码))) {
             提交原始事件(设备);
@@ -678,6 +963,28 @@ public final class DeviceSense {
 
     private void 解析绝对轴(原始设备 设备, String 编码, String 值) {
         long 数值 = 无符号十六进制(值);
+        if (设备.游戏手柄 || 是手柄专属轴(编码)) {
+            设备.游戏手柄 = true;
+            设备.轴值.put(编码, (int) 数值);
+            设备.轴变化 = true;
+            return;
+        }
+        if ("ABS_PRESSURE".equals(编码)) {
+            if (设备.触控笔) {
+                设备.压力 = (int) 数值;
+            }
+            return;
+        }
+        if ("ABS_TILT_X".equals(编码)) {
+            设备.触控笔 = true;
+            设备.倾斜x = (int) 数值;
+            return;
+        }
+        if ("ABS_TILT_Y".equals(编码)) {
+            设备.触控笔 = true;
+            设备.倾斜y = (int) 数值;
+            return;
+        }
         if ("ABS_MT_POSITION_X".equals(编码) || "ABS_X".equals(编码)) {
             设备.x = (int) 数值;
             设备.触摸屏 |= "ABS_MT_POSITION_X".equals(编码);
@@ -698,6 +1005,7 @@ public final class DeviceSense {
     private void 解析按键(原始设备 设备, String 编码, String 值) {
         boolean 按下 = "DOWN".equals(值) || "1".equals(值);
         boolean 抬起 = "UP".equals(值) || "0".equals(值);
+        long 现在 = System.currentTimeMillis();
         if ("BTN_TOUCH".equals(编码)) {
             设备.触摸屏 = true;
             if (按下) {
@@ -707,14 +1015,50 @@ public final class DeviceSense {
             }
             return;
         }
-        if (编码.startsWith("BTN_")) {
-            设备.鼠标 = true;
-            if (!按下) {
-                return;
+        String 手柄 = 手柄键名(编码);
+        if (手柄 != null) {
+            设备.游戏手柄 = true;
+            if (按下 || 抬起) {
+                记录("input", "", "", 设备前缀(设备) + 手柄 +
+                        (按下 ? " down" : " up"), 现在, false);
             }
-            String 键 = 编码.substring(4).toLowerCase(Locale.ROOT);
-            long 现在 = System.currentTimeMillis();
-            记录("mouse", "", "", "click " + 键, 现在, false);
+            return;
+        }
+        String 笔 = 触控笔键名(编码);
+        if (笔 != null) {
+            if (按下) {
+                设备.触控笔 = true;
+            }
+            if (按下 || 抬起) {
+                记录("input", "", "", 设备前缀(设备) + 笔 +
+                        (按下 ? " down" : " up"), 现在, false);
+            }
+            if (编码.startsWith("BTN_TOOL_") && 抬起) {
+                设备.触控笔 = false;
+            }
+            return;
+        }
+        if ("BTN_TOOL_FINGER".equals(编码)) {
+            if (按下) {
+                设备.触控笔 = false;
+            }
+            return;
+        }
+        if (是鼠标按钮(编码)) {
+            设备.鼠标 = true;
+            if (按下) {
+                记录("mouse", "", "",
+                        "click " + 编码.substring(4).toLowerCase(Locale.ROOT),
+                        现在, false);
+            }
+            return;
+        }
+        if (编码.startsWith("BTN_")) {
+            if (按下) {
+                记录("key", "", "",
+                        "button " + 编码.substring(4).toLowerCase(Locale.ROOT) +
+                                " down", 现在, false);
+            }
             return;
         }
         if (!编码.startsWith("KEY_")) {
@@ -734,25 +1078,59 @@ public final class DeviceSense {
         记录("key", "", "", 文本, System.currentTimeMillis(), false);
     }
 
+    private void 解析开关(原始设备 设备, String 编码, String 值) {
+        boolean 开 = "1".equals(值) || "DOWN".equals(值);
+        String 文本 = 开关文本(编码, 开);
+        if (文本 == null) {
+            return;
+        }
+        记录("input", "", "", 设备前缀(设备) + 文本,
+                System.currentTimeMillis(), false);
+    }
+
     private void 提交原始事件(原始设备 设备) {
         long 现在 = System.currentTimeMillis();
         if (设备.待按下) {
             设备.待按下 = false;
             设备.按下 = true;
             设备.最后触摸移动 = 现在;
-            记录("touch", "", "", "down x=" + 设备.x + " y=" + 设备.y,
-                    现在, false);
+            if (设备.触控笔) {
+                记录("input", "", "",
+                        设备前缀(设备) + 笔详情("stylus down", 设备),
+                        现在, false);
+            } else {
+                记录("touch", "", "", "down x=" + 设备.x + " y=" + 设备.y,
+                        现在, false);
+            }
         }
         if (设备.待抬起) {
             设备.待抬起 = false;
             设备.按下 = false;
-            记录("touch", "", "", "up x=" + 设备.x + " y=" + 设备.y,
-                    现在, false);
+            if (设备.触控笔) {
+                记录("input", "", "",
+                        设备前缀(设备) + 笔详情("stylus up", 设备),
+                        现在, false);
+            } else {
+                记录("touch", "", "", "up x=" + 设备.x + " y=" + 设备.y,
+                        现在, false);
+            }
         } else if (设备.按下 &&
                    现在 - 设备.最后触摸移动 >= 触摸移动间隔毫秒) {
             设备.最后触摸移动 = 现在;
-            记录("touch", "", "", "move x=" + 设备.x + " y=" + 设备.y,
-                    现在, false);
+            if (设备.触控笔) {
+                记录("input", "", "",
+                        设备前缀(设备) + 笔详情("stylus move", 设备),
+                        现在, false);
+            } else {
+                记录("touch", "", "", "move x=" + 设备.x + " y=" + 设备.y,
+                        现在, false);
+            }
+        }
+        if (设备.游戏手柄 && 设备.轴变化 &&
+                现在 - 设备.最后轴事件 >= 150) {
+            设备.轴变化 = false;
+            设备.最后轴事件 = 现在;
+            提交手柄轴(设备, 现在);
         }
         if (设备.累计dx != 0 || 设备.累计dy != 0) {
             if (现在 - 设备.最后鼠标记录 >= 鼠标移动间隔毫秒) {
@@ -763,6 +1141,291 @@ public final class DeviceSense {
                 设备.累计dx = 0;
                 设备.累计dy = 0;
             }
+        }
+    }
+
+    private static String 笔详情(String 动作, 原始设备 设备) {
+        return String.format(Locale.US,
+                "%s x=%d y=%d pressure=%d tilt=(%d,%d)",
+                动作, 设备.x, 设备.y, 设备.压力, 设备.倾斜x, 设备.倾斜y);
+    }
+
+    private void 提交手柄轴(原始设备 设备, long 现在) {
+        List<String> 部分 = new ArrayList<>();
+        添加摇杆(设备, 部分, "left stick", "ABS_X", "ABS_Y", false);
+        添加摇杆(设备, 部分, "right stick", "ABS_RX", "ABS_RY", false);
+        添加扳机(设备, 部分, "LT", "ABS_Z");
+        添加扳机(设备, 部分, "RT", "ABS_RZ");
+        添加扳机(设备, 部分, "gas", "ABS_GAS");
+        添加扳机(设备, 部分, "brake", "ABS_BRAKE");
+        添加摇杆(设备, 部分, "hat", "ABS_HAT0X", "ABS_HAT0Y", true);
+        if (部分.isEmpty()) {
+            return;
+        }
+        StringBuilder 文本 = new StringBuilder(设备前缀(设备));
+        for (int 索引 = 0; 索引 < 部分.size(); 索引++) {
+            if (索引 > 0) {
+                文本.append("; ");
+            }
+            文本.append(部分.get(索引));
+        }
+        记录("input", "", "", 文本.toString(), 现在, false);
+    }
+
+    private static void 添加摇杆(原始设备 设备, List<String> 部分,
+                                 String 名称, String x键, String y键,
+                                 boolean 帽子) {
+        boolean 有x = 设备.轴值.containsKey(x键);
+        boolean 有y = 设备.轴值.containsKey(y键);
+        if (!有x && !有y) {
+            return;
+        }
+        int x值 = 有x ? 设备.轴值.get(x键)
+                       : 设备.轴上次.getOrDefault(x键, 0);
+        int y值 = 有y ? 设备.轴值.get(y键)
+                       : 设备.轴上次.getOrDefault(y键, 0);
+        if (!显著变化(设备, x键, x值, 帽子) &&
+                !显著变化(设备, y键, y值, 帽子)) {
+            return;
+        }
+        if (帽子) {
+            部分.add("hat " + 帽方向(x值, y值));
+        } else {
+            部分.add(String.format(Locale.US, "%s x=%.2f y=%.2f", 名称,
+                    归一化(设备, x键, x值, false),
+                    归一化(设备, y键, y值, false)));
+        }
+        设备.轴上次.put(x键, x值);
+        设备.轴上次.put(y键, y值);
+    }
+
+    private static void 添加扳机(原始设备 设备, List<String> 部分,
+                                 String 名称, String 键) {
+        if (!设备.轴值.containsKey(键)) {
+            return;
+        }
+        int 值 = 设备.轴值.get(键);
+        if (!显著变化(设备, 键, 值, false)) {
+            return;
+        }
+        部分.add(String.format(Locale.US, "%s=%.2f", 名称,
+                归一化(设备, 键, 值, true)));
+        设备.轴上次.put(键, 值);
+    }
+
+    private static boolean 显著变化(原始设备 设备, String 键, int 值,
+                                 boolean 帽子) {
+        Integer 上次 = 设备.轴上次.get(键);
+        if (上次 == null) {
+            return true;
+        }
+        if (帽子) {
+            return 上次 != 值;
+        }
+        int[] 范围 = 轴范围(设备, 键);
+        if (范围 != null && 范围[1] > 范围[0]) {
+            return Math.abs(值 - 上次) / (double) (范围[1] - 范围[0])
+                    > 0.06;
+        }
+        return Math.abs(值 - 上次) > 8;
+    }
+
+    private static double 归一化(原始设备 设备, String 键, int 值,
+                              boolean 扳机) {
+        int[] 范围 = 轴范围(设备, 键);
+        if (范围 != null && 范围[1] > 范围[0]) {
+            double 比例 = (值 - 范围[0]) / (double) (范围[1] - 范围[0]);
+            return 扳机 ? Math.max(0, Math.min(1, 比例))
+                        : 比例 * 2 - 1;
+        }
+        if (值 >= 0 && 值 <= 255) {
+            return 扳机 ? 值 / 255.0 : 值 / 127.5 - 1;
+        }
+        if (值 >= -128 && 值 <= 127) {
+            return 扳机 ? (值 + 128) / 255.0 : 值 / 127.0;
+        }
+        return 值 > 0 ? 1 : -1;
+    }
+
+    private static int[] 轴范围(原始设备 设备, String 键) {
+        if (设备.信息 == null) {
+            return null;
+        }
+        int 代码 = 轴编码(键);
+        return 代码 < 0 ? null : 设备.信息.轴范围.get(代码);
+    }
+
+    private static int 轴编码(String 名称) {
+        switch (名称) {
+            case "ABS_X": return 0x00;
+            case "ABS_Y": return 0x01;
+            case "ABS_Z": return 0x02;
+            case "ABS_RX": return 0x03;
+            case "ABS_RY": return 0x04;
+            case "ABS_RZ": return 0x05;
+            case "ABS_THROTTLE": return 0x06;
+            case "ABS_RUDDER": return 0x07;
+            case "ABS_WHEEL": return 0x08;
+            case "ABS_GAS": return 0x09;
+            case "ABS_BRAKE": return 0x0a;
+            case "ABS_HAT0X": return 0x10;
+            case "ABS_HAT0Y": return 0x11;
+            default: return -1;
+        }
+    }
+
+    private static boolean 是手柄专属轴(String 编码) {
+        switch (编码) {
+            case "ABS_Z":
+            case "ABS_RX":
+            case "ABS_RY":
+            case "ABS_RZ":
+            case "ABS_GAS":
+            case "ABS_BRAKE":
+            case "ABS_HAT0X":
+            case "ABS_HAT0Y":
+            case "ABS_THROTTLE":
+            case "ABS_RUDDER":
+            case "ABS_WHEEL":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static String 帽方向(int x, int y) {
+        if (x == 0 && y == 0) {
+            return "center";
+        }
+        StringBuilder 方向 = new StringBuilder();
+        if (y < 0) {
+            方向.append("up");
+        } else if (y > 0) {
+            方向.append("down");
+        }
+        if (x < 0) {
+            if (方向.length() > 0) {
+                方向.append('+');
+            }
+            方向.append("left");
+        } else if (x > 0) {
+            if (方向.length() > 0) {
+                方向.append('+');
+            }
+            方向.append("right");
+        }
+        return 方向.toString();
+    }
+
+    private static boolean 是鼠标按钮(String 编码) {
+        switch (编码) {
+            case "BTN_LEFT":
+            case "BTN_RIGHT":
+            case "BTN_MIDDLE":
+            case "BTN_SIDE":
+            case "BTN_EXTRA":
+            case "BTN_FORWARD":
+            case "BTN_BACK":
+            case "BTN_TASK":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static String 手柄键名(String 编码) {
+        switch (编码) {
+            case "BTN_A":
+            case "BTN_SOUTH":
+            case "BTN_GAMEPAD":
+                return "A";
+            case "BTN_B":
+            case "BTN_EAST":
+                return "B";
+            case "BTN_C":
+                return "C";
+            case "BTN_X":
+            case "BTN_NORTH":
+                return "X";
+            case "BTN_Y":
+            case "BTN_WEST":
+                return "Y";
+            case "BTN_Z":
+                return "Z";
+            case "BTN_TL":
+                return "L1";
+            case "BTN_TR":
+                return "R1";
+            case "BTN_TL2":
+                return "L2";
+            case "BTN_TR2":
+                return "R2";
+            case "BTN_SELECT":
+                return "select";
+            case "BTN_START":
+                return "start";
+            case "BTN_MODE":
+                return "home";
+            case "BTN_THUMBL":
+                return "L3";
+            case "BTN_THUMBR":
+                return "R3";
+            case "BTN_DPAD_UP":
+                return "dpad up";
+            case "BTN_DPAD_DOWN":
+                return "dpad down";
+            case "BTN_DPAD_LEFT":
+                return "dpad left";
+            case "BTN_DPAD_RIGHT":
+                return "dpad right";
+            default:
+                return null;
+        }
+    }
+
+    private static String 触控笔键名(String 编码) {
+        switch (编码) {
+            case "BTN_TOOL_PEN":
+                return "pen";
+            case "BTN_TOOL_RUBBER":
+                return "eraser";
+            case "BTN_TOOL_BRUSH":
+                return "brush";
+            case "BTN_TOOL_PENCIL":
+                return "pencil";
+            case "BTN_TOOL_AIRBRUSH":
+                return "airbrush";
+            case "BTN_STYLUS":
+                return "barrel button";
+            case "BTN_STYLUS2":
+                return "second barrel button";
+            default:
+                return null;
+        }
+    }
+
+    private static String 开关文本(String 编码, boolean 开) {
+        switch (编码) {
+            case "SW_HEADPHONE_INSERT":
+                return 开 ? "headphones plugged in" : "headphones unplugged";
+            case "SW_MICROPHONE_INSERT":
+                return 开 ? "microphone plugged in" : "microphone unplugged";
+            case "SW_LINEOUT_INSERT":
+                return 开 ? "line-out plugged in" : "line-out unplugged";
+            case "SW_JACK_PHYSICAL_INSERT":
+                return 开 ? "headset plugged in" : "headset unplugged";
+            case "SW_LID":
+                return 开 ? "lid closed" : "lid opened";
+            case "SW_TABLET_MODE":
+                return 开 ? "tablet mode on" : "tablet mode off";
+            case "SW_CAMERA_LENS_COVER":
+                return 开 ? "camera lens covered" : "camera lens uncovered";
+            case "SW_KEYPAD_SLIDE":
+                return 开 ? "keyboard slid out" : "keyboard slid in";
+            case "SW_ROTATE_LOCK":
+                return 开 ? "rotation lock on" : "rotation lock off";
+            default:
+                return 编码 + "=" + (开 ? "1" : "0");
         }
     }
 
@@ -929,6 +1592,9 @@ public final class DeviceSense {
             状态.put("capture_visual", 采集视觉);
             状态.put("capture_audio", 采集听觉);
             状态.put("capture_audio_system", 采集系统听觉);
+            状态.put("capture_camera", 采集摄像头);
+            状态.put("capture_motion", 采集运动);
+            状态.put("capture_environment", 采集环境);
             状态.put("sound_level", 声音级别);
             状态.put("last_sound_ms", 最后声音毫秒);
             状态.put("sound_events", 声音事件数);
@@ -938,6 +1604,11 @@ public final class DeviceSense {
             状态.put("last_activity_ms", 最近事件毫秒);
             状态.put("last_seq", 最后序号);
             状态.put("now_ms", System.currentTimeMillis());
+            JSONObject 传感器 = SensorSense.状态();
+            if (传感器 != null) {
+                状态.put("sensors", 传感器);
+            }
+            状态.put("inputs", SensorSense.输入设备());
         } catch (JSONException ignored) {
         }
         return 状态;
@@ -983,6 +1654,26 @@ public final class DeviceSense {
     public static String handle(String op, JSONObject 请求) {
         if ("permissions".equals(op)) {
             return 处理权限(请求);
+        }
+        if ("sense_camera".equals(op)) {
+            DeviceSense 感知 = 实例;
+            Context 上下文 = 感知 != null && 感知.应用上下文 != null
+                    ? 感知.应用上下文
+                    : (DeviceAccessibilityService.getInstance() != null
+                            ? DeviceAccessibilityService.getInstance()
+                            : AgentRuntimeHost.get().applicationContext());
+            boolean 总开关 = 上下文 != null &&
+                    AgentRuntimeHost.senseEnabled(上下文);
+            boolean 类别开启 = 上下文 != null
+                    ? AgentRuntimeHost.senseCategory(上下文, "camera", false)
+                    : 感知 != null && 感知.采集摄像头;
+            if (!总开关 || !类别开启) {
+                return 感知错误("camera_disabled",
+                        "camera sensing is disabled; turn on the camera "
+                        + "category in Device sense settings and grant the "
+                        + "camera permission");
+            }
+            return CameraSense.handle(请求);
         }
         DeviceSense 感知 = 实例;
         if (感知 == null || !感知.已启动) {
@@ -1031,6 +1722,26 @@ public final class DeviceSense {
         } catch (JSONException ignored) {
             return "{\"ok\":false,\"code\":\"unsupported\"}";
         }
+    }
+
+    private static void 记录传感器事件(String 类型, String 文本,
+                                      long 时间毫秒) {
+        DeviceSense 感知 = 实例;
+        if (感知 != null) {
+            感知.记录(类型, "", "", 文本, 时间毫秒, false);
+        }
+    }
+
+    private static String 感知错误(String 代码, String 消息) {
+        JSONObject 结果 = new JSONObject();
+        try {
+            结果.put("ok", false);
+            结果.put("backend", "sense");
+            结果.put("code", 代码);
+            结果.put("error", 消息 == null ? 代码 : 消息);
+        } catch (JSONException ignored) {
+        }
+        return 结果.toString();
     }
 
     private String 处理注入(JSONObject 请求) {
@@ -1118,6 +1829,14 @@ public final class DeviceSense {
                         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.parse("package:" + context.getPackageName()));
                 break;
+            case "camera":
+            case "motion":
+            case "sensors":
+            case "environment":
+                意图 = new Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + context.getPackageName()));
+                break;
             case "device_control":
                 意图 = new Intent(context, NativeSettingsActivity.class);
                 break;
@@ -1161,6 +1880,18 @@ public final class DeviceSense {
             结果.put("notifications", 感知 != null && 感知.通知已连接);
             结果.put("notification_granted", 通知已授权(上下文));
             结果.put("raw_input", 感知 != null && 感知.原始输入可用);
+            结果.put("camera_available", CameraSense.有摄像头(上下文));
+            结果.put("camera_granted", CameraSense.已授权(上下文));
+            结果.put("camera_capture", 上下文 != null &&
+                    (感知 != null ? 感知.采集摄像头
+                                  : AgentRuntimeHost.senseCategory(
+                                         上下文, "camera", false)));
+            结果.put("activity_recognition", 上下文 != null &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                            上下文.checkSelfPermission(
+                                    Manifest.permission.ACTIVITY_RECOGNITION)
+                                    == PackageManager.PERMISSION_GRANTED));
+            结果.put("sensor_count", SensorSense.传感器数量());
             if (上下文 != null) {
                 结果.put("device_control",
                         AgentRuntimeHost.deviceEnabled(上下文));
@@ -1367,6 +2098,15 @@ public final class DeviceSense {
                 采集系统听觉 = 请求.optBoolean("capture_audio_system",
                                                 采集系统听觉);
             }
+            if (请求.has("capture_camera")) {
+                采集摄像头 = 请求.optBoolean("capture_camera", 采集摄像头);
+            }
+            if (请求.has("capture_motion")) {
+                采集运动 = 请求.optBoolean("capture_motion", 采集运动);
+            }
+            if (请求.has("capture_environment")) {
+                采集环境 = 请求.optBoolean("capture_environment", 采集环境);
+            }
             boolean 新根输入 = 请求.has("root_input")
                     ? 请求.optBoolean("root_input", 根输入) : 根输入;
             根输入 = 新根输入;
@@ -1395,6 +2135,14 @@ public final class DeviceSense {
             } else if ("stop".equals(动作)) {
                 停止原始输入();
             }
+        }
+        /* SensorSense 的回调会反向进入 DeviceSense.记录，不能在持有 锁 时
+         * 调用它的启动/暂停/配置，避免两把锁交叉。 */
+        if ("stop".equals(动作)) {
+            SensorSense.暂停();
+        } else if ("configure".equals(动作) || "start".equals(动作)) {
+            SensorSense.启动(应用上下文, 采集运动, 采集环境,
+                    DeviceSense::记录传感器事件);
         }
         JSONObject 结果 = new JSONObject();
         try {

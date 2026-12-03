@@ -19,6 +19,10 @@ public final class Message {
     public String content = "";
     public String title = "";
     public String details = "";
+    /** DIFF 消息对应的文件路径；用于打开独立差异面板。 */
+    public String path = "";
+    /** DIFF 消息的原始 unified diff（含文件头），供差异面板按行解析。 */
+    public String rawDiff = "";
     public boolean error;
     public boolean expanded;
     public boolean processHidden;
@@ -94,6 +98,9 @@ public final class Message {
     }
     /** int[] {显示文本起点, 显示文本终点, 1=新增/2=删除} */
     public final List<int[]> 差异高亮 = new ArrayList<>();
+
+    /** FILE_SUMMARY 的结构化文件列表；渲染按需展开每个文件。 */
+    public final List<FileChange> changes = new ArrayList<>();
 
     public Message(int role) {
         this.role = role;
@@ -178,61 +185,6 @@ public final class Message {
         return message;
     }
 
-    private static final class 差异行 {
-        char 类型;
-        int 内容起点;
-        String 内容;
-    }
-
-    private static int 公共前缀(String 左, String 右) {
-        int 上限 = Math.min(左.length(), 右.length());
-        int 位置 = 0;
-        while (位置 < 上限 && 左.charAt(位置) == 右.charAt(位置)) {
-            位置++;
-        }
-        if (位置 > 0 && 位置 < 左.length() &&
-                Character.isLowSurrogate(左.charAt(位置))) {
-            位置--;
-        }
-        return 位置;
-    }
-
-    private static int 公共后缀(String 左, String 右) {
-        int 上限 = Math.min(左.length(), 右.length());
-        int 位置 = 0;
-        while (位置 < 上限 &&
-                左.charAt(左.length() - 1 - 位置) ==
-                        右.charAt(右.length() - 1 - 位置)) {
-            位置++;
-        }
-        if (位置 > 0 && 位置 < 左.length() &&
-                Character.isHighSurrogate(左.charAt(左.length() - 位置))) {
-            位置--;
-        }
-        return 位置;
-    }
-
-    private static void 计算行内高亮(差异行 旧行, 差异行 新行,
-                                      List<int[]> 高亮) {
-        int 前缀 = 公共前缀(旧行.内容, 新行.内容);
-        int 后缀 = 公共后缀(旧行.内容, 新行.内容);
-        int 最大 = Math.max(旧行.内容.length(), 新行.内容.length());
-        if (最大 < 4 || 前缀 + 后缀 < 4 ||
-                (前缀 + 后缀) * 2 < 最大) {
-            return;
-        }
-        int 旧长 = 旧行.内容.length() - 前缀 - 后缀;
-        int 新长 = 新行.内容.length() - 前缀 - 后缀;
-        if (旧长 > 0) {
-            高亮.add(new int[]{旧行.内容起点 + 前缀,
-                    旧行.内容起点 + 前缀 + 旧长, 2});
-        }
-        if (新长 > 0) {
-            高亮.add(new int[]{新行.内容起点 + 前缀,
-                    新行.内容起点 + 前缀 + 新长, 1});
-        }
-    }
-
     public static Message process(int 步数) {
         return process(步数, 0);
     }
@@ -251,130 +203,53 @@ public final class Message {
         Message message = new Message(FILE_SUMMARY);
         message.expanded = true;
         message.title = "本轮修改 " + 变更.size() + " 个文件";
-        StringBuilder 正文 = new StringBuilder();
-        for (FileChange 文件 : 变更) {
-            正文.append(文件.path).append("  +").append(文件.added)
-                    .append(" -").append(文件.removed);
-            if (文件.已还原) {
-                正文.append("  净变化 0（本轮内已还原）");
-            }
-            正文.append('\n');
-            if (!文件.diff.isEmpty()) {
-                if (文件.已还原) {
-                    正文.append("本轮内修改记录：\n");
-                }
-                Message 差异 = diff(文件.path, 文件.diff, false, false);
-                int 起点 = 正文.length();
-                正文.append(差异.content).append('\n');
-                for (int[] 区间 : 差异.差异高亮) {
-                    if (区间.length >= 3) {
-                        message.差异高亮.add(new int[]{
-                                起点 + 区间[0], 起点 + 区间[1], 区间[2]});
-                    }
-                }
-            }
-        }
-        message.content = 正文.toString();
+        message.changes.addAll(变更);
+        /* 摘要卡片只展示文件行；每个文件的差异在独立面板里按行虚拟化渲染。
+         * 这里不再预先解析所有 diff——大文件会把回合结束时的 UI 拖住。 */
         return message;
     }
 
     public static Message diff(String path, String diff, boolean created,
                                boolean deleted) {
         Message message = new Message(DIFF);
+        message.path = path == null ? "" : path;
+        String 原始 = diff == null ? "" : diff;
+        message.rawDiff = 原始;
         String 动作 = deleted ? "删除" : (created ? "创建" : "修改");
+        /* 只做一次行扫描统计 +/-；不构造格式化文本、不计算行内高亮。
+         * 大文件差异在独立面板里按行虚拟化渲染。 */
         int 增加 = 0;
         int 删除 = 0;
-        StringBuilder 显示 = new StringBuilder();
-        List<差异行> 行列表 = new ArrayList<>();
-        boolean 已进入 = false;
-        int 块数 = 0;
-        int 旧行号 = 0;
-        int 新行号 = 0;
-        java.util.regex.Pattern 块头 = java.util.regex.Pattern.compile(
-                "@@ -(\\d+)(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@");
-        String[] 行 = (diff == null ? "" : diff).split("\n", -1);
-        for (String 当前 : 行) {
-            if (当前.startsWith("+++ ")) {
-                已进入 = true;
-                continue;
+        int 预览起点 = 0;
+        boolean 找到块 = false;
+        int 位置 = 0;
+        while (位置 < 原始.length()) {
+            int 换行 = 原始.indexOf('\n', 位置);
+            int 结束 = 换行 < 0 ? 原始.length() : 换行;
+            if (!找到块 && 原始.startsWith("@@", 位置)) {
+                找到块 = true;
+                预览起点 = 位置;
             }
-            if (!已进入 || 当前.startsWith("--- ")) {
-                continue;
-            }
-            if (当前.startsWith("@@")) {
-                if (块数++ > 0) {
-                    显示.append("⋯\n");
+            if (结束 > 位置) {
+                char 首 = 原始.charAt(位置);
+                if (首 == '+' && !原始.startsWith("+++", 位置)) {
+                    增加++;
+                } else if (首 == '-' && !原始.startsWith("---", 位置)) {
+                    删除++;
                 }
-                java.util.regex.Matcher 匹配 = 块头.matcher(当前);
-                if (匹配.find()) {
-                    旧行号 = Integer.parseInt(匹配.group(1));
-                    新行号 = Integer.parseInt(匹配.group(2));
-                }
-                continue;
             }
-            char 类型;
-            String 内容;
-            if (当前.startsWith("+")) {
-                类型 = '+';
-                内容 = 当前.substring(1);
-                增加++;
-            } else if (当前.startsWith("-")) {
-                类型 = '-';
-                内容 = 当前.substring(1);
-                删除++;
-            } else if (当前.startsWith(" ")) {
-                类型 = ' ';
-                内容 = 当前.substring(1);
-            } else {
-                continue;
-            }
-            String 旧列 = 类型 == '+'
-                    ? "    " : String.format(Locale.US, "%4d", 旧行号);
-            String 新列 = 类型 == '-'
-                    ? "    " : String.format(Locale.US, "%4d", 新行号);
-            String 行前缀 = (类型 == ' ' ? "  " : 类型 + " ") +
-                    旧列 + " " + 新列 + " │ ";
-            int 显示起点 = 显示.length();
-            显示.append(行前缀).append(内容).append('\n');
-            差异行 记录 = new 差异行();
-            记录.类型 = 类型;
-            记录.内容 = 内容;
-            记录.内容起点 = 显示起点 + 行前缀.length();
-            行列表.add(记录);
-            if (类型 != '+') {
-                旧行号++;
-            }
-            if (类型 != '-') {
-                新行号++;
-            }
+            位置 = 结束 + 1;
         }
-        for (int 索引 = 0; 索引 < 行列表.size(); ) {
-            if (行列表.get(索引).类型 != '-') {
-                索引++;
-                continue;
-            }
-            int 删除起 = 索引;
-            while (索引 < 行列表.size() &&
-                    行列表.get(索引).类型 == '-') {
-                索引++;
-            }
-            int 删除数 = 索引 - 删除起;
-            int 增加起 = 索引;
-            while (索引 < 行列表.size() &&
-                    行列表.get(索引).类型 == '+') {
-                索引++;
-            }
-            int 增加数 = 索引 - 增加起;
-            int 配对 = Math.min(删除数, 增加数);
-            for (int 序号 = 0; 序号 < 配对; 序号++) {
-                计算行内高亮(行列表.get(删除起 + 序号),
-                        行列表.get(增加起 + 序号), message.差异高亮);
-            }
+        StringBuilder 统计 = new StringBuilder();
+        if (增加 > 0) {
+            统计.append("  +").append(增加);
+        }
+        if (删除 > 0) {
+            统计.append("  -").append(删除);
         }
         message.title = "文件" + 动作 + " " +
-                (path == null ? "" : path) +
-                "  +" + 增加 + " -" + 删除;
-        message.content = 显示.toString();
+                (path == null ? "" : path) + 统计;
+        message.content = 找到块 ? 原始.substring(预览起点) : 原始;
         return message;
     }
 }

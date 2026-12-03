@@ -186,6 +186,25 @@ static yyjson_mut_val *解析前端状态(访问状态 *状态, yyjson_mut_doc *
                     yyjson_mut_obj_add_strcpy(文档, 对象, "device_mode",
                                               yyjson_get_str(设备模式));
                 }
+                const char *布尔键[] = {
+                    "camera_available", "camera_granted", "camera_capture",
+                    "activity_recognition",
+                };
+                for (size_t 键索引 = 0;
+                     键索引 < sizeof(布尔键) / sizeof(布尔键[0]);
+                     键索引++) {
+                    yyjson_val *值 = yyjson_obj_get(根, 布尔键[键索引]);
+                    if (yyjson_is_bool(值)) {
+                        yyjson_mut_obj_add_bool(文档, 对象,
+                                                布尔键[键索引],
+                                                yyjson_get_bool(值));
+                    }
+                }
+                yyjson_val *传感器数 = yyjson_obj_get(根, "sensor_count");
+                if (yyjson_is_int(传感器数)) {
+                    yyjson_mut_obj_add_int(文档, 对象, "sensor_count",
+                                           yyjson_get_sint(传感器数));
+                }
                 成功 = true;
             } else if (yyjson_is_obj(根)) {
                 yyjson_val *错误值 = yyjson_obj_get(根, "error");

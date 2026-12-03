@@ -98,8 +98,57 @@ typedef struct 设备状态 {
     int 缓存屏宽;
     int 缓存屏高;
     int64_t 缓存屏幕时间;
+    int 虚拟屏幕号; /* 0 表示未知/未创建 */
+    int 虚拟屏幕宽;
+    int 虚拟屏幕高;
+    int 虚拟屏幕密度;
     adb客户端 内置ADB;
 } 设备状态;
+
+static int 设备虚拟屏幕工具(void *用户, const char *参数JSON,
+                          ag_tool_output *输出, const ag_tool_exec *执行,
+                          ag_error *错误);
+
+/* 现有设备工具在 display>0 时转交给虚拟屏实现；display=0/省略走物理屏。 */
+static bool 取显示号参数(yyjson_doc *文档, int *显示号)
+{
+    if (!文档 || !显示号) {
+        return false;
+    }
+    yyjson_val *值 = yyjson_obj_get(yyjson_doc_get_root(文档), "display");
+    if (yyjson_is_int(值) && yyjson_get_sint(值) > 0) {
+        *显示号 = (int)yyjson_get_sint(值);
+        return true;
+    }
+    return false;
+}
+
+static int 分派虚拟工具(设备状态 *状态, const ag_tool_exec *执行,
+                      const char *动作, yyjson_doc *参数文档,
+                      ag_tool_output *输出, ag_error *错误)
+{
+    yyjson_mut_doc *新 = yyjson_mut_doc_new(NULL);
+    if (!新) {
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_val *根 = yyjson_val_mut_copy(新,
+                                            yyjson_doc_get_root(参数文档));
+    if (!根) {
+        yyjson_mut_doc_free(新);
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_doc_set_root(新, 根);
+    yyjson_mut_obj_add_str(新, 根, "action", 动作);
+    size_t 长度 = 0;
+    char *JSON = yyjson_mut_write(新, YYJSON_WRITE_NOFLAG, &长度);
+    yyjson_mut_doc_free(新);
+    if (!JSON) {
+        return 工具错误(输出, "out of memory");
+    }
+    int 结果 = 设备虚拟屏幕工具(状态, JSON, 输出, 执行, 错误);
+    free(JSON);
+    return 结果;
+}
 
 static bool 读取代理窗口矩形(设备状态 *状态, const ag_tool_exec *执行,
                            int *左, int *上, int *右, int *下);
@@ -466,21 +515,6 @@ static int 调用无障碍(设备状态 *状态, const ag_tool_exec *执行,
     return 结果;
 }
 
-static bool 无障碍接口可用(设备状态 *状态, const ag_tool_exec *执行)
-{
-    ag_buf 响应;
-    初始化缓冲(&响应);
-    ag_error 错误;
-    清空错误(&错误);
-    int 结果码 = 调用无障碍(状态, 执行, "{\"op\":\"probe\"}", &响应,
-                              &错误);
-    bool 可用 = 结果码 == AG_OK && 响应.长度 > 0 &&
-                strstr(响应.数据, "\"ok\":true") != NULL &&
-                strstr(响应.数据, "\"enabled\":true") != NULL;
-    释放缓冲(&响应);
-    return 可用;
-}
-
 static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
                     ag_error *错误);
 
@@ -750,34 +784,17 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
         return AG_OK;
     }
     if (状态->后端 == 设备后端_自动) {
-#ifdef __ANDROID__
-        /* Android 上自动模式只认无障碍；服务被系统关掉时明确报错，
-         * 不静默换到 adb，否则用户以为测的是无障碍。 */
-        if (!无障碍接口可用(状态, 执行)) {
-            设置错误(错误, AG_ERR_UNSUPPORTED,
-                    "accessibility backend is unavailable (service disabled "
-                    "or not responding); re-enable the accessibility service "
-                    "or explicitly select the adb/root backend");
-            return AG_ERR_UNSUPPORTED;
-        }
-        状态->解析后端 = 设备后端_无障碍;
-#else
+        /* 设备控制只走 ADB/root；无障碍服务只保留给 device.sense。 */
         状态->解析后端 = 设备后端_ADB;
-#endif
     } else {
         状态->解析后端 = 状态->后端;
     }
     switch (状态->解析后端) {
     case 设备后端_无障碍:
-        复制字符串(状态->实际后端, "accessibility",
-                    sizeof(状态->实际后端));
-        if (!无障碍接口可用(状态, 执行)) {
-            设置错误(错误, AG_ERR_UNSUPPORTED,
-                    "frontend.android device.control is unavailable; use the "
-                    "adb or su backend");
-            return AG_ERR_UNSUPPORTED;
-        }
-        break;
+        设置错误(错误, AG_ERR_UNSUPPORTED,
+                "accessibility backend is no longer used for device control; "
+                "switch to adb or root");
+        return AG_ERR_UNSUPPORTED;
     case 设备后端_ADB: {
         bool 无线 = strcmp(状态->ADB认证, "wireless") == 0;
         char 解析路径[PATH_MAX];
@@ -903,11 +920,16 @@ static bool 刷新无线端点(设备状态 *状态)
     char 实例[256];
     ag_error 错误;
     清空错误(&错误);
-    int 发现码 = 本机
+    int 发现码 = AG_OK;
+    /* service.adb.tls.port 已经是系统当前的连接端口时不必再等 mDNS；
+     * 否则无线调试刚打开/端口变化时每次都要白等 4 秒。 */
+    if (端口 <= 0 || 端口 > 65535) {
+        发现码 = 本机
                      ? adb发现本机端口(adb连接服务类型, 4000, &端口,
                                       实例, sizeof(实例), &错误)
                      : adb发现端口(adb连接服务类型, 4000, &端口,
                                   实例, sizeof(实例), &错误);
+    }
     /* mDNS 发现入口会把端口清零；发现失败时回退到系统属性里的端口。 */
     if (端口 <= 0 && 属性端口 > 0 && 属性端口 <= 65535) {
         端口 = 属性端口;
@@ -2761,6 +2783,13 @@ static int 设备截屏工具(void *用户, const char *参数JSON,
     if (!文档) {
         return AG_ERR_INVALID;
     }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "screenshot", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
+    }
     const char *名称 = 取字符串参数(文档, "name", "screen");
     bool 附加 = 取布尔参数(文档, "attach", false);
     char 前缀[64];
@@ -2871,6 +2900,13 @@ static int 设备界面工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "ui", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     const char *格式 = 取字符串参数(文档, "format", "text");
     char 包名副本[256];
@@ -3238,6 +3274,13 @@ static int 设备点击工具(void *用户, const char *参数JSON,
     if (!文档) {
         return AG_ERR_INVALID;
     }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "tap", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
+    }
     int64_t x = 取整数参数(文档, "x", -1);
     int64_t y = 取整数参数(文档, "y", -1);
     int64_t 等待 = 取整数参数(文档, "wait_ms", 0);
@@ -3312,6 +3355,13 @@ static int 设备长按工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "long_press", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     int64_t x = 取整数参数(文档, "x", -1);
     int64_t y = 取整数参数(文档, "y", -1);
@@ -3434,6 +3484,13 @@ static int 设备滑动工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "swipe", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     yyjson_val *参数根 = yyjson_doc_get_root(文档);
     yyjson_val *点数组 = yyjson_obj_get(参数根, "points");
@@ -3609,6 +3666,13 @@ static int 设备滚动工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "scroll", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     const char *方向 = 取字符串参数(文档, "direction", "up");
     const char *包名 = 取字符串参数(文档, "package", NULL);
@@ -4395,6 +4459,13 @@ static int 设备输入工具(void *用户, const char *参数JSON,
     if (!文档) {
         return AG_ERR_INVALID;
     }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "type", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
+    }
     const char *文本 = 取字符串参数(文档, "text", NULL);
     bool 提交 = 取布尔参数(文档, "submit", false);
     bool 替换 = 取布尔参数(文档, "replace", false);
@@ -4801,6 +4872,13 @@ static int 设备按键工具(void *用户, const char *参数JSON,
     if (!文档) {
         return AG_ERR_INVALID;
     }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "key", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
+    }
     yyjson_val *根 = yyjson_doc_get_root(文档);
     yyjson_val *键值 = yyjson_obj_get(根, "key");
     int 键码 = -1;
@@ -5109,6 +5187,13 @@ static int 设备打开工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "launch", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     const char *应用 = 取字符串参数(文档, "package", NULL);
     const char *活动 = 取字符串参数(文档, "activity", NULL);
@@ -5850,6 +5935,13 @@ static int 设备等待工具(void *用户, const char *参数JSON,
     if (!文档) {
         return AG_ERR_INVALID;
     }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "wait", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
+    }
     int64_t 毫秒 = 取整数参数(文档, "ms", 500);
     if (毫秒 < 0) 毫秒 = 0;
     if (毫秒 > 10000) 毫秒 = 10000;
@@ -5875,6 +5967,13 @@ static int 设备点击文本工具(void *用户, const char *参数JSON,
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
         return AG_ERR_INVALID;
+    }
+    int 虚拟显示号 = 0;
+    if (取显示号参数(文档, &虚拟显示号)) {
+        int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "tap_text", 文档,
+                                    输出, 错误);
+        yyjson_doc_free(文档);
+        return 分派结果;
     }
     const char *文本 = 取字符串参数(文档, "text", NULL);
     const char *标识 = 取字符串参数(文档, "resource_id", NULL);
@@ -6057,8 +6156,8 @@ static int 设备点击文本工具(void *用户, const char *参数JSON,
 
 static const ag_tool_spec 后端规格 = {
     .名称 = "device_backend",
-    .描述 = "选择并启用设备控制后端：无障碍、adb、root 或关闭。root 需要"
-            "root 宿主；adb 需要已授权的 adb 连接；无障碍需要无障碍服务。"
+    .描述 = "选择并启用设备控制后端：adb、root 或关闭。root 需要 root "
+            "宿主/su；adb 需要已授权的 adb 连接。设备控制不再使用无障碍。"
             "mode=off 保留选择但停用所有设备工具，直到用户重新打开开关。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\","
@@ -6086,6 +6185,7 @@ static const ag_tool_spec 截屏规格 = {
             "图片输入的模型）。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"name\":{\"type\":\"string\",\"description\":\"可选文件名前缀\"},"
         "\"attach\":{\"type\":\"boolean\",\"description\":\"把 PNG 作为视觉"
         "上下文附到下一次模型请求；用于自绘/画布页面\"}},"
@@ -6111,6 +6211,7 @@ static const ag_tool_spec 界面规格 = {
             "通常耗时 1-2 秒。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"xml\"],"
         "\"description\":\"默认 text；xml 仅用于调试\"},"
         "\"all\":{\"type\":\"boolean\",\"description\":\"包含没有文本的结构"
@@ -6132,6 +6233,7 @@ static const ag_tool_spec 点击规格 = {
             "目标有文字时优先用 device_tap_text。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},"
         "\"wait_ms\":{\"type\":\"integer\",\"description\":\"点击后等待，"
         "最大 5000\"}},\"required\":[\"x\",\"y\"],"
@@ -6151,6 +6253,7 @@ static const ag_tool_spec 点击文本规格 = {
             "相似时用 resource_id 或 index。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"text\":{\"type\":\"string\",\"description\":\"可见文本或 "
         "content-desc；先精确匹配再子串\"},"
         "\"resource_id\":{\"type\":\"string\",\"description\":\"资源 id 或"
@@ -6173,6 +6276,7 @@ static const ag_tool_spec 长按规格 = {
     .描述 = "在屏幕坐标上原地按住，实现长按。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},"
         "\"duration_ms\":{\"type\":\"integer\",\"description\":\"默认 800，"
         "最大 10000\"},\"wait_ms\":{\"type\":\"integer\"}},"
@@ -6191,6 +6295,7 @@ static const ag_tool_spec 滑动规格 = {
             "多段路径和 hold_ms 需要无障碍或 UiAutomation 助手后端。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"x1\":{\"type\":\"integer\"},\"y1\":{\"type\":\"integer\"},"
         "\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},"
         "\"points\":{\"type\":\"array\",\"description\":\"2..16 个点，每个 "
@@ -6218,6 +6323,7 @@ static const ag_tool_spec 滚动规格 = {
             "device_swipe。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\","
         "\"right\"]},"
         "\"package\":{\"type\":\"string\",\"description\":\"可选窗口包；默认"
@@ -6245,6 +6351,7 @@ static const ag_tool_spec 输入规格 = {
             "按回车。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"text\":{\"type\":\"string\"},"
         "\"replace\":{\"type\":\"boolean\",\"description\":\"替换整个输入框，"
         "而不是追加\"},"
@@ -6273,6 +6380,7 @@ static const ag_tool_spec 按键规格 = {
             "Ctrl+A，之后的 delete 会删除整个选区。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"key\":{\"type\":[\"string\",\"integer\"]},"
         "\"count\":{\"type\":\"integer\",\"description\":\"重复 1..20 次\"},"
         "\"wait_ms\":{\"type\":\"integer\"}},\"required\":[\"key\"],"
@@ -6288,6 +6396,7 @@ static const ag_tool_spec 打开规格 = {
             "启动后用 device_ui 检查屏幕。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"package\":{\"type\":\"string\"},"
         "\"activity\":{\"type\":\"string\",\"description\":\"可选 activity，"
         "例如 .ui.MainActivity\"},"
@@ -6399,6 +6508,7 @@ static const ag_tool_spec 等待规格 = {
     .描述 = "等待手机 UI 稳定（最多 10 秒）。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
+        "\"display\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"屏幕 id：0/省略=物理屏；虚拟屏 id 来自 device_virtual open\"},"
         "\"ms\":{\"type\":\"integer\",\"description\":\"默认 500，"
         "最大 10000\"}},\"additionalProperties\":false}",
     .只读 = true,
@@ -6426,6 +6536,54 @@ static const ag_tool_spec 音频规格 = {
     .只读 = true,
     .需要授权 = false,
     .可附加媒体 = true,
+};
+
+static const ag_tool_spec 声音输出规格 = {
+    .名称 = "device_play_sound",
+    .描述 = "在手机上播放声音（媒体音量）：source=tone 生成提示音，"
+            "source=file 播放设备上可访问的本地音频文件；action=stop 停止"
+            "本工具启动的播放。不依赖无障碍、ADB 或 root。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"action\":{\"type\":\"string\",\"enum\":[\"play\",\"stop\"],"
+        "\"default\":\"play\"},"
+        "\"source\":{\"type\":\"string\",\"enum\":[\"tone\",\"file\"],"
+        "\"default\":\"tone\"},"
+        "\"frequency_hz\":{\"type\":\"integer\",\"minimum\":100,"
+        "\"maximum\":12000,\"default\":880},"
+        "\"duration_ms\":{\"type\":\"integer\",\"minimum\":50,"
+        "\"maximum\":10000,\"default\":400},"
+        "\"volume\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,"
+        "\"default\":0.7},"
+        "\"path\":{\"type\":\"string\",\"description\":"
+        "\"source=file 时设备上可访问的音频文件路径\"}},"
+        "\"additionalProperties\":false}",
+    .只读 = false,
+    .需要授权 = false,
+};
+
+static const ag_tool_spec 虚拟屏幕规格 = {
+    .名称 = "device_virtual",
+    .描述 = "管理独立虚拟屏幕的生命周期：open 创建，state 查询，return 把"
+            "虚拟屏上的应用任务搬回物理屏并释放，close 直接释放。创建后用"
+            "现有的 device_ui/device_screenshot/device_tap/device_swipe/"
+            "device_long_press/device_type/device_key/device_open/"
+            "device_tap_text/device_wait 工具，并设置 display=<id> 操作该"
+            "屏幕；控制应用时优先虚拟屏，任务完成后调用 return 把结果应用"
+            "交还物理屏。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"action\":{\"type\":\"string\",\"enum\":[\"open\","
+        "\"close\",\"state\",\"return\"],\"default\":\"state\"},"
+        "\"width\":{\"type\":\"integer\",\"minimum\":320,"
+        "\"maximum\":2400},"
+        "\"height\":{\"type\":\"integer\",\"minimum\":320,"
+        "\"maximum\":3200},"
+        "\"density\":{\"type\":\"integer\",\"minimum\":120,"
+        "\"maximum\":640}"
+        "},\"additionalProperties\":false}",
+    .只读 = false,
+    .需要授权 = false,
 };
 
 static char *ADB状态JSON(const 设备状态 *状态)
@@ -6574,11 +6732,16 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
         bool 本机 = !无线.主机[0] ||
                     strcmp(无线.主机, "127.0.0.1") == 0 ||
                     strcmp(无线.主机, "localhost") == 0;
-        int 发现码 = 本机
+        int 发现码 = AG_OK;
+        /* 系统属性已经有当前 TLS 端口时直接使用；mDNS 会固定等 6 秒，
+         * 无线调试刚打开时没必要把用户卡在这里。 */
+        if (端口 <= 0 || 端口 > 65535) {
+            发现码 = 本机
                          ? adb发现本机端口(adb连接服务类型, 6000, &端口,
                                           实例, sizeof(实例), 错误)
                          : adb发现端口(adb连接服务类型, 6000, &端口,
                                       实例, sizeof(实例), 错误);
+        }
         if (端口 <= 0 && 属性端口 > 0 && 属性端口 <= 65535) {
             端口 = 属性端口;
         }
@@ -6774,7 +6937,11 @@ static int 设备后端工具(void *用户, const char *参数JSON,
     设备后端 新后端 = 设备后端_自动;
     bool 关闭 = 模式 && strcmp(模式, "off") == 0;
     if (模式 && strcmp(模式, "accessibility") == 0) {
-        新后端 = 设备后端_无障碍;
+        设置错误(错误, AG_ERR_UNSUPPORTED,
+                "accessibility backend was removed from device control; "
+                "use adb or root");
+        yyjson_doc_free(文档);
+        return AG_ERR_UNSUPPORTED;
     } else if (模式 && strcmp(模式, "adb") == 0) {
         新后端 = 设备后端_ADB;
     } else if (模式 && strcmp(模式, "root") == 0) {
@@ -6794,7 +6961,7 @@ static int 设备后端工具(void *用户, const char *参数JSON,
     }
     if (新后端 == 设备后端_自动) {
         设置错误(错误, AG_ERR_INVALID,
-                "mode must be off, accessibility, adb, or root");
+                "mode must be off, adb, or root");
         return AG_ERR_INVALID;
     }
     /* 激活请求本身必须能在关闭状态下执行，否则开关永远打不开。 */
@@ -6815,16 +6982,11 @@ static int 设备后端工具(void *用户, const char *参数JSON,
         return 结果;
     }
     状态->已启用 = true;
-    bool 无障碍 = 是无障碍(状态);
     char *文本 = 格式化输出(
-        "backend: %s\nui: %s%s", 状态->实际后端,
-        无障碍 ? "accessibility" : "uiautomator",
-        无障碍
-            ? "\ncapabilities: accessibility node tree, WebView/DOM text and "
-              "JS clicks, ACTION_SET_TEXT; shell: unavailable"
-            : "\ncapabilities: shell, dumpsys, pm install, keyevent, "
-              "UiAutomation node tree/gestures; WebView DOM exposure depends "
-              "on the app, tap_text uses a real gesture inside WebView");
+        "backend: %s\nui: uiautomator"
+        "\ncapabilities: shell, dumpsys, pm install, keyevent, "
+        "UiAutomation node tree/gestures; WebView DOM exposure depends on "
+        "the app, tap_text uses a real gesture inside WebView", 状态->实际后端);
     if (!文本) {
         return 工具错误(输出, "out of memory");
     }
@@ -6871,6 +7033,12 @@ typedef struct 设备工具入口 {
 static int 设备音频工具(void *用户, const char *参数JSON,
                         ag_tool_output *输出, const ag_tool_exec *执行,
                         ag_error *错误);
+static int 设备声音工具(void *用户, const char *参数JSON,
+                        ag_tool_output *输出, const ag_tool_exec *执行,
+                        ag_error *错误);
+static int 设备虚拟屏幕工具(void *用户, const char *参数JSON,
+                          ag_tool_output *输出, const ag_tool_exec *执行,
+                          ag_error *错误);
 
 static const 设备工具入口 设备工具表[] = {
     {&信息规格, 设备信息工具},
@@ -6890,6 +7058,8 @@ static const 设备工具入口 设备工具表[] = {
     {&系统规格, 设备系统工具},
     {&等待规格, 设备等待工具},
     {&音频规格, 设备音频工具},
+    {&声音输出规格, 设备声音工具},
+    {&虚拟屏幕规格, 设备虚拟屏幕工具},
     {&后端规格, 设备后端工具},
     {&ADB状态规格, 设备ADB状态工具},
     {&ADB配置规格, 设备ADB配置工具},
@@ -6977,8 +7147,1420 @@ static int 设备音频工具(void *用户, const char *参数JSON,
         return 工具错误(输出, "out of memory");
     }
     工具文本(输出, JSON);
-    free(JSON);
     return AG_OK;
+}
+
+/* 声音输出：不由无障碍后端执行，直接由 App 的 AudioTrack/MediaPlayer 播放。
+ * 仍需遵守设备控制总开关，避免关掉设备控制后模型还能出声。 */
+static int 设备声音工具(void *用户, const char *参数JSON,
+                        ag_tool_output *输出, const ag_tool_exec *执行,
+                        ag_error *错误)
+{
+    设备状态 *状态 = (设备状态 *)用户;
+    if (!状态->已启用) {
+        设置错误(错误, AG_ERR_UNSUPPORTED,
+                "device control is disabled; turn on the switch in "
+                "Device control settings");
+        return AG_ERR_UNSUPPORTED;
+    }
+    yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
+    if (!文档) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_INVALID;
+    }
+    const char *动作 = 取字符串参数(文档, "action", "play");
+    const char *来源 = 取字符串参数(文档, "source", "tone");
+    const char *路径 = 取字符串参数(文档, "path", "");
+    int64_t 频率 = 取整数参数(文档, "frequency_hz", 880);
+    int64_t 时长 = 取整数参数(文档, "duration_ms", 400);
+    yyjson_val *音量值 = yyjson_obj_get(yyjson_doc_get_root(文档), "volume");
+    double 音量 = yyjson_is_num(音量值) ? yyjson_get_num(音量值) : 0.7;
+    if (音量 < 0) {
+        音量 = 0;
+    } else if (音量 > 1) {
+        音量 = 1;
+    }
+    yyjson_mut_doc *请求文档 = yyjson_mut_doc_new(NULL);
+    if (!请求文档) {
+        yyjson_doc_free(文档);
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_val *请求根 = yyjson_mut_obj(请求文档);
+    yyjson_mut_doc_set_root(请求文档, 请求根);
+    yyjson_mut_obj_add_str(请求文档, 请求根, "op", "audio_output");
+    yyjson_mut_obj_add_strcpy(请求文档, 请求根, "action", 动作);
+    yyjson_mut_obj_add_strcpy(请求文档, 请求根, "source", 来源);
+    yyjson_mut_obj_add_int(请求文档, 请求根, "frequency_hz", 频率);
+    yyjson_mut_obj_add_int(请求文档, 请求根, "duration_ms", 时长);
+    yyjson_mut_obj_add_real(请求文档, 请求根, "volume", 音量);
+    if (路径 && *路径) {
+        yyjson_mut_obj_add_strcpy(请求文档, 请求根, "path", 路径);
+    }
+    yyjson_doc_free(文档);
+    size_t 长度 = 0;
+    char *请求 = yyjson_mut_write(请求文档, YYJSON_WRITE_NOFLAG, &长度);
+    yyjson_mut_doc_free(请求文档);
+    if (!请求) {
+        return 工具错误(输出, "out of memory");
+    }
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 调用错误;
+    清空错误(&调用错误);
+    int 结果码 = 调用无障碍(状态, 执行, 请求, &响应, &调用错误);
+    free(请求);
+    if (结果码 != AG_OK || 响应.长度 == 0) {
+        释放缓冲(&响应);
+        return 工具错误(输出, 调用错误.消息[0]
+                                  ? 调用错误.消息
+                                  : "audio output failed");
+    }
+    yyjson_doc *响应文档 = yyjson_read(响应.数据, 响应.长度, 0);
+    if (!响应文档) {
+        释放缓冲(&响应);
+        return 工具错误(输出, "invalid audio output response");
+    }
+    yyjson_val *响应根 = yyjson_doc_get_root(响应文档);
+    bool 成功 = yyjson_is_obj(响应根) &&
+                yyjson_get_bool(yyjson_obj_get(响应根, "ok"));
+    if (!成功) {
+        const char *消息 = yyjson_get_str(yyjson_obj_get(响应根, "error"));
+        设置错误(错误, AG_ERR_IO, "%s",
+                 消息 && *消息 ? 消息 : "audio output failed");
+        yyjson_doc_free(响应文档);
+        释放缓冲(&响应);
+        return 工具错误(输出, "%s",
+                        错误 && 错误->消息[0] ? 错误->消息
+                                              : "audio output failed");
+    }
+    yyjson_doc_free(响应文档);
+    size_t 回包长度 = 响应.长度;
+    char *文本 = 分配内存(回包长度 + 1);
+    if (!文本) {
+        释放缓冲(&响应);
+        return 工具错误(输出, "out of memory");
+    }
+    memcpy(文本, 响应.数据, 回包长度);
+    文本[回包长度] = '\0';
+    释放缓冲(&响应);
+    工具文本(输出, 文本);
+    return AG_OK;
+}
+
+/* ---------------------------- 虚拟屏幕 ---------------------------- */
+
+/* 单引号包裹 shell 参数；内部单引号按 POSIX 规则转义。 */
+static bool 追加引号(ag_buf *缓冲, const char *值)
+{
+    if (!缓冲 || !值) {
+        return false;
+    }
+    if (!缓冲追加字符(缓冲, '\'')) {
+        return false;
+    }
+    for (const char *游标 = 值; *游标; 游标++) {
+        if (*游标 == '\'') {
+            if (!缓冲追加字符串(缓冲, "'\\''")) {
+                return false;
+            }
+        } else if (!缓冲追加字符(缓冲, *游标)) {
+            return false;
+        }
+    }
+    return 缓冲追加字符(缓冲, '\'');
+}
+
+/* 调 App 的 virtual_screen op；成功时把解析后的 JSON 交给调用方释放。 */
+static int 虚拟屏幕接口(设备状态 *状态, const ag_tool_exec *执行,
+                        const char *请求, yyjson_doc **文档输出,
+                        ag_error *错误)
+{
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 调用错误;
+    清空错误(&调用错误);
+    int 结果 = 调用无障碍(状态, 执行, 请求, &响应, &调用错误);
+    if (结果 != AG_OK || 响应.长度 == 0) {
+        释放缓冲(&响应);
+        设置错误(错误, 调用错误.代码 ? 调用错误.代码 : AG_ERR_IO, "%s",
+                 调用错误.消息[0] ? 调用错误.消息
+                                  : "virtual screen request failed");
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    yyjson_doc *文档 = yyjson_read(响应.数据, 响应.长度, 0);
+    释放缓冲(&响应);
+    if (!文档) {
+        设置错误(错误, AG_ERR_IO, "invalid virtual screen response");
+        return AG_ERR_IO;
+    }
+    yyjson_val *根 = yyjson_doc_get_root(文档);
+    if (!yyjson_is_obj(根) ||
+        !yyjson_get_bool(yyjson_obj_get(根, "ok"))) {
+        const char *消息 = yyjson_get_str(yyjson_obj_get(根, "error"));
+        设置错误(错误, AG_ERR_IO, "%s",
+                 消息 && *消息 ? 消息 : "virtual screen failed");
+        yyjson_doc_free(文档);
+        return AG_ERR_IO;
+    }
+    *文档输出 = 文档;
+    return AG_OK;
+}
+
+static void 更新虚拟屏幕号(设备状态 *状态, yyjson_val *根)
+{
+    if (!状态 || !yyjson_is_obj(根)) {
+        return;
+    }
+    yyjson_val *已创建 = yyjson_obj_get(根, "created");
+    yyjson_val *显示号 = yyjson_obj_get(根, "display_id");
+    if (yyjson_is_bool(已创建) && yyjson_get_bool(已创建) &&
+        yyjson_is_int(显示号) && yyjson_get_sint(显示号) > 0) {
+        状态->虚拟屏幕号 = (int)yyjson_get_sint(显示号);
+        yyjson_val *宽 = yyjson_obj_get(根, "width");
+        yyjson_val *高 = yyjson_obj_get(根, "height");
+        yyjson_val *密度 = yyjson_obj_get(根, "density");
+        if (yyjson_is_int(宽) && yyjson_get_sint(宽) > 0) {
+            状态->虚拟屏幕宽 = (int)yyjson_get_sint(宽);
+        }
+        if (yyjson_is_int(高) && yyjson_get_sint(高) > 0) {
+            状态->虚拟屏幕高 = (int)yyjson_get_sint(高);
+        }
+        if (yyjson_is_int(密度) && yyjson_get_sint(密度) > 0) {
+            状态->虚拟屏幕密度 = (int)yyjson_get_sint(密度);
+        }
+    } else if (yyjson_is_bool(已创建) && !yyjson_get_bool(已创建)) {
+        状态->虚拟屏幕号 = 0;
+    }
+}
+
+/* 返回当前虚拟屏幕号；没有则按给定尺寸创建。 */
+static int 确保虚拟屏幕(设备状态 *状态, const ag_tool_exec *执行,
+                        int64_t 宽度, int64_t 高度, int64_t 密度,
+                        int *显示号, ag_error *错误)
+{
+    /* 每次都向 App 核对一次：App 进程重启后旧的 display id 会失效。 */
+    yyjson_doc *状态文档 = NULL;
+    int 结果 = 虚拟屏幕接口(
+        状态, 执行, "{\"op\":\"virtual_screen\",\"action\":\"state\"}",
+        &状态文档, 错误);
+    if (结果 == AG_OK && 状态文档) {
+        yyjson_val *根 = yyjson_doc_get_root(状态文档);
+        更新虚拟屏幕号(状态, 根);
+        if (状态->虚拟屏幕号 > 0) {
+            *显示号 = 状态->虚拟屏幕号;
+            yyjson_doc_free(状态文档);
+            return AG_OK;
+        }
+        yyjson_doc_free(状态文档);
+    } else if (结果 != AG_OK) {
+        return 结果;
+    }
+    清空错误(错误);
+
+    yyjson_mut_doc *创建 = yyjson_mut_doc_new(NULL);
+    if (!创建) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    yyjson_mut_val *根 = yyjson_mut_obj(创建);
+    yyjson_mut_doc_set_root(创建, 根);
+    yyjson_mut_obj_add_str(创建, 根, "op", "virtual_screen");
+    yyjson_mut_obj_add_str(创建, 根, "action", "create");
+    yyjson_mut_obj_add_int(创建, 根, "width", 宽度);
+    yyjson_mut_obj_add_int(创建, 根, "height", 高度);
+    yyjson_mut_obj_add_int(创建, 根, "density", 密度);
+    size_t 长度 = 0;
+    char *请求 = yyjson_mut_write(创建, YYJSON_WRITE_NOFLAG, &长度);
+    yyjson_mut_doc_free(创建);
+    if (!请求) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    yyjson_doc *创建文档 = NULL;
+    结果 = 虚拟屏幕接口(状态, 执行, 请求, &创建文档, 错误);
+    free(请求);
+    if (结果 != AG_OK || !创建文档) {
+        return 结果 != AG_OK ? 结果 : AG_ERR_IO;
+    }
+    yyjson_val *创建根 = yyjson_doc_get_root(创建文档);
+    更新虚拟屏幕号(状态, 创建根);
+    yyjson_val *号 = yyjson_obj_get(创建根, "display_id");
+    if (!yyjson_is_int(号) || yyjson_get_sint(号) <= 0) {
+        设置错误(错误, AG_ERR_IO, "virtual screen returned no display id");
+        yyjson_doc_free(创建文档);
+        return AG_ERR_IO;
+    }
+    *显示号 = (int)yyjson_get_sint(号);
+    yyjson_doc_free(创建文档);
+    return AG_OK;
+}
+
+static bool 包名安全(const char *包名)
+{
+    if (!包名 || !*包名) {
+        return false;
+    }
+    for (const unsigned char *游标 = (const unsigned char *)包名;
+         *游标; 游标++) {
+        if (!isalnum(*游标) && *游标 != '.' && *游标 != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char *行内查找(const char *起, const char *止, const char *子)
+{
+    size_t 子长 = strlen(子);
+    if (!起 || !止 || 子长 == 0 || (size_t)(止 - 起) < 子长) {
+        return NULL;
+    }
+    for (const char *游标 = 起; 游标 + 子长 <= 止; 游标++) {
+        if (memcmp(游标, 子, 子长) == 0) {
+            return 游标;
+        }
+    }
+    return NULL;
+}
+
+/* 1 找到，0 明确没找到，-1 无法判断（am stack list 不可用）。 */
+static int 包在虚拟屏有任务(设备状态 *状态, const ag_tool_exec *执行,
+                          int 显示号, const char *包名)
+{
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    if (!缓冲追加字符串(&命令, "am stack list")) {
+        释放缓冲(&命令);
+        return -1;
+    }
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 忽略;
+    清空错误(&忽略);
+    int 结果码 = 执行设备命令(状态, 命令.数据, 8000, 128u * 1024u,
+                             执行, &结果, &忽略);
+    释放缓冲(&命令);
+    if (结果码 != AG_OK || 结果.退出码 != 0 || !结果.标准输出.数据) {
+        释放命令结果(&结果);
+        return -1;
+    }
+    char 显示模式[32];
+    snprintf(显示模式, sizeof(显示模式), "displayId=%d", 显示号);
+    char 包标记[256];
+    snprintf(包标记, sizeof(包标记), ": %s/", 包名);
+    bool 当前显示 = false;
+    bool 找到 = false;
+    const char *游标 = 结果.标准输出.数据;
+    while (*游标) {
+        const char *换行 = strchr(游标, '\n');
+        const char *行尾 = 换行 ? 换行 : 游标 + strlen(游标);
+        if ((size_t)(行尾 - 游标) >= 8 &&
+            memcmp(游标, "RootTask", 8) == 0) {
+            const char *位置 = 行内查找(游标, 行尾, 显示模式);
+            当前显示 = false;
+            if (位置) {
+                const char *之后 = 位置 + strlen(显示模式);
+                当前显示 = 之后 >= 行尾 || *之后 == ' ' || *之后 == '\t' ||
+                           *之后 == '\r';
+            }
+        } else if (当前显示 &&
+                   行内查找(游标, 行尾, 包标记)) {
+            找到 = true;
+            break;
+        }
+        游标 = 换行 ? 换行 + 1 : 行尾;
+    }
+    释放命令结果(&结果);
+    return 找到 ? 1 : 0;
+}
+
+/* 找包在指定 display 上的根任务；优先 visible=true。 */
+static int 查找包根任务(设备状态 *状态, const ag_tool_exec *执行,
+                      const char *包名, int 显示号, int *根任务号)
+{
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    if (!缓冲追加字符串(&命令, "am stack list")) {
+        释放缓冲(&命令);
+        return 0;
+    }
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 忽略;
+    清空错误(&忽略);
+    int 结果码 = 执行设备命令(状态, 命令.数据, 8000, 128u * 1024u,
+                             执行, &结果, &忽略);
+    释放缓冲(&命令);
+    if (结果码 != AG_OK || 结果.退出码 != 0 || !结果.标准输出.数据) {
+        释放命令结果(&结果);
+        return 0;
+    }
+    char 显示模式[32];
+    snprintf(显示模式, sizeof(显示模式), "displayId=%d", 显示号);
+    char 包标记[256];
+    snprintf(包标记, sizeof(包标记), ": %s/", 包名);
+    int 当前根 = -1;
+    bool 当前显示 = false;
+    int 备用 = -1;
+    bool 找到 = false;
+    const char *游标 = 结果.标准输出.数据;
+    while (*游标) {
+        const char *换行 = strchr(游标, '\n');
+        const char *行尾 = 换行 ? 换行 : 游标 + strlen(游标);
+        if ((size_t)(行尾 - 游标) >= 8 &&
+            memcmp(游标, "RootTask", 8) == 0) {
+            当前根 = -1;
+            当前显示 = false;
+            const char *标识 = 行内查找(游标, 行尾, "RootTask id=");
+            if (标识) {
+                当前根 = (int)strtol(
+                    标识 + strlen("RootTask id="), NULL, 10);
+            }
+            const char *位置 = 行内查找(游标, 行尾, 显示模式);
+            if (位置) {
+                const char *之后 = 位置 + strlen(显示模式);
+                当前显示 = 之后 >= 行尾 || *之后 == ' ' || *之后 == '\t' ||
+                           *之后 == '\r';
+            }
+        } else if (当前根 >= 0 && 当前显示 &&
+                   行内查找(游标, 行尾, 包标记)) {
+            if (行内查找(游标, 行尾, "visible=true")) {
+                *根任务号 = 当前根;
+                找到 = true;
+                break;
+            }
+            if (备用 < 0) {
+                备用 = 当前根;
+            }
+        }
+        游标 = 换行 ? 换行 + 1 : 行尾;
+    }
+    if (!找到 && 备用 >= 0) {
+        *根任务号 = 备用;
+        找到 = true;
+    }
+    释放命令结果(&结果);
+    return 找到 ? 1 : 0;
+}
+
+static int 移动任务到显示(设备状态 *状态, const ag_tool_exec *执行,
+                        int 根任务号, int 显示号)
+{
+    char 命令[96];
+    snprintf(命令, sizeof(命令), "am display move-stack %d %d",
+             根任务号, 显示号);
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 忽略;
+    清空错误(&忽略);
+    int 结果码 = 执行设备命令(状态, 命令, 8000, 16u * 1024u,
+                             执行, &结果, &忽略);
+    bool 成功 = 结果码 == AG_OK && 结果.退出码 == 0;
+    释放命令结果(&结果);
+    return 成功 ? 1 : 0;
+}
+
+static int 输出已移动(ag_tool_output *输出, int 显示号, int 根任务号)
+{
+    yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+    if (!回包) {
+        return 工具错误(输出, "out of memory");
+    }
+    yyjson_mut_val *根 = yyjson_mut_obj(回包);
+    yyjson_mut_doc_set_root(回包, 根);
+    yyjson_mut_obj_add_bool(回包, 根, "ok", true);
+    yyjson_mut_obj_add_str(回包, 根, "action", "launch");
+    yyjson_mut_obj_add_int(回包, 根, "display_id", 显示号);
+    yyjson_mut_obj_add_bool(回包, 根, "moved", true);
+    yyjson_mut_obj_add_int(回包, 根, "task", 根任务号);
+    yyjson_mut_obj_add_str(回包, 根, "output",
+                           "moved the existing task to the virtual display");
+    size_t 长度 = 0;
+    char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, &长度);
+    yyjson_mut_doc_free(回包);
+    if (!JSON) {
+        return 工具错误(输出, "out of memory");
+    }
+    if (输出->文本) {
+        free(输出->文本);
+        输出->文本 = NULL;
+    }
+    工具文本(输出, JSON);
+    return AG_OK;
+}
+
+/* 1=成功，0=可回退到 input -d，-1=已写工具错误。 */
+/* 调用 uiauto 助手并解析 JSON；助手不可用/失败时写错误。 */
+static int 调用助手JSON(设备状态 *状态, const ag_tool_exec *执行,
+                      const char *操作, const char *参数,
+                      yyjson_doc **文档输出, ag_error *错误)
+{
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 助手错误;
+    清空错误(&助手错误);
+    int 结果 = 调用界面助手(状态, 执行, 操作, 参数, &响应, &助手错误);
+    if (结果 != AG_OK || 响应.长度 == 0) {
+        释放缓冲(&响应);
+        设置错误(错误, 助手错误.代码 ? 助手错误.代码 : AG_ERR_IO, "%s",
+                 助手错误.消息[0] ? 助手错误.消息
+                                  : "uiautomator helper unavailable");
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    yyjson_doc *文档 = yyjson_read(响应.数据, 响应.长度, 0);
+    释放缓冲(&响应);
+    if (!文档) {
+        设置错误(错误, AG_ERR_IO, "invalid uiautomator helper response");
+        return AG_ERR_IO;
+    }
+    yyjson_val *根 = yyjson_doc_get_root(文档);
+    if (yyjson_is_obj(根) &&
+        yyjson_get_bool(yyjson_obj_get(根, "ok"))) {
+        *文档输出 = 文档;
+        return AG_OK;
+    }
+    const char *消息 = yyjson_get_str(yyjson_obj_get(根, "error"));
+    设置错误(错误, AG_ERR_IO, "%s",
+             消息 && *消息 ? 消息 : "uiautomator helper failed");
+    yyjson_doc_free(文档);
+    return AG_ERR_IO;
+}
+
+/* 收集某块显示上的根任务 id；最多 16 个。 */
+static size_t 收集显示根任务(设备状态 *状态, const ag_tool_exec *执行,
+                           int 显示号, int *输出, size_t 容量)
+{
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    if (!缓冲追加字符串(&命令, "am stack list")) {
+        释放缓冲(&命令);
+        return 0;
+    }
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 忽略;
+    清空错误(&忽略);
+    int 结果码 = 执行设备命令(状态, 命令.数据, 8000, 128u * 1024u,
+                             执行, &结果, &忽略);
+    释放缓冲(&命令);
+    if (结果码 != AG_OK || 结果.退出码 != 0 || !结果.标准输出.数据) {
+        释放命令结果(&结果);
+        return 0;
+    }
+    char 显示模式[32];
+    snprintf(显示模式, sizeof(显示模式), "displayId=%d", 显示号);
+    size_t 数量 = 0;
+    const char *游标 = 结果.标准输出.数据;
+    while (*游标) {
+        const char *换行 = strchr(游标, '\n');
+        const char *行尾 = 换行 ? 换行 : 游标 + strlen(游标);
+        if ((size_t)(行尾 - 游标) >= 8 &&
+            memcmp(游标, "RootTask", 8) == 0) {
+            const char *标识 = 行内查找(游标, 行尾, "RootTask id=");
+            const char *位置 = 行内查找(游标, 行尾, 显示模式);
+            bool 匹配显示 = false;
+            if (位置) {
+                const char *之后 = 位置 + strlen(显示模式);
+                匹配显示 = 之后 >= 行尾 || *之后 == ' ' ||
+                           *之后 == '\t' || *之后 == '\r';
+            }
+            if (标识 && 匹配显示 && 数量 < 容量) {
+                int 任务 = (int)strtol(
+                    标识 + strlen("RootTask id="), NULL, 10);
+                bool 已有 = false;
+                for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+                    if (输出[索引] == 任务) {
+                        已有 = true;
+                        break;
+                    }
+                }
+                if (!已有 && 任务 > 0) {
+                    输出[数量++] = 任务;
+                }
+            }
+        }
+        游标 = 换行 ? 换行 + 1 : 行尾;
+    }
+    释放命令结果(&结果);
+    return 数量;
+}
+
+static const char *虚拟键名(const char *键)
+{
+    if (strcmp(键, "back") == 0) return "KEYCODE_BACK";
+    if (strcmp(键, "home") == 0) return "KEYCODE_HOME";
+    if (strcmp(键, "recents") == 0 || strcmp(键, "app_switch") == 0) {
+        return "KEYCODE_APP_SWITCH";
+    }
+    if (strcmp(键, "enter") == 0) return "KEYCODE_ENTER";
+    if (strcmp(键, "delete") == 0 || strcmp(键, "backspace") == 0) {
+        return "KEYCODE_DEL";
+    }
+    if (strcmp(键, "escape") == 0) return "KEYCODE_ESCAPE";
+    if (strcmp(键, "tab") == 0) return "KEYCODE_TAB";
+    if (strcmp(键, "space") == 0) return "KEYCODE_SPACE";
+    if (strcmp(键, "power") == 0) return "KEYCODE_POWER";
+    if (strcmp(键, "volume_up") == 0) return "KEYCODE_VOLUME_UP";
+    if (strcmp(键, "volume_down") == 0) return "KEYCODE_VOLUME_DOWN";
+    return NULL;
+}
+
+static bool 键名安全(const char *键)
+{
+    if (!键 || !*键) {
+        return false;
+    }
+    for (const unsigned char *游标 = (const unsigned char *)键;
+         *游标; 游标++) {
+        if (!isalnum(*游标) && *游标 != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool 文本安全(const char *文本)
+{
+    if (!文本) {
+        return true;
+    }
+    for (const unsigned char *游标 = (const unsigned char *)文本;
+         *游标; 游标++) {
+        if (*游标 < 0x20 || *游标 > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int 执行虚拟命令(设备状态 *状态, const ag_tool_exec *执行,
+                        ag_buf *命令, int64_t 超时毫秒, const char *动作,
+                        int 显示号, ag_tool_output *输出, ag_error *错误)
+{
+    命令结果 结果;
+    初始化命令结果(&结果);
+    int 结果码 = 执行设备命令(状态, 命令->数据 ? 命令->数据 : "",
+                             超时毫秒, 64u * 1024u, 执行, &结果, 错误);
+    if (结果码 != AG_OK) {
+        bool 超时 = 结果.超时;
+        释放命令结果(&结果);
+        return 工具错误(输出, "%s", 超时 ? "virtual screen command timed out"
+                                       : (错误 && 错误->消息[0]
+                                              ? 错误->消息
+                                              : "virtual screen command failed"));
+    }
+    const char *标准错误 = 结果.标准错误.数据 ? 结果.标准错误.数据 : "";
+    const char *标准输出 = 结果.标准输出.数据 ? 结果.标准输出.数据 : "";
+    bool 失败 = 结果.退出码 != 0 ||
+                 strstr(标准错误, "Exception") != NULL ||
+                 strstr(标准错误, "Permission Denial") != NULL ||
+                 strstr(标准错误, "Error:") != NULL;
+    if (失败) {
+        const char *消息 = 标准错误[0] ? 标准错误 : 标准输出;
+        设置错误(错误, AG_ERR_IO, "%s",
+                 消息[0] ? 消息 : "virtual screen command failed");
+        工具错误(输出, "%s", 消息[0] ? 消息
+                                      : "virtual screen command failed");
+    } else {
+        yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+        if (!回包) {
+            释放命令结果(&结果);
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *根 = yyjson_mut_obj(回包);
+        yyjson_mut_doc_set_root(回包, 根);
+        yyjson_mut_obj_add_bool(回包, 根, "ok", true);
+        yyjson_mut_obj_add_str(回包, 根, "action", 动作);
+        yyjson_mut_obj_add_int(回包, 根, "display_id", 显示号);
+        yyjson_mut_obj_add_int(回包, 根, "exit", 结果.退出码);
+        if (标准输出[0]) {
+            yyjson_mut_obj_add_strcpy(回包, 根, "output", 标准输出);
+        }
+        if (标准错误[0]) {
+            yyjson_mut_obj_add_strcpy(回包, 根, "stderr", 标准错误);
+        }
+        size_t 长度 = 0;
+        char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_mut_doc_free(回包);
+        if (!JSON) {
+            释放命令结果(&结果);
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+    }
+    释放命令结果(&结果);
+    return AG_OK;
+}
+
+static bool 组件字符安全(unsigned char 字符)
+{
+    return isalnum(字符) || 字符 == '.' || 字符 == '/' || 字符 == '_' ||
+           字符 == '$' || 字符 == '-';
+}
+
+/* 从 `cmd package resolve-activity --brief` 输出里取最后一行组件名。 */
+static bool 提取启动组件(const char *输出, char *组件, size_t 容量)
+{
+    if (!输出 || !组件 || 容量 < 3) {
+        return false;
+    }
+    组件[0] = '\0';
+    const char *游标 = 输出;
+    while (*游标) {
+        const char *换行 = strchr(游标, '\n');
+        if (!换行) {
+            换行 = 游标 + strlen(游标);
+        }
+        const char *起 = 游标;
+        const char *止 = 换行;
+        while (起 < 止 && (*起 == ' ' || *起 == '\t' || *起 == '\r')) {
+            起++;
+        }
+        while (止 > 起 && (止[-1] == ' ' || 止[-1] == '\t' ||
+                           止[-1] == '\r')) {
+            止--;
+        }
+        bool 有斜杠 = false;
+        bool 安全 = true;
+        for (const char *游标2 = 起; 游标2 < 止; 游标2++) {
+            unsigned char 字符 = (unsigned char)*游标2;
+            if (字符 == '/') {
+                有斜杠 = true;
+            } else if (!组件字符安全(字符)) {
+                安全 = false;
+                break;
+            }
+        }
+        if (有斜杠 && 安全 && (size_t)(止 - 起) < 容量) {
+            memcpy(组件, 起, (size_t)(止 - 起));
+            组件[止 - 起] = '\0';
+        }
+        游标 = *换行 ? 换行 + 1 : 换行;
+    }
+    return 组件[0] != '\0';
+}
+
+static bool 解析启动组件(设备状态 *状态, const ag_tool_exec *执行,
+                        const char *包名, char *组件, size_t 容量)
+{
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    bool 组装 = 缓冲追加字符串(
+        &命令,
+        "cmd package resolve-activity --brief "
+        "-a android.intent.action.MAIN "
+        "-c android.intent.category.LAUNCHER ");
+    if (组装) {
+        组装 = 追加引号(&命令, 包名);
+    }
+    if (!组装) {
+        释放缓冲(&命令);
+        return false;
+    }
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 忽略;
+    清空错误(&忽略);
+    int 结果码 = 执行设备命令(状态, 命令.数据, 8000, 16u * 1024u,
+                             执行, &结果, &忽略);
+    bool 找到 = 结果码 == AG_OK && 结果.退出码 == 0 &&
+                结果.标准输出.数据 &&
+                提取启动组件(结果.标准输出.数据, 组件, 容量);
+    释放命令结果(&结果);
+    释放缓冲(&命令);
+    return 找到;
+}
+
+static int 设备虚拟屏幕工具(void *用户, const char *参数JSON,
+                          ag_tool_output *输出, const ag_tool_exec *执行,
+                          ag_error *错误)
+{
+    设备状态 *状态 = (设备状态 *)用户;
+    if (!状态->已启用) {
+        设置错误(错误, AG_ERR_UNSUPPORTED,
+                "device control is disabled; turn on the switch in "
+                "Device control settings");
+        return AG_ERR_UNSUPPORTED;
+    }
+    yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
+    if (!文档) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_INVALID;
+    }
+    yyjson_val *根 = yyjson_doc_get_root(文档);
+    char 动作[32] = {0};
+    复制字符串(动作, 取字符串参数(文档, "action", "state"),
+               sizeof(动作));
+    int64_t 宽 = 取整数参数(文档, "width", 720);
+    int64_t 高 = 取整数参数(文档, "height", 1600);
+    int64_t 密度 = 取整数参数(文档, "density", 320);
+    bool 附加 = 取布尔参数(文档, "attach", true);
+    bool 新鲜 = 取布尔参数(文档, "fresh", false);
+    bool 全部节点 = 取布尔参数(文档, "all", false);
+    int64_t 最大节点 = 取整数参数(文档, "max_nodes", 300);
+    int64_t 质量 = 取整数参数(文档, "quality", 85);
+    int64_t 等待 = 取整数参数(文档, "wait_ms", 1200);
+    int 显示号参数 = (int)取整数参数(文档, "display", 0);
+    bool 替换 = 取布尔参数(文档, "replace", false);
+    bool 清空 = 取布尔参数(文档, "clear", false);
+    bool 提交 = 取布尔参数(文档, "submit", false);
+    bool 精确 = 取布尔参数(文档, "exact", false);
+    int64_t 序号 = 取整数参数(文档, "index", 0);
+    int64_t 次数 = 取整数参数(文档, "count", 1);
+    int64_t 百分比 = 取整数参数(文档, "percent", 45);
+    int64_t 等待毫秒数 = 取整数参数(文档, "ms", 500);
+    char 包名[192] = {0};
+    char 活动[256] = {0};
+    char 地址[1024] = {0};
+    char 键[64] = {0};
+    char 文本[512] = {0};
+    char 标识[256] = {0};
+    char 描述[256] = {0};
+    char 方向[16] = {0};
+    复制字符串(包名, 取字符串参数(文档, "package", ""),
+               sizeof(包名));
+    复制字符串(活动, 取字符串参数(文档, "activity", ""),
+               sizeof(活动));
+    复制字符串(地址, 取字符串参数(文档, "uri", ""), sizeof(地址));
+    复制字符串(键, 取字符串参数(文档, "key", ""), sizeof(键));
+    复制字符串(文本, 取字符串参数(文档, "text", ""), sizeof(文本));
+    复制字符串(标识, 取字符串参数(文档, "resource_id", ""),
+               sizeof(标识));
+    复制字符串(描述, 取字符串参数(文档, "desc", ""), sizeof(描述));
+    复制字符串(方向, 取字符串参数(文档, "direction", "up"),
+               sizeof(方向));
+    yyjson_val *x值 = yyjson_obj_get(根, "x");
+    yyjson_val *y值 = yyjson_obj_get(根, "y");
+    yyjson_val *x1值 = yyjson_obj_get(根, "x1");
+    yyjson_val *y1值 = yyjson_obj_get(根, "y1");
+    yyjson_val *x2值 = yyjson_obj_get(根, "x2");
+    yyjson_val *y2值 = yyjson_obj_get(根, "y2");
+    int64_t x = 取整数参数(文档, "x", 0);
+    int64_t y = 取整数参数(文档, "y", 0);
+    int64_t x1 = 取整数参数(文档, "x1", 0);
+    int64_t y1 = 取整数参数(文档, "y1", 0);
+    int64_t x2 = 取整数参数(文档, "x2", 0);
+    int64_t y2 = 取整数参数(文档, "y2", 0);
+    int64_t 时长 = 取整数参数(文档, "duration_ms", 300);
+    yyjson_doc_free(文档);
+    if (宽 < 320) 宽 = 320;
+    if (宽 > 2400) 宽 = 2400;
+    if (高 < 320) 高 = 320;
+    if (高 > 3200) 高 = 3200;
+    if (密度 < 120) 密度 = 120;
+    if (密度 > 640) 密度 = 640;
+    if (最大节点 < 1) 最大节点 = 1;
+    if (最大节点 > 1000) 最大节点 = 1000;
+    if (质量 < 40) 质量 = 40;
+    if (质量 > 100) 质量 = 100;
+    if (等待 < 0) 等待 = 0;
+    if (等待 > 10000) 等待 = 10000;
+    if (时长 < 50) 时长 = 50;
+    if (时长 > 10000) 时长 = 10000;
+    if (次数 < 1) 次数 = 1;
+    if (次数 > 20) 次数 = 20;
+    if (百分比 < 10) 百分比 = 10;
+    if (百分比 > 90) 百分比 = 90;
+    if (等待毫秒数 < 0) 等待毫秒数 = 0;
+    if (等待毫秒数 > 10000) 等待毫秒数 = 10000;
+
+    if (strcmp(动作, "state") == 0 || strcmp(动作, "list") == 0) {
+        yyjson_doc *响应 = NULL;
+        int 结果 = 虚拟屏幕接口(
+            状态, 执行,
+            "{\"op\":\"virtual_screen\",\"action\":\"state\"}",
+            &响应, 错误);
+        if (结果 != AG_OK || !响应) {
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "virtual screen state failed");
+        }
+        更新虚拟屏幕号(状态, yyjson_doc_get_root(响应));
+        size_t 长度 = 0;
+        char *JSON = yyjson_write(响应, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_doc_free(响应);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "close") == 0 || strcmp(动作, "destroy") == 0) {
+        yyjson_doc *响应 = NULL;
+        int 结果 = 虚拟屏幕接口(
+            状态, 执行,
+            "{\"op\":\"virtual_screen\",\"action\":\"close\"}",
+            &响应, 错误);
+        if (响应) {
+            yyjson_doc_free(响应);
+        }
+        状态->虚拟屏幕号 = 0;
+        if (结果 != AG_OK) {
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "cannot close virtual screen");
+        }
+        char *文本 = 复制文本("{\"ok\":true,\"created\":false}");
+        if (!文本) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, 文本);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "return") == 0 || strcmp(动作, "restore") == 0) {
+        int 显示号 = 状态->虚拟屏幕号;
+        if (显示号 <= 0) {
+            yyjson_doc *状态文档 = NULL;
+            if (虚拟屏幕接口(
+                    状态, 执行,
+                    "{\"op\":\"virtual_screen\",\"action\":\"state\"}",
+                    &状态文档, 错误) == AG_OK && 状态文档) {
+                更新虚拟屏幕号(状态, yyjson_doc_get_root(状态文档));
+                yyjson_doc_free(状态文档);
+                显示号 = 状态->虚拟屏幕号;
+            }
+        }
+        if (显示号 <= 0) {
+            char *文本 = 复制文本(
+                "{\"ok\":true,\"returned\":false,"
+                "\"note\":\"no virtual screen\"}");
+            if (!文本) {
+                return 工具错误(输出, "out of memory");
+            }
+            工具文本(输出, 文本);
+            return AG_OK;
+        }
+        int 根任务[16];
+        size_t 数量 = 收集显示根任务(状态, 执行, 显示号, 根任务, 16);
+        int 移回 = 0;
+        int 失败 = 0;
+        for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+            if (移动任务到显示(状态, 执行, 根任务[索引], 0)) {
+                移回++;
+            } else {
+                失败++;
+            }
+        }
+        if (失败 > 0) {
+            return 工具错误(
+                输出,
+                "could not move %d of %zu task(s) back to the physical "
+                "display; the virtual screen was left open", 失败, 数量);
+        }
+        yyjson_doc *关闭文档 = NULL;
+        int 关闭码 = 虚拟屏幕接口(
+            状态, 执行,
+            "{\"op\":\"virtual_screen\",\"action\":\"close\"}",
+            &关闭文档, 错误);
+        if (关闭文档) {
+            yyjson_doc_free(关闭文档);
+        }
+        状态->虚拟屏幕号 = 0;
+        yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+        if (!回包) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *根 = yyjson_mut_obj(回包);
+        yyjson_mut_doc_set_root(回包, 根);
+        yyjson_mut_obj_add_bool(回包, 根, "ok", true);
+        yyjson_mut_obj_add_bool(回包, 根, "returned", true);
+        yyjson_mut_obj_add_int(回包, 根, "display_id", 显示号);
+        yyjson_mut_obj_add_int(回包, 根, "moved", 移回);
+        yyjson_mut_obj_add_bool(回包, 根, "closed", 关闭码 == AG_OK);
+        yyjson_mut_val *任务数组 = yyjson_mut_arr(回包);
+        for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+            yyjson_mut_arr_add_int(回包, 任务数组, 根任务[索引]);
+        }
+        yyjson_mut_obj_add_val(回包, 根, "tasks", 任务数组);
+        size_t 长度 = 0;
+        char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_mut_doc_free(回包);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    int 显示号 = 0;
+    if (显示号参数 > 0) {
+        显示号 = 显示号参数;
+        状态->虚拟屏幕号 = 显示号;
+    } else {
+        int 确保 = 确保虚拟屏幕(状态, 执行, 宽, 高, 密度, &显示号,
+                                错误);
+        if (确保 != AG_OK) {
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "cannot create virtual screen");
+        }
+    }
+    if (显示号 <= 0) {
+        return 工具错误(输出, "no virtual display selected");
+    }
+
+    if (strcmp(动作, "ui") == 0) {
+        yyjson_mut_doc *参数文档 = yyjson_mut_doc_new(NULL);
+        if (!参数文档) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *参数根 = yyjson_mut_obj(参数文档);
+        yyjson_mut_doc_set_root(参数文档, 参数根);
+        yyjson_mut_obj_add_int(参数文档, 参数根, "display", 显示号);
+        yyjson_mut_obj_add_bool(参数文档, 参数根, "all", 全部节点);
+        yyjson_mut_obj_add_int(参数文档, 参数根, "max_nodes", 最大节点);
+        if (包名[0]) {
+            yyjson_mut_obj_add_strcpy(参数文档, 参数根, "package", 包名);
+        }
+        size_t 长度 = 0;
+        char *参数 = yyjson_mut_write(参数文档, YYJSON_WRITE_NOFLAG,
+                                       &长度);
+        yyjson_mut_doc_free(参数文档);
+        if (!参数) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_doc *响应 = NULL;
+        int 助手 = 调用助手JSON(状态, 执行, "dump", 参数, &响应, 错误);
+        free(参数);
+        if (助手 != AG_OK || !响应) {
+            return 工具错误(
+                输出, "%s",
+                错误 && 错误->消息[0]
+                        ? 错误->消息
+                        : "virtual screen UI requires the adb/root "
+                          "uiautomator helper");
+        }
+        const char *文本 = yyjson_get_str(
+            yyjson_obj_get(yyjson_doc_get_root(响应), "text"));
+        if (!文本) {
+            yyjson_doc_free(响应);
+            return 工具错误(输出, "virtual UI returned no tree");
+        }
+        char *副本 = 复制文本(文本);
+        yyjson_doc_free(响应);
+        if (!副本) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, 副本);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "tap_text") == 0) {
+        if (!文本[0] && !标识[0] && !描述[0]) {
+            return 工具错误(输出,
+                            "tap_text requires text, resource_id, or desc");
+        }
+        yyjson_mut_doc *参数文档 = yyjson_mut_doc_new(NULL);
+        if (!参数文档) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *参数根 = yyjson_mut_obj(参数文档);
+        yyjson_mut_doc_set_root(参数文档, 参数根);
+        yyjson_mut_obj_add_int(参数文档, 参数根, "display", 显示号);
+        if (文本[0]) {
+            yyjson_mut_obj_add_strcpy(参数文档, 参数根, "text", 文本);
+        }
+        if (标识[0]) {
+            yyjson_mut_obj_add_strcpy(参数文档, 参数根,
+                                      "resource_id", 标识);
+        }
+        if (描述[0]) {
+            yyjson_mut_obj_add_strcpy(参数文档, 参数根, "desc", 描述);
+        }
+        yyjson_mut_obj_add_int(参数文档, 参数根, "index", 序号);
+        yyjson_mut_obj_add_bool(参数文档, 参数根, "exact", 精确);
+        yyjson_mut_obj_add_int(参数文档, 参数根, "wait_ms", 等待);
+        size_t 长度 = 0;
+        char *参数 = yyjson_mut_write(参数文档, YYJSON_WRITE_NOFLAG,
+                                       &长度);
+        yyjson_mut_doc_free(参数文档);
+        if (!参数) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_doc *响应 = NULL;
+        int 助手 = 调用助手JSON(状态, 执行, "tap_text", 参数, &响应,
+                                错误);
+        free(参数);
+        if (助手 != AG_OK || !响应) {
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "virtual tap_text failed");
+        }
+        size_t 回包长度 = 0;
+        char *JSON = yyjson_write(响应, YYJSON_WRITE_NOFLAG, &回包长度);
+        yyjson_doc_free(响应);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "wait") == 0) {
+        (void)等待毫秒(等待毫秒数, 执行);
+        yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+        if (!回包) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *根2 = yyjson_mut_obj(回包);
+        yyjson_mut_doc_set_root(回包, 根2);
+        yyjson_mut_obj_add_bool(回包, 根2, "ok", true);
+        yyjson_mut_obj_add_int(回包, 根2, "display_id", 显示号);
+        yyjson_mut_obj_add_int(回包, 根2, "waited_ms", 等待毫秒数);
+        size_t 长度 = 0;
+        char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_mut_doc_free(回包);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "open") == 0) {
+        yyjson_doc *响应 = NULL;
+        int 结果 = 虚拟屏幕接口(
+            状态, 执行,
+            "{\"op\":\"virtual_screen\",\"action\":\"state\"}",
+            &响应, 错误);
+        if (结果 != AG_OK || !响应) {
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "virtual screen state failed");
+        }
+        更新虚拟屏幕号(状态, yyjson_doc_get_root(响应));
+        size_t 长度 = 0;
+        char *JSON = yyjson_write(响应, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_doc_free(响应);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    if (strcmp(动作, "screenshot") == 0 ||
+        strcmp(动作, "capture") == 0) {
+        yyjson_mut_doc *调用 = yyjson_mut_doc_new(NULL);
+        if (!调用) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *调用根 = yyjson_mut_obj(调用);
+        yyjson_mut_doc_set_root(调用, 调用根);
+        yyjson_mut_obj_add_str(调用, 调用根, "op", "virtual_screen");
+        yyjson_mut_obj_add_str(调用, 调用根, "action", "screenshot");
+        yyjson_mut_obj_add_int(调用, 调用根, "wait_ms", 等待);
+        yyjson_mut_obj_add_int(调用, 调用根, "quality", 质量);
+        size_t 长度 = 0;
+        char *请求 = yyjson_mut_write(调用, YYJSON_WRITE_NOFLAG, &长度);
+        yyjson_mut_doc_free(调用);
+        if (!请求) {
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_doc *响应 = NULL;
+        int 结果 = 虚拟屏幕接口(状态, 执行, 请求, &响应, 错误);
+        free(请求);
+        if (结果 != AG_OK || !响应) {
+            状态->虚拟屏幕号 = 0;
+            return 工具错误(输出, "%s",
+                            错误 && 错误->消息[0]
+                                    ? 错误->消息
+                                    : "virtual screen screenshot failed");
+        }
+        yyjson_val *回根 = yyjson_doc_get_root(响应);
+        const char *路径 = yyjson_get_str(yyjson_obj_get(回根, "path"));
+        const char *MIME = yyjson_get_str(yyjson_obj_get(回根, "mime"));
+        if (!路径 || !*路径) {
+            yyjson_doc_free(响应);
+            return 工具错误(输出, "virtual screen returned no image path");
+        }
+        yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+        if (!回包) {
+            yyjson_doc_free(响应);
+            return 工具错误(输出, "out of memory");
+        }
+        yyjson_mut_val *根2 = yyjson_mut_obj(回包);
+        yyjson_mut_doc_set_root(回包, 根2);
+        yyjson_mut_obj_add_bool(回包, 根2, "ok", true);
+        yyjson_mut_obj_add_int(回包, 根2, "display_id", 显示号);
+        yyjson_mut_obj_add_strcpy(回包, 根2, "path", 路径);
+        yyjson_mut_obj_add_strcpy(回包, 根2, "mime",
+                                  MIME && *MIME ? MIME : "image/jpeg");
+        const char *键名[] = {"width", "height", "bytes", "age_ms"};
+        for (size_t 索引 = 0;
+             索引 < sizeof(键名) / sizeof(键名[0]); 索引++) {
+            yyjson_val *值 = yyjson_obj_get(回根, 键名[索引]);
+            if (yyjson_is_int(值)) {
+                yyjson_mut_obj_add_int(回包, 根2, 键名[索引],
+                                       yyjson_get_sint(值));
+            }
+        }
+        yyjson_mut_obj_add_bool(回包, 根2, "attach", 附加);
+        yyjson_doc_free(响应);
+        size_t 回包长度 = 0;
+        char *JSON = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG,
+                                       &回包长度);
+        yyjson_mut_doc_free(回包);
+        if (!JSON) {
+            return 工具错误(输出, "out of memory");
+        }
+        工具文本(输出, JSON);
+        return AG_OK;
+    }
+
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    int64_t 超时毫秒 = 20000;
+    bool 构建成功 = true;
+    if (strcmp(动作, "launch") == 0) {
+        if (!地址[0] && !包名[0]) {
+            构建成功 = false;
+        } else {
+            /* 纯包名启动时优先把已有任务整体搬到虚拟屏：既保留应用状态，
+             * 也绕过 singleTask/singleInstance 不能开第二实例的限制。 */
+            if (!地址[0] && !活动[0] && 包名[0] && !新鲜 &&
+                包名安全(包名)) {
+                int 根任务号 = 0;
+                if (查找包根任务(状态, 执行, 包名, 0, &根任务号) &&
+                    移动任务到显示(状态, 执行, 根任务号, 显示号)) {
+                    (void)等待毫秒(800, 执行);
+                    if (包在虚拟屏有任务(状态, 执行, 显示号, 包名) != 0) {
+                        释放缓冲(&命令);
+                        return 输出已移动(输出, 显示号, 根任务号);
+                    }
+                }
+            }
+            缓冲追加格式(&命令, "am start --display %d "
+                                 "-f 0x18000000", 显示号);
+            if (地址[0]) {
+                缓冲追加字符串(&命令,
+                               " -a android.intent.action.VIEW -d ");
+                构建成功 = 追加引号(&命令, 地址);
+                if (构建成功 && 包名[0]) {
+                    缓冲追加字符串(&命令, " -p ");
+                    构建成功 = 追加引号(&命令, 包名);
+                }
+            } else if (活动[0]) {
+                char 组件[512];
+                if (活动[0] == '.') {
+                    snprintf(组件, sizeof(组件), "%s%s", 包名, 活动);
+                } else {
+                    snprintf(组件, sizeof(组件), "%s/%s", 包名, 活动);
+                }
+                缓冲追加字符串(&命令, " -n ");
+                构建成功 = 追加引号(&命令, 组件);
+            } else {
+                char 组件[512] = {0};
+                if (解析启动组件(状态, 执行, 包名, 组件,
+                                 sizeof(组件))) {
+                    缓冲追加字符串(&命令, " -n ");
+                    构建成功 = 追加引号(&命令, 组件);
+                } else {
+                    缓冲追加字符串(
+                        &命令,
+                        " -a android.intent.action.MAIN "
+                        "-c android.intent.category.LAUNCHER -p ");
+                    构建成功 = 追加引号(&命令, 包名);
+                }
+            }
+            if (构建成功) {
+                构建成功 = 缓冲追加字符串(
+                    &命令,
+                    " </dev/null >/dev/null 2>&1 & sleep 1; "
+                    "echo launched");
+            }
+        }
+    } else if (strcmp(动作, "tap") == 0 ||
+               strcmp(动作, "long_press") == 0) {
+        bool 长按 = strcmp(动作, "long_press") == 0;
+        if (!yyjson_is_int(x值) || !yyjson_is_int(y值)) {
+            构建成功 = false;
+        } else {
+            缓冲追加格式(
+                &命令, "input -d %d %s %lld %lld", 显示号,
+                长按 ? "swipe" : "tap", (long long) x, (long long) y);
+            if (长按) {
+                缓冲追加格式(&命令, " %lld %lld 600",
+                             (long long) x, (long long) y);
+            }
+            超时毫秒 = 10000;
+        }
+    } else if (strcmp(动作, "scroll") == 0) {
+        int 屏宽 = 状态->虚拟屏幕宽 > 0 ? 状态->虚拟屏幕宽 : 720;
+        int 屏高 = 状态->虚拟屏幕高 > 0 ? 状态->虚拟屏幕高 : 1600;
+        bool 垂直方向 = strcmp(方向, "up") == 0 ||
+                        strcmp(方向, "down") == 0;
+        int64_t 半程 = (垂直方向 ? 屏高 : 屏宽) * 百分比 / 200;
+        if (半程 < 20) {
+            半程 = 20;
+        }
+        int 中x = 屏宽 / 2;
+        int 中y = 屏高 / 2;
+        int 起x = 中x, 起y = 中y, 止x = 中x, 止y = 中y;
+        if (strcmp(方向, "up") == 0) {
+            起y = 中y + (int)半程;
+            止y = 中y - (int)半程;
+        } else if (strcmp(方向, "down") == 0) {
+            起y = 中y - (int)半程;
+            止y = 中y + (int)半程;
+        } else if (strcmp(方向, "left") == 0) {
+            起x = 中x + (int)半程;
+            止x = 中x - (int)半程;
+        } else if (strcmp(方向, "right") == 0) {
+            起x = 中x - (int)半程;
+            止x = 中x + (int)半程;
+        } else {
+            构建成功 = false;
+        }
+        if (构建成功) {
+            缓冲追加格式(&命令,
+                         "input -d %d swipe %d %d %d %d %lld",
+                         显示号, 起x, 起y, 止x, 止y, (long long)时长);
+            超时毫秒 = 15000;
+        }
+    } else if (strcmp(动作, "swipe") == 0) {
+        if (!yyjson_is_int(x1值) || !yyjson_is_int(y1值) ||
+            !yyjson_is_int(x2值) || !yyjson_is_int(y2值)) {
+            构建成功 = false;
+        } else {
+            缓冲追加格式(&命令,
+                         "input -d %d swipe %lld %lld %lld %lld %lld",
+                         显示号, (long long)x1, (long long)y1,
+                         (long long)x2, (long long)y2, (long long)时长);
+            超时毫秒 = 15000;
+        }
+    } else if (strcmp(动作, "key") == 0) {
+        const char *映射 = 虚拟键名(键);
+        if (!映射 && !键名安全(键)) {
+            构建成功 = false;
+        } else {
+            for (int64_t 索引 = 0; 索引 < 次数 && 构建成功; 索引++) {
+                if (索引 > 0) {
+                    构建成功 = 缓冲追加字符串(&命令, "; ");
+                }
+                if (构建成功) {
+                    构建成功 = 缓冲追加格式(
+                        &命令, "input -d %d keyevent ", 显示号);
+                }
+                if (构建成功) {
+                    构建成功 = 追加引号(&命令, 映射 ? 映射 : 键);
+                }
+            }
+            超时毫秒 = 10000;
+        }
+    } else if (strcmp(动作, "type") == 0) {
+        if (!文本[0]) {
+            构建成功 = false;
+        } else {
+            yyjson_mut_doc *参数文档 = yyjson_mut_doc_new(NULL);
+            if (!参数文档) {
+                释放缓冲(&命令);
+                return 工具错误(输出, "out of memory");
+            }
+            yyjson_mut_val *参数根 = yyjson_mut_obj(参数文档);
+            yyjson_mut_doc_set_root(参数文档, 参数根);
+            yyjson_mut_obj_add_int(参数文档, 参数根, "display", 显示号);
+            yyjson_mut_obj_add_strcpy(参数文档, 参数根, "text", 文本);
+            yyjson_mut_obj_add_bool(参数文档, 参数根, "clear", 清空);
+            yyjson_mut_obj_add_bool(参数文档, 参数根, "replace", 替换);
+            yyjson_mut_obj_add_bool(参数文档, 参数根, "submit", 提交);
+            if (yyjson_is_int(x值) && yyjson_is_int(y值)) {
+                yyjson_mut_obj_add_int(参数文档, 参数根, "x", x);
+                yyjson_mut_obj_add_int(参数文档, 参数根, "y", y);
+            }
+            size_t 长度 = 0;
+            char *参数 = yyjson_mut_write(参数文档, YYJSON_WRITE_NOFLAG,
+                                           &长度);
+            yyjson_mut_doc_free(参数文档);
+            if (!参数) {
+                释放缓冲(&命令);
+                return 工具错误(输出, "out of memory");
+            }
+            yyjson_doc *响应 = NULL;
+            int 助手 = 调用助手JSON(状态, 执行, "type", 参数, &响应,
+                                    错误);
+            free(参数);
+            if (助手 == AG_OK && 响应) {
+                size_t 回包长度 = 0;
+                char *JSON = yyjson_write(响应, YYJSON_WRITE_NOFLAG,
+                                           &回包长度);
+                yyjson_doc_free(响应);
+                释放缓冲(&命令);
+                if (!JSON) {
+                    return 工具错误(输出, "out of memory");
+                }
+                工具文本(输出, JSON);
+                return AG_OK;
+            }
+            if (!文本安全(文本)) {
+                释放缓冲(&命令);
+                return 工具错误(
+                    输出,
+                    "virtual screen non-ASCII text needs the adb/root "
+                    "uiautomator helper: %s",
+                    错误 && 错误->消息[0] ? 错误->消息
+                                          : "helper unavailable");
+            }
+            缓冲追加格式(&命令, "input -d %d text ", 显示号);
+            构建成功 = 追加引号(&命令, 文本);
+            超时毫秒 = 15000;
+        }
+    } else {
+        释放缓冲(&命令);
+        return 工具错误(输出,
+                        "unknown virtual screen action (use open, close, "
+                        "state, launch, screenshot, tap, swipe, long_press, "
+                        "key, or type)");
+    }
+    if (!构建成功 || 命令.长度 == 0) {
+        释放缓冲(&命令);
+        return 工具错误(输出, "invalid parameters for virtual screen action %s",
+                        动作);
+    }
+    int 结果 = 执行虚拟命令(状态, 执行, &命令, 超时毫秒, 动作, 显示号,
+                            输出, 错误);
+    释放缓冲(&命令);
+    if (结果 == AG_OK && !输出->是错误 &&
+        strcmp(动作, "launch") == 0 && 包名[0] && 包名安全(包名)) {
+        /* am start 可能成功但系统复用了物理屏上的 singleTask 任务，应用
+         * 并没有真的出现在虚拟屏幕上；用 am stack list 核对一次。 */
+        (void)等待毫秒(700, 执行);
+        int 验证 = 包在虚拟屏有任务(状态, 执行, 显示号, 包名);
+        if (验证 == 0) {
+            (void)等待毫秒(1000, 执行);
+            验证 = 包在虚拟屏有任务(状态, 执行, 显示号, 包名);
+        }
+        if (验证 == 0 && !新鲜 && 包名安全(包名)) {
+            int 根任务号 = 0;
+            if (查找包根任务(状态, 执行, 包名, 0, &根任务号) &&
+                移动任务到显示(状态, 执行, 根任务号, 显示号)) {
+                (void)等待毫秒(800, 执行);
+                验证 = 包在虚拟屏有任务(状态, 执行, 显示号, 包名);
+                if (验证 != 0) {
+                    return 输出已移动(输出, 显示号, 根任务号);
+                }
+            }
+        }
+        if (验证 == 0) {
+            if (输出->文本) {
+                free(输出->文本);
+                输出->文本 = NULL;
+            }
+            设置错误(错误, AG_ERR_IO,
+                    "package task did not appear on the virtual display");
+            return 工具错误(
+                输出,
+                "launch command succeeded but %s has no task on the "
+                "virtual display, and no existing task could be moved. "
+                "Use fresh=false (default) or choose another app.", 包名);
+        }
+    }
+    return 结果;
 }
 
 static void 设备插件卸载(void *用户)
@@ -7027,7 +8609,8 @@ static void 解析设备配置(设备状态 *状态, const char *配置JSON)
         } else if (strcmp(后端名, "su") == 0) {
             后端 = 设备后端_SU;
         } else if (strcmp(后端名, "accessibility") == 0) {
-            后端 = 设备后端_无障碍;
+            /* 旧配置：设备控制不再使用无障碍，迁移到 ADB。 */
+            后端 = 设备后端_ADB;
         } else if (strcmp(后端名, "shell") == 0) {
             后端 = 设备后端_本地外壳;
         }
@@ -8009,14 +9592,14 @@ const ag_plugin_v2 ag_plugin_device = {
     .标识 = "tools.device",
     .名称 = "安卓设备控制",
     .版本 = "1.0.0",
-    .描述 = "通过无障碍、ADB（经典 TCP 或 Android 11 无线配对）或 root su "
-            "控制安卓手机：截屏、读取 UI 树、点击、滑动、按键、输入文本和"
-            "启动应用。",
+    .描述 = "通过 ADB（经典 TCP 或 Android 11 无线配对）或 root su 控制"
+            "安卓手机：截屏、读取 UI 树、点击、滑动、按键、输入文本、启动"
+            "应用和播放声音。设备控制不再使用无障碍服务。",
     .配置模式JSON =
         "{\"type\":\"object\",\"properties\":{"
-        "\"backend\":{\"type\":\"string\",\"enum\":[\"auto\",\"accessibility\","
-        "\"adb\",\"su\",\"shell\"],\"description\":\"auto 在 Android 上用"
-        "无障碍，在桌面用 adb\"},"
+        "\"backend\":{\"type\":\"string\",\"enum\":[\"auto\","
+        "\"adb\",\"su\",\"shell\"],\"description\":\"auto/adb/root；"
+        "设备控制不再使用无障碍\"},"
         "\"serial\":{\"type\":\"string\",\"description\":\"adb 序列号，或"
         "内置 tcp 客户端用的 host:port\"},"
         "\"adb\":{\"type\":\"string\",\"description\":\"adb 可执行文件\"},"

@@ -15,9 +15,25 @@ public final class DiffHighlighter {
     }
 
     public static CharSequence 渲染(Message 消息) {
+        return 渲染(消息, 0);
+    }
+
+    /** 折叠状态只渲染前 maxLines 行，避免每次 bind 扫描完整 diff。 */
+    public static CharSequence 渲染(Message 消息, int maxLines) {
         String 文本 = 消息.content == null ? "" : 消息.content;
-        SpannableStringBuilder 结果 = new SpannableStringBuilder(文本);
-        应用(结果, 0, 文本.length(), 消息.差异高亮, 0);
+        int 结束 = 文本.length();
+        if (maxLines > 0) {
+            int 行 = 0;
+            for (int i = 0; i < 文本.length(); i++) {
+                if (文本.charAt(i) == '\n' && ++行 >= maxLines) {
+                    结束 = i;
+                    break;
+                }
+            }
+        }
+        SpannableStringBuilder 结果 =
+                new SpannableStringBuilder(文本, 0, 结束);
+        应用(结果, 0, 结束, 消息.差异高亮, 0);
         return 结果;
     }
 
@@ -39,13 +55,13 @@ public final class DiffHighlighter {
             if (结束 > 开始) {
                 char 首字符 = 文本.charAt(开始);
                 if (首字符 == '+' && !文本.startsWith("+++", 开始)) {
-                    结果.setSpan(new ForegroundColorSpan(0xFF7EE787),
+                    结果.setSpan(new ForegroundColorSpan(0xFF7EE7A8),
                             开始, 结束, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     结果.setSpan(new BackgroundColorSpan(0x332EA043),
                             开始, 结束, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 } else if (首字符 == '-' &&
                         !文本.startsWith("---", 开始)) {
-                    结果.setSpan(new ForegroundColorSpan(0xFFFF7B72),
+                    结果.setSpan(new ForegroundColorSpan(0xFFFF9E97),
                             开始, 结束, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     结果.setSpan(new BackgroundColorSpan(0x33F85149),
                             开始, 结束, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -70,7 +86,7 @@ public final class DiffHighlighter {
                             新增 ? 0x8A2EA043 : 0x8AF85149),
                     起, 终, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             结果.setSpan(new ForegroundColorSpan(
-                            新增 ? 0xFFB7F7C1 : 0xFFFFC1BD),
+                            新增 ? 0xFFC8F7D8 : 0xFFFFCAC6),
                     起, 终, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             结果.setSpan(new StyleSpan(Typeface.BOLD),
                     起, 终, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);

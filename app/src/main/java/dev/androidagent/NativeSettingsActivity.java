@@ -8,6 +8,8 @@ import android.media.projection.MediaProjectionManager;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.hardware.Sensor;
+import android.hardware.SensorManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -74,6 +76,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     private MaterialSwitch 设备控制开关;
     private boolean 更新设备控制开关;
     private boolean 设备开关操作中;
+    /* 因系统无线调试开关关闭而跳到系统页；返回时若已打开就自动继续启用。 */
+    private boolean 无线待返回启用;
     /* 用户已打开无障碍模式开关，但系统服务还没开；返回设置页后自动生效。 */
     private boolean 无障碍待授权;
     private MaterialButton 无线调试按钮;
@@ -104,6 +108,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     private String[] 感知类别键;
     private boolean 待启用听觉;
     private boolean 待启用系统听觉;
+    private boolean 待启用摄像头;
+    private boolean 待启用运动;
+    private boolean 待启用环境;
     private boolean 更新感知类别;
     private MaterialButton 权限刷新按钮;
     private MaterialButton 查看感知按钮;
@@ -113,6 +120,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     private MaterialButton openAiButton;
     private MaterialButton anthropicButton;
     private ScrollView 滚动区域;
+    private View 根视图;
     private LinearLayout 内容区域;
     private TextView 保存状态;
     private BottomSheetDialog 插件管理面板;
@@ -163,6 +171,16 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         super.onResume();
         if (设备模式待应用) {
             设备模式待应用 = false;
+        }
+        if (无线待返回启用 && 设备控制开关 != null &&
+                AgentRuntimeHost.DEVICE_WIRELESS.equals(
+                        AgentRuntimeHost.deviceMode(this))) {
+            boolean 已打开 = 系统无线调试开关已打开();
+            无线待返回启用 = false;
+            if (已打开) {
+                设置设备控制开关(true);
+                return;
+            }
         }
         if (无障碍待授权 && 设备控制开关 != null &&
                 AgentRuntimeHost.DEVICE_ACCESSIBILITY.equals(
@@ -273,6 +291,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         String 模式 = AgentRuntimeHost.deviceMode(this);
         if (!开) {
             无障碍待授权 = false;
+            无线待返回启用 = false;
             更新设备控制开关 = true;
             设备控制开关.setEnabled(false);
             更新设备控制开关 = false;
@@ -322,6 +341,31 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                     Toast.LENGTH_LONG).show();
             打开无障碍设置();
             return;
+        }
+        if (AgentRuntimeHost.DEVICE_WIRELESS.equals(模式) &&
+                Build.VERSION.SDK_INT >= 30) {
+            /* 系统无线调试开关关着时，mDNS 发现要等 6 秒才超时，而且旧逻辑
+             * 会把“发现不到端口”误判成需要配对。很多 ROM 也不接受应用通过
+             * Settings.Global 打开该开关，所以这里不再尝试写入，直接打开
+             * 系统页；不跑发现，不做配对。 */
+            if (!系统无线调试开关已打开()) {
+                设备开关操作中 = false;
+                AgentRuntimeHost.setDeviceEnabled(this, false);
+                更新设备控制开关 = true;
+                设备控制开关.setEnabled(true);
+                设备控制开关.setChecked(false);
+                更新设备控制开关 = false;
+                if (ADB状态文本 != null) {
+                    ADB状态文本.setText(
+                            "系统无线调试开关已关闭；请在系统页面打开后再回来");
+                }
+                Toast.makeText(this,
+                        "系统无线调试开关未打开，已打开无线调试设置",
+                        Toast.LENGTH_LONG).show();
+                无线待返回启用 = true;
+                打开无线调试设置(false);
+                return;
+            }
         }
         更新设备控制开关 = true;
         设备控制开关.setEnabled(false);
@@ -383,8 +427,11 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             工具结果 发现 = 调用设备工具("device_adb_config",
                     参数对象("action", "discover"));
             if (发现.数据 == null) {
+                /* 已配对时发现不到端口不是“需要配对”，而是系统无线调试
+                 * 没打开或 mDNS 暂时不可用；不要把用户送进配对页。 */
                 return new 激活结果(发现.错误 == null
-                        ? "没有发现无线调试连接端口" : 发现.错误, true);
+                        ? "已配对但未发现连接端口，请确认系统无线调试已打开"
+                        : 发现.错误, false);
             }
             工具结果 配置 = 调用设备工具("device_adb_config",
                     参数对象("auth", "wireless"));
@@ -415,6 +462,15 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     private boolean 缓存已配对() {
         return ADB状态缓存 != null &&
                 ADB状态缓存.optBoolean("paired", false);
+    }
+
+    private boolean 系统无线调试开关已打开() {
+        try {
+            return Settings.Global.getInt(getContentResolver(),
+                    "adb_wifi_enabled", 0) == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void 检查配对状态(Runnable 已配对动作, Runnable 未配对动作) {
@@ -927,23 +983,19 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         /* ADB/无线调试模式不调用 su：root 是 Root 后端专用的。
          * 这里只用公开的 Settings 入口；ROM 拦截时回退开发者选项，
          * 让用户自己点“无线调试”。 */
-        new Thread(() -> {
-            final String 开启提示 =
-                    AgentRuntimeHost.尝试开启无线调试ForPairing(this);
-            runOnUiThread(() -> {
-                if (开启提示 != null) {
-                    Toast.makeText(this, 开启提示,
-                            Toast.LENGTH_LONG).show();
-                }
-                if (尝试直接无线调试组件()) {
-                    return;
-                }
-                if (尝试无线调试片段()) {
-                    return;
-                }
-                打开开发者选项();
-            });
-        }, "open-wireless-settings").start();
+        final String 开启提示 =
+                AgentRuntimeHost.尝试开启无线调试ForPairing(this);
+        if (开启提示 != null) {
+            Toast.makeText(this, 开启提示, Toast.LENGTH_LONG).show();
+        }
+        /* 系统页立即打开；开关写入和后续连接都不应该挡在跳转前面。 */
+        if (尝试直接无线调试组件()) {
+            return;
+        }
+        if (尝试无线调试片段()) {
+            return;
+        }
+        打开开发者选项();
     }
 
     /** 只保存模式；真正启用由“设备控制”开关完成。 */
@@ -956,6 +1008,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
         保存设备模式(模式);
         设备模式待应用 = false;
+        无线待返回启用 = false;
         boolean 无障碍无服务 =
                 AgentRuntimeHost.DEVICE_ACCESSIBILITY.equals(模式) &&
                 !DeviceAccessibilityService.isEnabled();
@@ -1272,6 +1325,12 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }, "sense-plugin-toggle").start();
     }
 
+    private boolean 有心率传感器() {
+        SensorManager 管理器 = (SensorManager) getSystemService(SENSOR_SERVICE);
+        return 管理器 != null &&
+                管理器.getDefaultSensor(Sensor.TYPE_HEART_RATE) != null;
+    }
+
     private void 应用感知类别() {
         JSONObject 请求 = 参数对象("action", "configure",
                 "capture_touch", AgentRuntimeHost.senseCategory(this, "touch", true),
@@ -1284,7 +1343,13 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 "capture_visual", AgentRuntimeHost.senseCategory(this, "visual", false),
                 "capture_audio", AgentRuntimeHost.senseCategory(this, "audio", false),
                 "capture_audio_system", AgentRuntimeHost.senseCategory(
-                        this, "audio_system", false));
+                        this, "audio_system", false),
+                "capture_camera", AgentRuntimeHost.senseCategory(
+                        this, "camera", false),
+                "capture_motion", AgentRuntimeHost.senseCategory(
+                        this, "motion", false),
+                "capture_environment", AgentRuntimeHost.senseCategory(
+                        this, "environment", false));
         DeviceSense.handle("sense_control", 请求);
     }
 
@@ -1389,7 +1454,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     }
 
     private static String 设备模式中文(String 模式) {
-        if ("accessibility".equals(模式)) return "无障碍";
+        if ("accessibility".equals(模式)) return "无线调试";
         if ("adb-classic".equals(模式)) return "经典 ADB";
         if ("adb-wireless".equals(模式)) return "无线调试";
         if ("root".equals(模式)) return "Root";
@@ -1561,6 +1626,56 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             刷新权限摘要();
             return;
         }
+        if (requestCode == 4106) {
+            boolean 已授予 = grantResults.length > 0 &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean 需要 = 待启用运动;
+            待启用运动 = false;
+            AgentRuntimeHost.setSenseCategory(this, "motion", true);
+            设置类别开关值("motion", true);
+            if (需要) {
+                应用感知类别();
+            }
+            Toast.makeText(this, 已授予 ? "运动传感器感知已开启"
+                            : "未授予活动识别权限；加速度/陀螺仪可用，步数不可用",
+                    Toast.LENGTH_LONG).show();
+            刷新权限摘要();
+            return;
+        }
+        if (requestCode == 4107) {
+            boolean 已授予 = grantResults.length > 0 &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean 需要 = 待启用环境;
+            待启用环境 = false;
+            AgentRuntimeHost.setSenseCategory(this, "environment", true);
+            设置类别开关值("environment", true);
+            if (需要) {
+                应用感知类别();
+            }
+            Toast.makeText(this, 已授予 ? "环境传感器感知已开启"
+                            : "未授予身体传感器权限；心率不可用",
+                    Toast.LENGTH_LONG).show();
+            刷新权限摘要();
+            return;
+        }
+        if (requestCode == 4105) {
+            boolean 已授予 = grantResults.length > 0 &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean 需要 = 待启用摄像头;
+            待启用摄像头 = false;
+            AgentRuntimeHost.setSenseCategory(this, "camera", 已授予);
+            设置类别开关值("camera", 已授予);
+            if (已授予 && 需要) {
+                应用感知类别();
+                Toast.makeText(this, "摄像头感知已开启",
+                        Toast.LENGTH_SHORT).show();
+            } else if (!已授予) {
+                Toast.makeText(this, "未授予相机权限，摄像头感知未开启",
+                        Toast.LENGTH_LONG).show();
+            }
+            刷新权限摘要();
+            return;
+        }
         if (requestCode != 4102) {
             return;
         }
@@ -1583,6 +1698,58 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
     }
 
+
+    /** 把设置页的各个 section 套成和聊天卡片一致的圆角卡片。 */
+    private void 统一设置卡片(LinearLayout content) {
+        int 卡片色 = UiStyle.色(this,
+                com.google.android.material.R.attr.colorSurfaceContainer,
+                0xFF12171D);
+        int 次要文字 = UiStyle.次要正文(this);
+        java.util.List<View> 卡片项 = new java.util.ArrayList<>();
+        java.util.List<View> 普通项 = new java.util.ArrayList<>();
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View 子 = content.getChildAt(i);
+            if (子 instanceof LinearLayout && 子.getVisibility() == View.VISIBLE) {
+                卡片项.add(子);
+            } else {
+                普通项.add(子);
+            }
+        }
+        content.removeAllViews();
+        for (View 子 : 卡片项) {
+            com.google.android.material.card.MaterialCardView 卡片 =
+                    new com.google.android.material.card.MaterialCardView(this);
+            卡片.setRadius(dp(20));
+            卡片.setCardElevation(0);
+            卡片.setCardBackgroundColor(卡片色);
+            卡片.setStrokeWidth(0);
+            卡片.setUseCompatPadding(false);
+            LinearLayout 区域 = (LinearLayout) 子;
+            if (区域.getChildCount() > 0 &&
+                    区域.getChildAt(0) instanceof TextView) {
+                TextView 标题 = (TextView) 区域.getChildAt(0);
+                标题.setTextColor(次要文字);
+                标题.setTypeface(android.graphics.Typeface.create(
+                        "sans-serif-medium", android.graphics.Typeface.NORMAL));
+                标题.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                标题.setLetterSpacing(0.08f);
+                标题.setIncludeFontPadding(false);
+            }
+            区域.setPadding(dp(16), dp(8), dp(16), dp(12));
+            卡片.addView(子, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams 参数 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            参数.bottomMargin = dp(14);
+            content.addView(卡片, 参数);
+        }
+        for (View 子 : 普通项) {
+            content.addView(子);
+        }
+    }
+
     private int dp(float value) {
         return (int) (value * getResources().getDisplayMetrics().density);
     }
@@ -1601,17 +1768,18 @@ public final class NativeSettingsActivity extends AppCompatActivity {
 
         LinearLayout shell = new LinearLayout(this);
         shell.setOrientation(LinearLayout.VERTICAL);
-        shell.setBackgroundColor(surface);
+        shell.setBackgroundResource(R.drawable.bg_app);
 
         MaterialToolbar toolbar = new MaterialToolbar(this);
         toolbar.setTitle("设置");
+        toolbar.setTitleTextAppearance(this,
+                R.style.TextAppearance_AndroidAgent_ToolbarTitle);
         toolbar.setTitleTextColor(onSurface);
-        toolbar.setBackgroundColor(surface);
+        toolbar.setBackgroundColor(Color.TRANSPARENT);
         toolbar.setNavigationIcon(R.drawable.ic_arrow_back);
-        toolbar.setNavigationOnClickListener(v -> {
-            立即保存();
-            finish();
-        });
+        toolbar.setNavigationContentDescription("返回");
+        toolbar.setNavigationOnClickListener(v -> 关闭设置());
+        toolbar.setMinimumHeight(dp(56));
         shell.addView(toolbar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1620,8 +1788,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         滚动区域.setFillViewport(true);
         内容区域 = new LinearLayout(this);
         内容区域.setOrientation(LinearLayout.VERTICAL);
-        内容区域.setPadding(dp(16), dp(8), dp(16), dp(28));
-        内容区域.setBackgroundColor(surface);
+        内容区域.setPadding(dp(16), dp(12), dp(16), dp(32));
         LinearLayout content = 内容区域;
         LinearLayout providerSection = new LinearLayout(this);
         providerSection.setOrientation(LinearLayout.VERTICAL);
@@ -1789,13 +1956,16 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         senseSection.addView(类别标题);
         String[] 类别键 = {"touch", "key", "mouse", "text",
                 "interface", "notification", "screen", "visual", "audio",
-                "audio_system"};
+                "audio_system", "camera", "motion", "environment"};
         String[] 类别名称 = {"屏幕触摸和手势", "物理键盘按键", "鼠标移动和点击",
                 "输入法输入文本", "界面窗口和控件", "通知", "屏幕亮灭和旋转",
                 "屏幕内容变化（视觉检测）", "环境声音（听觉）",
-                "系统声音（听觉，屏幕录制授权）"};
+                "系统声音（听觉，屏幕录制授权）",
+                "摄像头（拍照/视觉输入）",
+                "运动与姿态传感器（加速度/陀螺仪/步数）",
+                "环境传感器（光照/距离/气压/温湿度）"};
         boolean[] 类别默认 = {true, true, true, true, true, true, true,
-                false, false, false};
+                false, false, false, false, false, false};
         感知类别键 = 类别键;
         感知类别开关 = new MaterialSwitch[类别键.length];
         for (int 索引 = 0; 索引 < 类别键.length; 索引++) {
@@ -1842,6 +2012,33 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                     待启用听觉 = true;
                     requestPermissions(new String[]{
                             Manifest.permission.RECORD_AUDIO}, 4103);
+                    return;
+                }
+                if ("camera".equals(键) && checked &&
+                        checkSelfPermission(Manifest.permission.CAMERA) !=
+                                PackageManager.PERMISSION_GRANTED) {
+                    待启用摄像头 = true;
+                    requestPermissions(new String[]{
+                            Manifest.permission.CAMERA}, 4105);
+                    return;
+                }
+                if ("motion".equals(键) && checked &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                        checkSelfPermission(
+                                Manifest.permission.ACTIVITY_RECOGNITION) !=
+                                PackageManager.PERMISSION_GRANTED) {
+                    待启用运动 = true;
+                    requestPermissions(new String[]{
+                            Manifest.permission.ACTIVITY_RECOGNITION}, 4106);
+                    return;
+                }
+                if ("environment".equals(键) && checked &&
+                        有心率传感器() &&
+                        checkSelfPermission(Manifest.permission.BODY_SENSORS) !=
+                                PackageManager.PERMISSION_GRANTED) {
+                    待启用环境 = true;
+                    requestPermissions(new String[]{
+                            Manifest.permission.BODY_SENSORS}, 4107);
                     return;
                 }
                 AgentRuntimeHost.setSenseCategory(this, 键, checked);
@@ -1896,7 +2093,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         senseSection.addView(senseActions2);
         senseSection.addView(设备高级区域);
         TextView senseHint = new TextView(this);
-        senseHint.setText("设备控制是应用选择的后端（ADB/Root/无障碍），"
+        senseHint.setText("设备控制是应用选择的后端（ADB/Root），"
                 + "不是 Android 运行时权限；设置页不直接申请权限，"
                 + "统一走 device.access 插件。");
         senseHint.setTextColor(onVariant);
@@ -1910,7 +2107,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView deviceTitle = new TextView(this);
-        deviceTitle.setText("设备控制后端（ADB/Root/无障碍）");
+        deviceTitle.setText("设备控制后端（ADB/Root）");
         deviceTitle.setTextColor(onVariant);
         deviceTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         deviceTitle.setPadding(0, dp(10), 0, dp(6));
@@ -1926,12 +2123,11 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         this.设备模式按钮 = 设备模式按钮;
         设备模式按钮.setOnClickListener(v -> {
             String[] 模式 = {
-                    AgentRuntimeHost.DEVICE_ACCESSIBILITY,
                     AgentRuntimeHost.DEVICE_CLASSIC,
                     AgentRuntimeHost.DEVICE_WIRELESS,
                     AgentRuntimeHost.DEVICE_ROOT,
             };
-            String[] 名称 = {"无障碍", "经典 ADB", "无线调试", "Root"};
+            String[] 名称 = {"经典 ADB", "无线调试", "Root"};
             int 当前 = 0;
             String 已选 = AgentRuntimeHost.deviceMode(this);
             for (int 索引 = 0; 索引 < 模式.length; 索引++) {
@@ -2137,6 +2333,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 "ui.android.settings.plugins")
                 ? View.VISIBLE : View.GONE);
 
+        统一设置卡片(content);
+
         保存状态 = new TextView(this);
         保存状态.setText("修改会自动保存");
         保存状态.setTextColor(onVariant);
@@ -2149,6 +2347,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         shell.addView(滚动区域, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         setContentView(shell);
+        根视图 = shell;
+        侧滑返回.绑定(this, shell, this::关闭设置);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         ViewCompat.setOnApplyWindowInsetsListener(shell, (view, insets) -> {
             Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
@@ -2170,7 +2370,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         if (widthDp > 最大表单宽度) {
             边距 += (widthDp - 最大表单宽度) / 2;
         }
-        内容区域.setPadding(dp(边距), dp(8), dp(边距), dp(28));
+        内容区域.setPadding(dp(边距), dp(12), dp(边距), dp(32));
     }
 
     @Override
@@ -2180,18 +2380,23 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     }
 
     private MaterialButton tonal(String text, int background, int color) {
-        MaterialButton button = new MaterialButton(this, null,
-                com.google.android.material.R.attr.materialButtonOutlinedStyle);
+        MaterialButton button = new MaterialButton(this);
         button.setText(text);
         button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         button.setTextColor(color);
-        button.setCornerRadius(dp(20));
-        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(background));
+        button.setCornerRadius(dp(99));
+        button.setBackgroundTintList(android.content.res.ColorStateList.valueOf(
+                UiStyle.色(this, com.google.android.material.R.attr
+                        .colorSurfaceContainerHighest, 0xFF1F262F)));
         button.setStrokeWidth(0);
         button.setInsetTop(0);
         button.setInsetBottom(0);
+        button.setMinHeight(0);
+        button.setMinimumHeight(0);
+        button.setPadding(dp(14), 0, dp(14), 0);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         params.setMarginEnd(dp(8));
         button.setLayoutParams(params);
         return button;
@@ -2199,15 +2404,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
 
     private EditText addField(LinearLayout content, String label,
                               boolean password) {
-        int surfaceHigh = MaterialColors.getColor(this,
-                com.google.android.material.R.attr.colorSurfaceContainerHigh,
-                Color.DKGRAY);
-        TextView labelView = new TextView(this);
-        labelView.setText(label);
-        labelView.setTextColor(MaterialColors.getColor(this,
-                com.google.android.material.R.attr.colorOnSurfaceVariant,
-                Color.LTGRAY));
-        labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        TextView labelView = UiStyle.文本(this, label, 11.5f,
+                UiStyle.次要正文(this));
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2218,15 +2416,18 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         card.setRadius(dp(12));
         card.setCardElevation(0);
         card.setStrokeWidth(0);
-        card.setCardBackgroundColor(surfaceHigh);
+        card.setCardBackgroundColor(UiStyle.色(this,
+                com.google.android.material.R.attr.colorSurface,
+                0xFF0B0E12));
         card.setUseCompatPadding(false);
         EditText edit = new EditText(this);
-        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        edit.setTextColor(MaterialColors.getColor(this,
-                com.google.android.material.R.attr.colorOnSurface, Color.WHITE));
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        edit.setTextColor(UiStyle.正文(this));
+        edit.setHintTextColor(UiStyle.透明度(
+                UiStyle.次要正文(this), 0.7f));
         edit.setSingleLine(true);
         edit.setBackgroundColor(Color.TRANSPARENT);
-        edit.setPadding(dp(14), dp(10), dp(14), dp(10));
+        edit.setPadding(dp(12), dp(9), dp(12), dp(9));
         if (password) {
             edit.setInputType(InputType.TYPE_CLASS_TEXT |
                     InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -2634,7 +2835,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             sheet.setLayoutParams(参数);
             BottomSheetBehavior<FrameLayout> 行为 =
                     BottomSheetBehavior.from(sheet);
-            行为.setHideable(false);
+            行为.setHideable(true);
             行为.setDraggable(false);
             行为.setState(BottomSheetBehavior.STATE_EXPANDED);
             行为.setSkipCollapsed(true);
@@ -2648,6 +2849,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         });
         插件管理面板 = 面板;
         面板.show();
+        面板返回.绑定(面板);
     }
 
     /** 插件启停后重新拉宿主列表，避免统计、依赖和状态停留在旧快照。 */
@@ -2699,7 +2901,12 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 root.optLong("context_window", 0));
         contextEdit.setText(context > 0
                 ? String.format(Locale.US, "%d", context) : "0");
-        workspaceLabel.setText(root.optString("workspace", ""));
+        String 工作区 = root.optString("workspace", "");
+        if (工作区.isEmpty()) {
+            工作区 = new java.io.File(getFilesDir(), "workspace")
+                    .getAbsolutePath();
+        }
+        workspaceLabel.setText(工作区);
         root.remove("allow_shell");
         刷新插件摘要();
         载入字段 = false;
@@ -2944,16 +3151,23 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
     }
 
+    private void 关闭设置() {
+        立即保存();
+        if (根视图 != null && 根视图.getTranslationX() == 0f) {
+            根视图.animate().translationX(根视图.getWidth())
+                    .setDuration(180)
+                    .withEndAction(this::finish)
+                    .start();
+        } else {
+            finish();
+        }
+        overridePendingTransition(0, 0);
+    }
+
     @Override
     protected void onPause() {
         立即保存();
         super.onPause();
-    }
-
-    @Override
-    public void onBackPressed() {
-        立即保存();
-        super.onBackPressed();
     }
 
     @Override

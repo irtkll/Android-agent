@@ -1,15 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0A0D12</item>
-        <item name="android:colorAccent">#2DD4BF</item>
-        <item name="android:statusBarColor">#0A0D12</item>
-        <item name="android:navigationBarColor">#0A0D12</item>
+        <item name="android:windowBackground">@color/md_background</item>
+        <item name="android:colorAccent">@color/md_primary</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowIsTranslucent">false</item>
         <item name="android:windowDisablePreview">true</item>
-        <item name="android:colorBackground">#0A0D12</item>
-        <item name="android:windowSplashScreenBackground">#0A0D12</item>
+        <item name="android:colorBackground">@color/md_background</item>
+        <item name="android:windowSplashScreenBackground">@color/md_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher</item>
     </style>
 </resources>

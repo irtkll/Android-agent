@@ -1,15 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="md_surface">#131314</color>
-    <color name="md_surface_container">#1E1F20</color>
-    <color name="md_surface_container_high">#282A2C</color>
-    <color name="md_on_surface">#E3E3E3</color>
-    <color name="md_on_surface_variant">#C4C7C5</color>
-    <color name="md_primary">#A8C7FA</color>
-    <color name="md_on_primary">#062E6F</color>
-    <color name="md_primary_container">#0842A0</color>
-    <color name="md_on_primary_container">#D3E3FD</color>
-    <color name="md_outline">#8E918F</color>
-    <color name="md_error">#F2B8B5</color>
-    <color name="md_error_container">#8C1D18</color>
+    <!-- 墨曜 · Jade：近黑蓝调分层表面 + 单一青玉主色。
+         表面每层只提亮 3%~5%，用层次而不是描边区分卡片。 -->
+    <color name="md_background">#07090C</color>
+    <color name="md_surface">#0B0E12</color>
+    <color name="md_surface_container_lowest">#06080A</color>
+    <color name="md_surface_container_low">#0E1217</color>
+    <color name="md_surface_container">#12171D</color>
+    <color name="md_surface_container_high">#181E26</color>
+    <color name="md_surface_container_highest">#1F262F</color>
+    <color name="md_on_surface">#EDF2F7</color>
+    <color name="md_on_surface_variant">#99A5B4</color>
+
+    <color name="md_primary">#7BEAC5</color>
+    <color name="md_on_primary">#032019</color>
+    <color name="md_primary_container">#103B2F</color>
+    <color name="md_on_primary_container">#CFF9EA</color>
+    <color name="md_secondary">#7BEAC5</color>
+    <color name="md_on_secondary">#032019</color>
+    <color name="md_secondary_container">#103B2F</color>
+    <color name="md_on_secondary_container">#CFF9EA</color>
+    <color name="md_tertiary">#F4C77B</color>
+    <color name="md_on_tertiary">#2B1D02</color>
+    <color name="md_tertiary_container">#3A2C12</color>
+    <color name="md_on_tertiary_container">#FBE6BE</color>
+
+    <color name="md_outline">#2F3946</color>
+    <color name="md_outline_variant">#1E252E</color>
+    <color name="md_error">#FFB0A8</color>
+    <color name="md_on_error">#3A0905</color>
+    <color name="md_error_container">#3A1512</color>
+    <color name="md_on_error_container">#FFDAD5</color>
+
+    <color name="md_inverse_surface">#E6EBF1</color>
+    <color name="md_inverse_on_surface">#171C22</color>
+    <color name="md_inverse_primary">#0E7A5F</color>
+    <color name="md_scrim">#000000</color>
+
+    <!-- 聊天专用语义色 -->
+    <color name="chat_user_bubble">#13231E</color>
+    <color name="chat_user_stroke">#2C5A4B</color>
+    <color name="chat_user_text">#E9FBF4</color>
+    <color name="chat_code_surface">#07090C</color>
+    <color name="chat_diff_add">#7EE7A8</color>
+    <color name="chat_diff_remove">#FF9E97</color>
 </resources>

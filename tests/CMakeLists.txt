@@ -211,11 +211,6 @@ add_dependencies(agent_test_device
     agent_plugin_core agent_plugin_tools_device
     agent_test_device_control_plugin)
 set_tests_properties(agent_test_device PROPERTIES TIMEOUT 120)
-add_test(NAME agent_test_device_accessibility COMMAND agent_test_device)
-set_tests_properties(agent_test_device_accessibility PROPERTIES
-    TIMEOUT 120
-    ENVIRONMENT "AGENT_TEST_DEVICE_BACKEND=accessibility")
-
 add_agent_process_test(agent_test_sense test_sense.c)
 target_include_directories(agent_test_sense PRIVATE
     ${AGENT_ROOT}/core/include

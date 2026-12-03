@@ -2,6 +2,7 @@ package dev.androidagent;
 
 import android.graphics.Color;
 import android.util.TypedValue;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -18,8 +19,8 @@ final class UsagePanelController {
     private static final String[] 分类名称 = {
             "系统", "用户", "助手", "工具调用", "工具结果", "推理", "工具 Schema"};
     private static final int[] 分类颜色 = {
-            0xFFB39DDB, 0xFF64B5F6, 0xFF81C784, 0xFFFFB74D,
-            0xFFFF8A65, 0xFFF06292, 0xFF4DD0E1};
+            0xFFA9C4FF, 0xFF7BEAC5, 0xFF7DD3FC, 0xFFF4C77B,
+            0xFFF0A6CA, 0xFFC4B5FD, 0xFF5EEAD4};
 
     private final NativeAgentActivity activity;
     private final ChatState chat;
@@ -37,7 +38,17 @@ final class UsagePanelController {
             return;
         }
         long used = chat.inputTokens + chat.outputTokens;
-        activity.usageRing.setUsage(used, chat.contextWindow, chat.cacheRate);
+        boolean 有窗口 = chat.contextWindow > 0;
+        if (有窗口) {
+            activity.usageRing.setUsage(used, chat.contextWindow,
+                    chat.cacheRate);
+        }
+        if (activity.usageText != null) {
+            activity.usageText.setVisibility(有窗口 ? View.VISIBLE : View.GONE);
+            activity.usageText.setText(activity.usageRing.percentText());
+            activity.usageText.setContentDescription(
+                    "上下文用量 " + activity.usageRing.percentText());
+        }
         refresh();
     }
 

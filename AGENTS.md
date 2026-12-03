@@ -19,6 +19,7 @@
 - **注册即 effect**：插件通过传入的 `ag_context` 注册资源；Agent 域的 `添加上下文工具/提供者/会话/...` 由 `agent.domain` 插件的域注册表实现，跨插件能力由插件接口表（`添加上下文接口` / `调用插件接口`）提供，UI slot 由 UI host 直接持有。内核不再有通用能力表，也不再有独立 service 注册表；不要绕过上下文直接改宿主全局表；资源卸载必须可回收。
 - **模块化**：`通用插件宿主` / `core` / `plugins` / `ui` / `platform` / `app` 的依赖方向由 CMake 目标固定。
 - **可移植**：`通用插件宿主/源码/`、`core/`、插件模块、CLI 必须能在普通 Linux 编译运行；Android 专有代码只在 `platform/android/` 或 `__ANDROID__` 适配文件。
+- **设备控制 ADB/root**：`tools.device` 不再提供无障碍控制后端；`auto` 在 Android 上也走 ADB/root，App 无障碍服务只保留给 `device.sense`/`device.access`。现有设备工具统一用 `display` 选择物理屏（0/省略）或虚拟屏（`device_virtual open` 返回的 id）；`device_virtual` 只负责 open/state/return/close。
 - **性能优先**：C23；热点允许 NEON/SSE2 汇编；避免无意义拷贝/每帧分配；Release `-O3 -flto`。
 - **工具自包含**：JDK、Gradle、NDK、CMake、Ninja、SDK、模拟器、AVD、debug keystore 都在 `.toolchains/`；不要把新工具装到系统目录。
 - **命名**：项目自有函数、结构体字段、参数、局部变量、静态函数一律中文；项目自有文件名、目录名和内部结构体名也用中文；只有 `main`、`SDL_main`、`ag_plugin_descriptor`、`ag_plugin_v2` 等公共 ABI 类型名、`agent/...` 公共头文件命名空间、`CMakeLists.txt`/`README.md` 等构建/文档约定名、第三方 API 和外部协议标识（工具名/事件名/JSON 字段）保留 ASCII。
@@ -29,7 +30,7 @@
 | --- | --- |
 | Agent 域 | `agent.domain`（注册 `agent.domain` 接口，提供 `ag_agent_domain` 句柄） |
 | Agent 配置 | `agent.config`（进程配置服务的插件接口） |
-| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device` / `pkg`；后台任务 `jobs` |
+| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device`（含 `display` 选择 + `device_virtual` 虚拟屏生命周期：ADB uiauto UI/Unicode 输入 + 单实例任务搬家/return 回切）/ `pkg`；后台任务 `jobs` |
 | Provider | `provider.openai` / `provider.anthropic` |
 | Agent 循环 | `agent.react` |
 | Prompt | `prompt.default` |
@@ -38,7 +39,7 @@
 | 并发会话 | `session.runtime`（每会话 Agent/线程/取消，`session-runtime` 接口） |
 | 工作区服务 | `workspace`（通用 `workspace` 服务） |
 | 上下文回忆 | `context.recall`（`memory_recall` 工具） |
-| 设备感知 | `device.sense`（触摸/键鼠/输入/窗口/通知/屏幕事件 + `device_activity` + 动态提示段） |
+| 设备感知 | `device.sense`（触摸/键鼠/输入/窗口/通知/屏幕事件、运动/环境传感器、输入设备/手柄/触控笔、摄像头 + `device_activity`/`device_sensors` + 动态提示段） |
 | 设备权限 | `device.access`（无障碍/通知/root/ADB/后台状态聚合、打开授权设置；`device.input` 由 `tools.device` 提供 ADB/root 原始输入） |
 | 命令 | `command.core` / `checkpoints` |
 | Skill / MCP | `skills`（工作区 + 全局 `<filesDir>/skills`，仓库 `skills/` 随 APK 打包） / `mcp`（每工作区+会话服务器，`runtime-tools` 接口） |

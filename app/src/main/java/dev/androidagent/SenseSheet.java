@@ -47,60 +47,51 @@ public final class SenseSheet {
 
         LinearLayout root = new LinearLayout(context);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(surface);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        root.addView(UiStyle.拖拽条(context));
         this.root = root;
 
         LinearLayout header = new LinearLayout(context);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding((int) (20 * density), (int) (16 * density),
-                (int) (20 * density), (int) (4 * density));
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding((int) (20 * density), (int) (8 * density),
+                (int) (12 * density), (int) (2 * density));
         root.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout 标题行 = new LinearLayout(context);
+        标题行.setOrientation(LinearLayout.HORIZONTAL);
+        标题行.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(标题行);
+
         LinearLayout titles = new LinearLayout(context);
         titles.setOrientation(LinearLayout.VERTICAL);
-        header.addView(titles, new LinearLayout.LayoutParams(
+        标题行.addView(titles, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView title = new TextView(context);
-        title.setText("设备感知");
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        title.setTextColor(onSurface);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView title = UiStyle.中粗(context, "设备感知", 19f, onSurface);
         titles.addView(title);
 
-        TextView subtitle = new TextView(context);
-        subtitle.setText("device.sense · 最近采集到的事件");
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        subtitle.setTextColor(onSurfaceVariant);
+        TextView subtitle = UiStyle.文本(context,
+                "device.sense · 最近采集到的事件", 12f, onSurfaceVariant);
         titles.addView(subtitle);
 
-        TextView refresh = new TextView(context);
-        refresh.setText("刷新");
-        refresh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        refresh.setTextColor(primary);
-        refresh.setPadding((int) (12 * density), (int) (8 * density), 0,
-                (int) (8 * density));
+        android.widget.ImageButton refresh = UiStyle.图标按钮(context,
+                R.drawable.ic_refresh, onSurfaceVariant, "刷新");
         refresh.setOnClickListener(v -> 刷新());
-        header.addView(refresh);
+        标题行.addView(refresh, new LinearLayout.LayoutParams(
+                (int) (36 * density), (int) (36 * density)));
 
-        TextView close = new TextView(context);
-        close.setText("关闭");
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        close.setTextColor(primary);
-        close.setPadding((int) (12 * density), (int) (8 * density), 0,
-                (int) (8 * density));
+        android.widget.ImageButton close = UiStyle.图标按钮(context,
+                R.drawable.ic_close, onSurfaceVariant, "关闭");
         close.setOnClickListener(v -> dismiss());
-        header.addView(close);
+        标题行.addView(close, new LinearLayout.LayoutParams(
+                (int) (36 * density), (int) (36 * density)));
 
-        状态 = new TextView(context);
-        状态.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        状态.setTextColor(onSurfaceVariant);
-        状态.setLineSpacing(0, 1.2f);
-        状态.setPadding((int) (20 * density), (int) (2 * density),
-                (int) (20 * density), (int) (8 * density));
+        状态 = UiStyle.文本(context, "", 11.5f, onSurfaceVariant);
+        状态.setLineSpacing(0, 1.25f);
+        状态.setPadding((int) (20 * density), (int) (4 * density),
+                (int) (20 * density), (int) (6 * density));
         root.addView(状态, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -148,17 +139,18 @@ public final class SenseSheet {
             sheet.setLayoutParams(params);
             BottomSheetBehavior<FrameLayout> behavior =
                     BottomSheetBehavior.from(sheet);
-            behavior.setHideable(false);
+            behavior.setHideable(true);
             behavior.setDraggable(false);
             behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
             behavior.setSkipCollapsed(true);
-            sheet.setPadding(0, 0, 0, 0);
+            UiStyle.样式面板(sheet, context);
         });
         dialog.setOnDismissListener(d -> {
             main.removeCallbacks(刷新任务);
             dialog = null;
         });
         dialog.show();
+        面板返回.绑定(dialog);
         刷新();
     }
 

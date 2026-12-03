@@ -15,6 +15,7 @@ import static dev.androidagent.AgentUiProtocol.截图标记;
 import static dev.androidagent.AgentUiProtocol.音频标记;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ContentResolver;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
@@ -75,7 +76,6 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.appbar.MaterialToolbar;
-import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.chip.Chip;
@@ -168,11 +168,11 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     MaterialButton sendButton;
     MaterialButton 回到底部;
     MaterialButton 继续生成按钮;
-    Chip modelChip;
-    Chip thinkingChip;
-    Chip modeChip;
-    Chip projectChip;
+    TextView modelChip;
+    TextView thinkingChip;
+    TextView modeChip;
     UsageRingView usageRing;
+    TextView usageText;
     private final UsagePanelController usagePanel =
             new UsagePanelController(this, chat);
     MaterialToolbar toolbar;
@@ -255,7 +255,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     private final Object 授权锁 = new Object();
     private volatile AlertDialog 提问对话框;
     private volatile CountDownLatch 提问Latch;
-    BottomSheetDialog 会话面板;
+    Dialog 会话面板;
     private final Runnable 停止超时任务 = () -> {
         if (!停止等待) {
             return;
@@ -433,6 +433,10 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
         if (intent.getStringExtra("continue_probe") != null) {
             runOnUiThread(this::继续生成);
+            return true;
+        }
+        if (intent.getStringExtra("sessions_probe") != null) {
+            runOnUiThread(this::showConversationList);
             return true;
         }
         if (intent.getStringExtra("cancel_probe") != null) {
@@ -1121,8 +1125,23 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
 
     private void 更新项目标题() {
         if (toolbar != null) {
-            toolbar.setSubtitle(truncate(当前项目名称(), 24));
+            ShellUiPlugin.设置项目副标题(this, toolbar);
         }
+    }
+
+    /** 顶栏主标题显示当前会话名，而不是固定的应用名。 */
+    void 更新会话标题() {
+        if (toolbar == null) {
+            return;
+        }
+        String 标题 = 草稿会话 ? "新任务"
+                : (当前会话标题 == null ? "" : 当前会话标题.trim());
+        if (标题.isEmpty()) {
+            标题 = 当前会话ID.isEmpty() ? "Android Agent" : "当前任务";
+        }
+        toolbar.setTitle(truncate(标题, 24));
+        toolbar.setContentDescription("会话 " + 标题
+                + "，切换项目 " + 当前项目名称());
     }
 
     int dp(float value) {
@@ -1348,10 +1367,10 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
         int 聊天边距 = dp(边距);
         int 输入边距 = Math.max(dp(10), dp(边距 - 2));
-        recycler.setPadding(聊天边距, dp(8), 聊天边距, dp(32));
-        composer.setPadding(输入边距, dp(8), 输入边距, dp(10));
+        recycler.setPadding(聊天边距, dp(12), 聊天边距, dp(24));
+        composer.setPadding(输入边距, dp(8), 输入边距, dp(8));
 
-        int 环尺寸 = widthDp < 360 ? 38 : (widthDp < 400 ? 40 : 44);
+        int 环尺寸 = widthDp < 360 ? 24 : (widthDp < 400 ? 26 : 28);
         ViewGroup.LayoutParams 环参数 = usageRing.getLayoutParams();
         if (环参数 != null) {
             环参数.width = dp(环尺寸);
@@ -1360,10 +1379,11 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
         usageRing.setCompact(widthDp < 400);
 
-        int 发送宽度 = widthDp < 360 ? 64 : 72;
+        int 发送尺寸 = widthDp < 360 ? 40 : 44;
         ViewGroup.LayoutParams 发送参数 = sendButton.getLayoutParams();
         if (发送参数 != null) {
-            发送参数.width = dp(发送宽度);
+            发送参数.width = dp(发送尺寸);
+            发送参数.height = dp(发送尺寸);
             sendButton.setLayoutParams(发送参数);
         }
     }
@@ -1376,8 +1396,6 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     }
 
     private void 创建界面槽() {
-        int surface = MaterialColors.getColor(this,
-                com.google.android.material.R.attr.colorSurface, Color.BLACK);
         顶部槽 = new FrameLayout(this);
         内容槽 = new FrameLayout(this);
         底部槽 = new FrameLayout(this);
@@ -1395,7 +1413,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout 根 = new FrameLayout(this);
-        根.setBackgroundColor(surface);
+        根.setBackgroundResource(R.drawable.bg_app);
         根.addView(列, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1517,11 +1535,13 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                 }
                 if (会话JSON != null) {
                     try {
-                        String id = new JSONObject(会话JSON)
-                                .optString("id", "");
+                        JSONObject 会话对象 = new JSONObject(会话JSON);
+                        String id = 会话对象.optString("id", "");
                         if (!id.isEmpty()) {
                             当前会话ID = id;
                         }
+                        当前会话标题 = UiModels.单行标题(
+                                会话对象.optString("title", ""));
                     } catch (JSONException ignored) {
                     }
                 }
@@ -1539,9 +1559,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         草稿会话 = false;
         草稿占位索引 = -1;
         续写错误索引 = -1;
-        if (toolbar != null) {
-            toolbar.setTitle("Android Agent");
-        }
+        更新会话标题();
         List<Message> 已有差异 = new ArrayList<>();
         if (保留文件差异) {
             for (Message 消息 : messages) {
@@ -2151,8 +2169,11 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             return;
         }
         boolean 停止 = running && !输入有内容();
-        sendButton.setText(停止 ? "停止" : "发送");
-        sendButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        sendButton.setText("");
+        sendButton.setIconResource(停止
+                ? R.drawable.ic_stop : R.drawable.ic_send);
+        sendButton.setIconSize(dp(停止 ? 18 : 21));
+        sendButton.setIconPadding(0);
         sendButton.setBackgroundTintList(
                 android.content.res.ColorStateList.valueOf(
                         MaterialColors.getColor(this, 停止
@@ -2161,10 +2182,12 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                                         : com.google.android.material.R.attr
                                                 .colorPrimary,
                                 Color.WHITE)));
-        sendButton.setTextColor(MaterialColors.getColor(this,
-                停止 ? com.google.android.material.R.attr.colorOnError
-                        : com.google.android.material.R.attr.colorOnPrimary,
-                Color.BLACK));
+        sendButton.setIconTint(android.content.res.ColorStateList.valueOf(
+                MaterialColors.getColor(this,
+                        停止 ? com.google.android.material.R.attr.colorOnError
+                                : com.google.android.material.R.attr
+                                        .colorOnPrimary,
+                        Color.BLACK)));
     }
 
     /** 模型响应中发送消息：等当前步骤完成后，在下一步开始前插入。 */
@@ -2411,9 +2434,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                 return;
             }
             草稿会话 = false;
-            if (toolbar != null) {
-                toolbar.setTitle("Android Agent");
-            }
+            更新会话标题();
             /* nativeNewChat 已经切换活动会话；立刻读出新 ID，避免把草稿
              * 模型写到上一个会话。 */
             String 新会话JSON = AgentBridge.nativeCurrentSession();
@@ -2628,9 +2649,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         草稿思考强度 = 有会话模型 ? 会话思考强度
                 : (config == null ? "auto"
                 : config.optString("reasoning_effort", "auto"));
-        if (toolbar != null) {
-            toolbar.setTitle("新任务");
-        }
+        更新会话标题();
         messages.clear();
         清空轨迹();
         更新轨迹面板();
@@ -2642,9 +2661,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         本轮文件变更.clear();
         本轮差异文本.clear();
         本轮差异序列.clear();
-        messages.add(Message.assistant(
-                "新任务 · 选择项目后发送第一条消息，会话才会正式创建。"));
-        草稿占位索引 = messages.size() - 1;
+        草稿占位索引 = -1;
         adapter.replace(messages);
         附件列表.clear();
         刷新附件栏();
@@ -2994,6 +3011,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             } catch (JSONException ignored) {
             }
         }
+        更新会话标题();
         应用会话模型(模型JSON);
     }
 
@@ -3091,6 +3109,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     }
 
     void showConversationList() {
+        隐藏输入法();
         sessionListController.showConversationList();
     }
 
@@ -3207,7 +3226,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                 .show();
     }
 
-    private void 关闭会话面板() {
+    void 关闭会话面板() {
         if (会话面板 != null) {
             会话面板.dismiss();
             会话面板 = null;
@@ -3216,6 +3235,12 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
 
     void 确认打开(历史项 项) {
         关闭会话面板();
+        /* 空闲时直接切换；只有当前回合仍在跑、需要用户确认中断风险时才弹窗。 */
+        if (!running && !旧回合未收尾 && 待发送消息 == null &&
+                !命令执行中) {
+            执行打开会话(项);
+            return;
+        }
         new MaterialAlertDialogBuilder(this)
                 .setTitle("打开会话？")
                 .setMessage("当前对话会在后台继续运行，然后打开「" + 项.标题() + "」。")
@@ -4422,20 +4447,12 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
 
     private void updateChips() {
         if (config == null) return;
-        boolean 紧凑 = getResources().getConfiguration().screenWidthDp < 440;
-        if (projectChip != null) {
-            String 项目 = 当前项目名称();
-            projectChip.setText(紧凑 ? truncate(项目, 10) : "项目 " + truncate(项目, 12));
-            projectChip.setContentDescription("当前项目 " + 项目);
-        }
         if (modelChip == null || thinkingChip == null || modeChip == null) {
             return;
         }
         String model = 有会话模型
                 ? 会话模型名称 : config.optString("model", "未配置");
-        modelChip.setText(紧凑
-                ? truncate(model, 14)
-                : truncate("模型 " + model, 18));
+        modelChip.setText("模型 · " + truncate(model, 14));
         modelChip.setContentDescription("模型 " + model);
         String thinking = 有会话模型 && !会话思考强度.isEmpty()
                 ? 会话思考强度 : config.optString("reasoning_effort", "auto");
@@ -4453,12 +4470,12 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             }
         }
         String thinkingLabel = 档位.标签[thinkingIndex];
-        thinkingChip.setText(紧凑 ? thinkingLabel : "思考 " + thinkingLabel);
+        thinkingChip.setText("思考 · " + thinkingLabel);
         thinkingChip.setContentDescription("思考强度 " + thinkingLabel);
         String mode = config.optString("work_mode", "auto");
         int modeIndex = indexOf(MODE_VALUES, mode);
         String modeLabel = MODE_LABELS[Math.max(0, modeIndex)];
-        modeChip.setText(紧凑 ? modeLabel : "模式 " + modeLabel);
+        modeChip.setText("模式 · " + modeLabel);
         modeChip.setContentDescription("工作模式 " + modeLabel);
     }
 

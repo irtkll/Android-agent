@@ -387,12 +387,13 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
 
     public static String deviceMode(Context context) {
         String 值 = preferences(context).getString("device_mode",
-                DEVICE_ACCESSIBILITY);
+                DEVICE_WIRELESS);
         if (DEVICE_CLASSIC.equals(值) || DEVICE_WIRELESS.equals(值) ||
-                DEVICE_ROOT.equals(值) || DEVICE_ACCESSIBILITY.equals(值)) {
+                DEVICE_ROOT.equals(值)) {
             return 值;
         }
-        return DEVICE_ACCESSIBILITY;
+        /* 设备控制不再使用无障碍；旧设置迁移到无线调试。 */
+        return DEVICE_WIRELESS;
     }
 
     public static boolean 是ADB模式(String 模式) {

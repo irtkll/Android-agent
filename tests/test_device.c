@@ -350,6 +350,40 @@ static int 测试主体(void *参数)
     CHECK(输出 != NULL && strstr(输出, "\"path\"") != NULL);
     free(输出);
 
+    if (有前端) {
+        CHECK(调用远端工具("device_virtual", "{\"action\":\"state\"}",
+                            &状态, &错误, &输出) == AG_OK);
+        CHECK(状态 == AG_OK);
+        CHECK(输出 != NULL && strstr(输出, "\"display_id\":42") != NULL);
+        free(输出);
+
+        CHECK(调用远端工具(
+                  "device_virtual",
+                  "{\"action\":\"screenshot\",\"attach\":true}",
+                  &状态, &错误, &输出) == AG_OK);
+        CHECK(状态 == AG_OK);
+        CHECK(输出 != NULL && strstr(输出, "fake-virtual.jpg") != NULL);
+        CHECK(输出 != NULL && strstr(输出, "\"attach\":true") != NULL);
+        free(输出);
+
+        CHECK(调用远端工具("device_virtual", "{\"action\":\"close\"}",
+                            &状态, &错误, &输出) == AG_OK);
+        CHECK(状态 == AG_OK);
+        free(输出);
+
+        CHECK(调用远端工具(
+                  "device_play_sound",
+                  "{\"source\":\"tone\",\"frequency_hz\":880,"
+                  "\"duration_ms\":100}", &状态, &错误, &输出) == AG_OK);
+        if (状态 != AG_OK) {
+            fprintf(stderr, "device_play_sound status=%d out=%s err=%s\n",
+                    状态, 输出 ? 输出 : "(null)", 错误.消息);
+        }
+        CHECK(状态 == AG_OK);
+        CHECK(输出 != NULL && strstr(输出, "\"ok\":true") != NULL);
+        free(输出);
+    }
+
     if (真实 && *真实) {
         /* 回归：多段 shell 输出和 device_open 曾经被 NUL 吞掉，返回体里
          * 还可能夹带工具自身的 JSON。 */
