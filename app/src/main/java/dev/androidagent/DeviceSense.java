@@ -2053,6 +2053,14 @@ public final class DeviceSense {
         String 动作 = 请求.optString("action", "configure");
         boolean 成功 = true;
         String 错误 = "";
+        Context 控制上下文 = 应用上下文;
+        boolean 总开关 = 控制上下文 != null &&
+                AgentRuntimeHost.senseEnabled(控制上下文);
+        /* 总开关关闭时，插件即使仍在运行也不能重新启动采集。 */
+        if (!总开关 && ("configure".equals(动作) || "start".equals(动作))) {
+            动作 = "stop";
+            错误 = "device sense master switch is off";
+        }
         synchronized (锁) {
             if (请求.has("max_events")) {
                 int 上限 = 请求.optInt("max_events", 最大事件);
@@ -2148,6 +2156,7 @@ public final class DeviceSense {
         try {
             结果.put("ok", 成功);
             结果.put("backend", "sense");
+            结果.put("enabled", 总开关);
             if (!错误.isEmpty()) {
                 结果.put("error", 错误);
             }

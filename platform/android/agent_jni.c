@@ -1296,6 +1296,27 @@ static bool shell追加引用(ag_buf *命令, const char *值)
     return 缓冲追加字符(命令, '\'');
 }
 
+/* 每次启动新宿主时轮转日志，避免多次启动的插件加载块无限追加；文件
+ * 头部带时间和 build id，重复的 loaded 行就能对应到具体一次启动。 */
+static int 打开宿主日志(const char *日志路径)
+{
+    char 旧路径[PATH_MAX];
+    snprintf(旧路径, sizeof(旧路径), "%s.prev", 日志路径);
+    (void)rename(日志路径, 旧路径);
+    int 描述符 = open(日志路径, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (描述符 >= 0) {
+        char 时间[64] = {0};
+        time_t 现在 = time(NULL);
+        struct tm 本地;
+        if (localtime_r(&现在, &本地)) {
+            strftime(时间, sizeof(时间), "%Y-%m-%d %H:%M:%S", &本地);
+        }
+        dprintf(描述符, "===== host start %s build=%s parent=%d =====\n",
+                时间, AGENT_BUILD_ID, (int)getpid());
+    }
+    return 描述符;
+}
+
 static char *构建宿主启动命令(const char *工作区, const char *主机路径,
                               const char *主机配置路径,
                               const char *控制路径, const char *日志路径)
@@ -1333,7 +1354,7 @@ static int 通过SU启动root宿主(const char *文件目录, const char *工作
     if (!命令) {
         return -1;
     }
-    int 日志描述符 = open(日志路径, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int 日志描述符 = 打开宿主日志(日志路径);
     pid_t 父进程 = getpid();
     pid_t 子进程 = fork();
     if (子进程 < 0) {
@@ -1592,7 +1613,7 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
      * 名为 libagent_host_exec.so，不是 plugin_host，必须显式指向自身。 */
     setenv("PLUGIN_HOST_RUNNER", 主机路径, 1);
 
-    int 日志描述符 = open(日志路径, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int 日志描述符 = 打开宿主日志(日志路径);
     pid_t 父进程 = getpid();
     pid_t 子进程 = fork();
     if (子进程 < 0) {

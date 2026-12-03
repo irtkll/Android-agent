@@ -1,10 +1,12 @@
 package dev.androidagent;
 
+import android.Manifest;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -20,11 +22,27 @@ public final class PairingNotification {
     private PairingNotification() {
     }
 
-    public static void show(Context context) {
+    /** 返回通知是否真的发出；权限/渠道不可用时返回 false，调用方必须
+     * 保留 App 内配对卡，不能只跳系统设置。 */
+    public static boolean show(Context context) {
         try {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                    context.checkSelfPermission(
+                            Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED) {
+                return false;
+            }
             NotificationManager 管理 = 管理(context);
-            if (管理 == null) {
-                return;
+            if (管理 == null || !管理.areNotificationsEnabled()) {
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel 频道 =
+                        管理.getNotificationChannel(CHANNEL);
+                if (频道 != null && 频道.getImportance() ==
+                        NotificationManager.IMPORTANCE_NONE) {
+                    return false;
+                }
             }
             Intent 意图 = new Intent(context, PairingCodeReceiver.class);
             意图.setAction(PairingCodeReceiver.ACTION_PAIR);
@@ -68,7 +86,9 @@ public final class PairingNotification {
                             .setCategory(NotificationCompat.CATEGORY_SERVICE)
                             .setGroup("dev.androidagent.pairing");
             管理.notify(ID, 构建.build());
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 

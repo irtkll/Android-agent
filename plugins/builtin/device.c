@@ -1046,55 +1046,6 @@ static bool 刷新无线端点(设备状态 *状态)
     return true;
 }
 
-/* 无线调试关闭后 TLS 端口会消失；如果本机/同主机的经典 adbd 5555
- * 还开着，自动退回 classic，避免设置页保存的无线端点永久失效。 */
-static int 尝试经典ADB回退(设备状态 *状态, ag_error *错误)
-{
-    if (!状态 || !状态->ADB内部) {
-        return AG_ERR_UNSUPPORTED;
-    }
-    char 主机[128];
-    复制字符串(主机,
-                状态->ADB无线主机[0] ? 状态->ADB无线主机
-                                    : 状态->ADB主机,
-                sizeof(主机));
-    if (!主机[0]) {
-        复制字符串(主机, "127.0.0.1", sizeof(主机));
-    }
-    /* 经典 adbd 固定监听 5555；无线调试的动态端口不能拿来当经典回退
-     * 端口，否则会探测到错误地址。 */
-    int 端口 = 5555;
-    bool 原TLS = 状态->内置ADB.使用TLS;
-    int 原端口 = 状态->内置ADB.端口;
-    char 原主机[128];
-    char 原序列号[128];
-    char 原实际后端[32];
-    复制字符串(原主机, 状态->内置ADB.主机, sizeof(原主机));
-    复制字符串(原序列号, 状态->序列号, sizeof(原序列号));
-    复制字符串(原实际后端, 状态->实际后端, sizeof(原实际后端));
-    状态->内置ADB.使用TLS = false;
-    状态->内置ADB.端口 = 端口;
-    复制字符串(状态->内置ADB.主机, 主机, sizeof(状态->内置ADB.主机));
-    snprintf(状态->序列号, sizeof(状态->序列号), "%.100s:%d", 主机, 端口);
-    ag_buf 输出;
-    初始化缓冲(&输出);
-    int 退出码 = -1;
-    int 结果码 = adb执行(&状态->内置ADB, "echo androidagent-adb-ok",
-                          5000, 4096, &输出, &退出码, 错误);
-    释放缓冲(&输出);
-    if (结果码 == AG_OK && 退出码 == 0) {
-        复制字符串(状态->实际后端, "adb-tcp", sizeof(状态->实际后端));
-        return AG_OK;
-    }
-    状态->内置ADB.使用TLS = 原TLS;
-    状态->内置ADB.端口 = 原端口;
-    复制字符串(状态->内置ADB.主机, 原主机,
-                sizeof(状态->内置ADB.主机));
-    复制字符串(状态->序列号, 原序列号, sizeof(状态->序列号));
-    复制字符串(状态->实际后端, 原实际后端, sizeof(状态->实际后端));
-    return 结果码 == AG_OK ? AG_ERR_IO : 结果码;
-}
-
 /* mDNS 在部分 ROM/Android 11 上不可用；在 127.0.0.1 上扫描无线
  * 调试的临时端口，并用已配对密钥做一次 ADB shell 探测。 */
 static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
@@ -1115,7 +1066,9 @@ static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
     memset(&地址, 0, sizeof(地址));
     地址.sin_family = AF_INET;
     地址.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    for (int 端口 = 30000; 端口 <= 50000 && 候选数量 < 32; 端口++) {
+    /* Android 的临时端口范围是 32768..60999；一些 ROM 会把 adbd 的
+     * TLS 端口放到 50000 之后，旧范围会漏掉。 */
+    for (int 端口 = 32768; 端口 <= 60999 && 候选数量 < 32; 端口++) {
         int 描述符 = socket(AF_INET, SOCK_STREAM, 0);
         if (描述符 < 0) {
             continue;
@@ -1128,7 +1081,7 @@ static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
         bool 打开 = 连接 == 0;
         if (!打开 && errno == EINPROGRESS) {
             struct pollfd 就绪 = {.fd = 描述符, .events = POLLOUT};
-            if (poll(&就绪, 1, 1) > 0) {
+            if (poll(&就绪, 1, 3) > 0) {
                 int 套接字错误 = 0;
                 socklen_t 长度 = sizeof(套接字错误);
                 if (getsockopt(描述符, SOL_SOCKET, SO_ERROR,
@@ -1227,21 +1180,21 @@ static int 验证后端连接(设备状态 *状态, ag_error *错误)
         if (扫描本机ADB端口(状态, 错误) == AG_OK) {
             return AG_OK;
         }
-        int 经典 = 尝试经典ADB回退(状态, 错误);
-        if (经典 == AG_OK) {
-            return AG_OK;
-        }
         const char *消息 = 错误 && 错误->消息[0] ? 错误->消息 : "";
         if (strstr(消息, "authenticate") || strstr(消息, "unauthorized") ||
             strstr(消息, "permission") || strstr(消息, "handshake") ||
-            strstr(消息, "protocol fault") || strstr(消息, "TLS")) {
+            strstr(消息, "protocol fault") || strstr(消息, "TLS") ||
+            strstr(消息, "closed")) {
             标记无线配对失效(状态, 错误);
             return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
         }
         状态->已准备 = false;
+        /* 无线调试是独立后端，连接失败只报告无线端点问题，绝不回退到
+         * 经典 5555；经典 ADB 必须由用户显式选择。 */
         设置错误(错误, AG_ERR_IO,
-                "wireless adb is not reachable; turn on Wireless debugging "
-                "and retry, or re-pair if the pairing was removed");
+                "wireless adb is not reachable (%s); turn on Wireless "
+                "debugging and retry, or re-pair if the pairing was removed",
+                消息[0] ? 消息 : "no response");
         return AG_ERR_IO;
     }
     if (结果码 != AG_OK) {
@@ -6774,12 +6727,15 @@ static const ag_tool_spec ADB配置规格 = {
     .名称 = "device_adb_config",
     .描述 = "选择 ADB 授权方式：classic（明文 TCP + RSA 认证）或 wireless"
             "（Android 11 TLS 配对）。action=discover 通过 mDNS 刷新无线"
-            "连接端口；action=forget 清除已保存的配对。",
+            "连接端口；action=set_port 更新已配对端点（可带 host）；"
+            "action=forget 清除已保存的配对。",
     .参数JSON =
         "{\"type\":\"object\",\"properties\":{"
         "\"auth\":{\"type\":\"string\",\"enum\":[\"classic\",\"wireless\"]},"
         "\"action\":{\"type\":\"string\",\"enum\":[\"set\",\"discover\","
-        "\"forget\"]}},"
+        "\"set_port\",\"forget\"]},"
+        "\"host\":{\"type\":\"string\"},"
+        "\"port\":{\"type\":\"integer\"}},"
         "\"additionalProperties\":false}",
     .只读 = false,
     .需要授权 = true,
@@ -6791,6 +6747,7 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
 {
     (void)执行;
     设备状态 *状态 = (设备状态 *)用户;
+    刷新无线配对状态(状态);
     同步无线端口(状态);
     yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
     if (!文档) {
@@ -6798,6 +6755,7 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
     }
     char 动作副本[32];
     char 认证副本[32];
+    char 主机副本[128] = {0};
     复制字符串(动作副本, 取字符串参数(文档, "action", "set"),
                 sizeof(动作副本));
     const char *认证值 = 取字符串参数(文档, "auth", NULL);
@@ -6806,10 +6764,15 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
     } else {
         认证副本[0] = '\0';
     }
+    const char *主机值 = 取字符串参数(文档, "host", NULL);
+    if (主机值 && *主机值) {
+        复制字符串(主机副本, 主机值, sizeof(主机副本));
+    }
     int64_t 指定端口 = 取整数参数(文档, "port", 0);
     yyjson_doc_free(文档);
     const char *动作 = 动作副本;
     const char *认证 = 认证副本[0] ? 认证副本 : NULL;
+    const char *指定主机 = 主机副本[0] ? 主机副本 : NULL;
 
     adb无线配置 无线;
     清空错误(错误);
@@ -6835,12 +6798,22 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
                     sizeof(无线.授权));
         需要写入 = true;
     } else if (strcmp(动作, "set_port") == 0) {
+        if (!无线.已配置) {
+            /* mDNS 的 connect 服务在未配对时也会广播；set_port 不能把它
+             * 变成“已配对”，否则删除配对后会被系统发现结果复活。 */
+            设置错误(错误, AG_ERR_UNSUPPORTED,
+                    "wireless adb is not paired yet; pair it first");
+            return AG_ERR_UNSUPPORTED;
+        }
         if (指定端口 <= 0 || 指定端口 > 65535) {
             设置错误(错误, AG_ERR_INVALID, "invalid adb port");
             return AG_ERR_INVALID;
         }
         无线.已配置 = true;
         无线.端口 = (int)指定端口;
+        if (指定主机) {
+            复制字符串(无线.主机, 指定主机, sizeof(无线.主机));
+        }
         if (!无线.主机[0]) {
             复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
         }
