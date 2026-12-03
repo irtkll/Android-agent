@@ -1,5 +1,33 @@
 # 变更清单（2026-11-06）
 
+## 设备工具阻塞与总开关响应修复（0.7.10，2026-12-04）
+
+- 版本 0.7.10（versionCode 77）。
+- ADB TCP 连接改为非阻塞 connect + 5 秒上限，避免掉线/换 IP 时内核 connect 挂几十秒到两分钟，把 `tools.device` runner 占满。
+- 无线激活/验证不在开关路径做长时间 mDNS 或端口扫描，失败快速返回；只在显式 `device_backend` 失败后做一次有上限的端点刷新（系统属性 → 4 秒 mDNS → 2 秒回环扫描），避免 `tools.device` runner 被长操作占满。
+- 设备控制开关只在后端验证成功后保持开启；连接期间开关保持关闭并立即显示“正在连接”，不再出现灰色开启状态等待。
+- 端口缺失/失效时直接失败并自动打开系统无线调试页和配对卡片，不再只显示一行错误。
+- App 启动后的设备后端激活只执行一次 `device_backend`；失败就自动关闭设备控制开关并提示。NsdManager 仍在启动时后台发现端口。
+- NsdManager 发现的端点统一使用 `127.0.0.1`；读取旧配对时若主机是本机网卡地址或私有 IPv4 也迁回 loopback，避免 Wi-Fi IP 变化后保存的 LAN 端点长时间不可达。
+- ADB 被动触摸改用持续 `getevent -lt` 流（`adb shell` 在 input 组即可读 `/dev/input`，不需要 root），按 ABS_MT 坐标/按压状态生成 down/move/up；Android 11 的 `dumpsys input` RecentQueue 只有事件摘要、没有坐标，不能作为唯一来源。getevent 使用独立 ADB transport，不占工具命令的持久连接。
+- `device.input status` 新增 `streaming`；`available` 只表示后端可用，不再被误读成 App 侧原始输入流。
+- 设置页感知类别依赖不满足时不再显示成点不动的灰色开关：点击“输入法输入文本/界面窗口和控件”会打开无障碍设置，点击“通知”会打开通知使用权设置，授权返回后自动打开该类别；视觉检测依赖 ADB 截图而不是无障碍。
+- `device_activity` 默认不再展开每秒产生的 `sound`/`motion`/`sensor`/`input` 事件，动态提示段也只保留人类活动类型；需要连续传感器数据时显式传 `kinds`。避免声音/传感器刷屏把触摸挤出提示或默认 100 条窗口。
+- 设备感知提示段保留最近 10 分钟的活动；更早事件保留在事件环里，模型需要时用 `device_activity` 主动查询，不把历史无限重复塞进每次上下文。
+- 修复 `device.sense` 把 ADB 后端“可用”误当成 App 侧 root getevent 流已开启，导致 ADB 后端一就绪就跳过 `dumpsys input` 拉取、无 root 设备永远收不到触摸的问题；现在只按 `device.access` 的真实 `raw_input` 跳过。
+- ADB 输入拉取失败后的退避从 30 秒缩短到 2–5 秒，后端刚连上时下一轮就能重新采集。
+- 无线端点新增本机回环端口扫描兜底：mDNS/系统属性都拿不到当前端口时，扫描临时端口并用已配对密钥做一次 ADB shell 探测；只在本机、显式发现/激活路径执行，10 秒退避。
+- 无线配对主机是本机网卡、私有 IPv4 或 Tailscale `100.64.0.0/10` 时统一改写成 `127.0.0.1`；发现新端口时关闭旧 TLS transport，避免继续复用死连接。
+- ADB STLS/握手等待从 15/60 秒收紧到 5/15 秒，避免未授权或半死连接把 `tools.device` runner 占住两分钟。
+- `sense_inject` 增加 5 秒超时，App 卡顿时不会把 `device.sense` 和宿主控制面一起拖住。
+- `device.input` 的 `status/recent/ui/hash` 读接口不再触发 ADB 连接：后端未就绪时立即返回，连接只由 `device_backend` 建立。避免 `device.sense`/`device.access` 轮询把 `tools.device` runner 占满。
+- 日志改为每次 App 运行一份：`files/logs/AndroidAgent-<设备>-<启动时间>.log`，App 启动头、设备控制诊断和宿主输出都追加到同一个文件；宿主重启也追加，不新建日志。
+- 设置页“导出运行日志”列出所有运行日志，支持多选；导出的文件名本身包含设备名和启动时间。
+- 设备感知子开关按真实依赖判断：触摸/按键/鼠标依赖 ADB 后端，文本/界面依赖无障碍，通知依赖通知使用权，视觉依赖 ADB 截图。依赖不满足时开关仍可点击，会打开对应系统设置；授权返回后自动打开该类别。
+- 修复 ADB `device.input` 注入后把 `raw_input` 置 true、导致插件误以为 root getevent 已存在而停止拉取的问题；ADB 注入不再改变 root getevent 状态，触摸/按键可持续采集。
+- `device_key volume_up/volume_down` 改为调用已经验证可用的 App 侧 `device_system volume_adjust`，不再依赖部分 ROM 不生效的 keyevent。
+- `device_open` 增加 `fresh` 参数，虚拟屏启动独立任务时使用；提示词补充音量、虚拟屏任务复用和 return/close 的用法。
+
 ## 设备感知总开关与无线端点恢复（0.7.9，2026-12-04）
 
 - 版本 0.7.9（versionCode 76）。

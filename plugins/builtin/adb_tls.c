@@ -24,7 +24,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define ADB_TLS握手超时毫秒 30000
+#define ADB_TLS握手超时毫秒 5000
 #define SSL_ERROR_WANT_READ 2
 #define SSL_ERROR_WANT_WRITE 3
 #define SSL_ERROR_SYSCALL 5
@@ -160,7 +160,34 @@ int adb_tcp连接(const char *主机, int 端口, ag_error *错误)
             最后错误 = errno;
             continue;
         }
-        if (connect(描述符, 项->ai_addr, 项->ai_addrlen) == 0) {
+        /* 对端掉线/换 IP 时阻塞 connect 可能挂到内核超时（几十秒到
+         * 两分钟），会把整个 tools.device runner 卡住。统一 5 秒上限。 */
+        int 原标志 = fcntl(描述符, F_GETFL, 0);
+        if (原标志 >= 0) {
+            (void)fcntl(描述符, F_SETFL, 原标志 | O_NONBLOCK);
+        }
+        int 连接 = connect(描述符, 项->ai_addr, 项->ai_addrlen);
+        if (连接 < 0 && errno == EINPROGRESS) {
+            struct pollfd 就绪 = {.fd = 描述符, .events = POLLOUT};
+            int 等待 = poll(&就绪, 1, 5000);
+            if (等待 > 0) {
+                int 套接字错误 = 0;
+                socklen_t 长度 = sizeof(套接字错误);
+                if (getsockopt(描述符, SOL_SOCKET, SO_ERROR,
+                               &套接字错误, &长度) == 0 &&
+                    套接字错误 == 0) {
+                    连接 = 0;
+                } else {
+                    errno = 套接字错误 ? 套接字错误 : ETIMEDOUT;
+                }
+            } else {
+                errno = 等待 == 0 ? ETIMEDOUT : errno;
+            }
+        }
+        if (原标志 >= 0) {
+            (void)fcntl(描述符, F_SETFL, 原标志);
+        }
+        if (连接 == 0) {
             break;
         }
         最后错误 = errno;
@@ -173,7 +200,7 @@ int adb_tcp连接(const char *主机, int 端口, ag_error *错误)
                 端口, 最后错误 ? strerror(最后错误) : "unknown error");
         return -1;
     }
-    struct timeval 超时 = {.tv_sec = 30, .tv_usec = 0};
+    struct timeval 超时 = {.tv_sec = 5, .tv_usec = 0};
     (void)setsockopt(描述符, SOL_SOCKET, SO_RCVTIMEO, &超时,
                      sizeof(超时));
     (void)setsockopt(描述符, SOL_SOCKET, SO_SNDTIMEO, &超时,

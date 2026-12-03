@@ -86,6 +86,7 @@ typedef struct 原生状态 {
     jclass 字符串类;
     jmethodID 字符串构造;
     jstring UTF8字符集;
+    char 运行日志路径[PATH_MAX];
     int 套接字;
     pid_t 子进程;
     bool 根模式;
@@ -1296,14 +1297,10 @@ static bool shell追加引用(ag_buf *命令, const char *值)
     return 缓冲追加字符(命令, '\'');
 }
 
-/* 每次启动新宿主时轮转日志，避免多次启动的插件加载块无限追加；文件
- * 头部带时间和 build id，重复的 loaded 行就能对应到具体一次启动。 */
+/* 一次软件运行一份日志：宿主重启也追加到同一个运行日志，不新建文件。 */
 static int 打开宿主日志(const char *日志路径)
 {
-    char 旧路径[PATH_MAX];
-    snprintf(旧路径, sizeof(旧路径), "%s.prev", 日志路径);
-    (void)rename(日志路径, 旧路径);
-    int 描述符 = open(日志路径, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int 描述符 = open(日志路径, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (描述符 >= 0) {
         char 时间[64] = {0};
         time_t 现在 = time(NULL);
@@ -1491,7 +1488,11 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
     snprintf(工作区, sizeof(工作区), "%s/workspace", 文件目录);
     snprintf(主机配置路径, sizeof(主机配置路径), "%s/host.json", 文件目录);
     snprintf(主机路径, sizeof(主机路径), "%s/libagent_host_exec.so", 库目录);
-    snprintf(日志路径, sizeof(日志路径), "%s/host.log", 文件目录);
+    if (状态.运行日志路径[0]) {
+        snprintf(日志路径, sizeof(日志路径), "%s", 状态.运行日志路径);
+    } else {
+        snprintf(日志路径, sizeof(日志路径), "%s/host.log", 文件目录);
+    }
     snprintf(控制路径, sizeof(控制路径), "%s/host.sock", 文件目录);
     mkdir(工作区, 0700);
 
@@ -1893,6 +1894,19 @@ Java_dev_androidagent_AgentBridge_nativeInit(JNIEnv *环境, jclass 类,
     jboolean 结果 = 初始化内部(环境, 类, 目录参数, 回调, 根模式);
     pthread_mutex_unlock(&生命周期锁);
     return 结果;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_androidagent_AgentBridge_nativeSetRunLogPath(JNIEnv *环境, jclass 类,
+                                                       jstring 路径参数)
+{
+    (void)类;
+    char *路径 = 取Java字符串(环境, 路径参数);
+    if (!路径) {
+        return;
+    }
+    复制字符串(状态.运行日志路径, 路径, sizeof(状态.运行日志路径));
+    free(路径);
 }
 
 JNIEXPORT void JNICALL

@@ -42,6 +42,9 @@
 #define 感知提示默认保留步数 2
 #define 感知提示最大保留步数 10
 #define 感知等待上限毫秒 120000
+/* 提示窗口只约束“多久以前的事件还值得重复展示”，不是采集窗口。ADB
+ * RecentQueue 的输入事件最多 120 秒，模型回合之间也常有几十秒间隔；窗口
+ * 太短会让用户刚做过的触摸在模型看到提示前就被丢掉。 */
 #define 感知提示窗口毫秒 (10 * 60 * 1000LL)
 
 typedef struct 感知事件 {
@@ -1025,7 +1028,7 @@ static void 拉取原始输入(感知状态 *状态)
     char 请求[192];
     snprintf(请求, sizeof(请求),
              "{\"op\":\"recent\",\"since_ms\":%lld,\"limit\":200,"
-             "\"max_age_ms\":5000}",
+             "\"max_age_ms\":120000}",
              (long long)上次时间);
     ag_buf 响应;
     初始化缓冲(&响应);
@@ -1033,8 +1036,10 @@ static void 拉取原始输入(感知状态 *状态)
     清空错误(&错误);
     int 结果 = 调用设备输入(状态, 请求, &响应, &错误);
     bool 成功 = false;
+    bool 后端未就绪 = false;
     int64_t 新时间 = 上次时间;
     if (结果 == AG_OK && 响应.长度 > 0) {
+        后端未就绪 = strstr(响应.数据, "\"backend_not_ready\"") != NULL;
         yyjson_doc *文档 = yyjson_read(响应.数据, 响应.长度, 0);
         if (文档) {
             yyjson_val *根 = yyjson_doc_get_root(文档);
@@ -1054,6 +1059,8 @@ static void 拉取原始输入(感知状态 *状态)
                         yyjson_mut_doc_set_root(注入, 注入根);
                         yyjson_mut_obj_add_str(注入, 注入根, "op",
                                                "sense_inject");
+                        yyjson_mut_obj_add_int(注入, 注入根, "timeout_ms",
+                                               5000);
                         yyjson_mut_val *副本 =
                             yyjson_val_mut_copy(注入, 事件数组);
                         if (副本) {
@@ -1096,7 +1103,9 @@ static void 拉取原始输入(感知状态 *状态)
         状态->最后输入时间毫秒 = 新时间;
         状态->下次输入拉取毫秒 = 当前毫秒() + 500;
     } else {
-        状态->下次输入拉取毫秒 = 当前毫秒() + 30000;
+        /* 后端刚连接/刚断开时不要退避 30 秒：模型下一次请求就会再试，
+         * 否则用户刚做的触摸会整段错过。失败重试本身不触发 ADB 连接。 */
+        状态->下次输入拉取毫秒 = 当前毫秒() + (后端未就绪 ? 2000 : 5000);
     }
     pthread_mutex_unlock(&状态->锁);
     释放缓冲(&响应);
@@ -1148,10 +1157,14 @@ static void 刷新权限状态(感知状态 *状态)
         if (文档) {
             yyjson_val *根 = yyjson_doc_get_root(文档);
             yyjson_val *设备 = yyjson_obj_get(根, "device");
-            yyjson_val *输入 = yyjson_obj_get(根, "input");
             if (yyjson_is_obj(设备)) {
                 yyjson_val *无障碍 = yyjson_obj_get(设备, "accessibility");
                 yyjson_val *通知 = yyjson_obj_get(设备, "notifications");
+                /* raw_input 表示 App 侧 root getevent 流是否真的在采集，
+                 * 不是 ADB 后端是否可用。曾经把 input.available 当成它，
+                 * 结果 ADB 后端一就绪就跳过 dumpsys 拉取，没有 root 的
+                 * 设备反而永远收不到触摸。 */
+                yyjson_val *原始 = yyjson_obj_get(设备, "raw_input");
                 pthread_mutex_lock(&状态->锁);
                 if (yyjson_is_bool(无障碍)) {
                     状态->无障碍可用 = yyjson_get_bool(无障碍);
@@ -1159,15 +1172,10 @@ static void 刷新权限状态(感知状态 *状态)
                 if (yyjson_is_bool(通知)) {
                     状态->通知可用 = yyjson_get_bool(通知);
                 }
-                pthread_mutex_unlock(&状态->锁);
-            }
-            if (yyjson_is_obj(输入)) {
-                yyjson_val *可用 = yyjson_obj_get(输入, "available");
-                if (yyjson_is_bool(可用)) {
-                    pthread_mutex_lock(&状态->锁);
-                    状态->原始输入可用 = yyjson_get_bool(可用);
-                    pthread_mutex_unlock(&状态->锁);
+                if (yyjson_is_bool(原始)) {
+                    状态->原始输入可用 = yyjson_get_bool(原始);
                 }
+                pthread_mutex_unlock(&状态->锁);
             }
             yyjson_doc_free(文档);
         }
@@ -1498,6 +1506,8 @@ static bool 有新匹配事件锁定(感知状态 *状态, uint64_t 游标,
     return false;
 }
 
+static bool 连续事件类型(const char *类型);
+
 static int 设备活动工具(void *用户, const char *参数JSON,
                         ag_tool_output *输出, const ag_tool_exec *执行,
                         ag_error *错误)
@@ -1602,9 +1612,23 @@ static int 设备活动工具(void *用户, const char *参数JSON,
                 起始++;
             }
         } else {
-            起始 = 状态->事件数量 > (size_t)限制
-                       ? 状态->事件数量 - (size_t)限制
-                       : 0;
+            /* 从最新往回选满 limit 条匹配事件，再从最旧的一条正向输出。
+             * 不能直接取最后 limit 条原始事件：连续传感器/声音会占满
+             * 预算，触摸/按键被挤出窗口。 */
+            起始 = 状态->事件数量;
+            size_t 选中 = 0;
+            for (size_t 索引 = 状态->事件数量;
+                 索引 > 0 && 选中 < (size_t)限制; 索引--) {
+                感知事件 *事件 = &状态->事件[索引 - 1];
+                if (!类型匹配(事件, 类型数组)) {
+                    continue;
+                }
+                if (!类型数组 && 连续事件类型(事件->类型)) {
+                    continue;
+                }
+                起始 = 索引 - 1;
+                选中++;
+            }
         }
         size_t 已输出 = 0;
         uint64_t 最新输出 = 游标;
@@ -1615,6 +1639,12 @@ static int 设备活动工具(void *用户, const char *参数JSON,
                 continue;
             }
             if (!类型匹配(事件, 类型数组)) {
+                continue;
+            }
+            /* 没有显式 kinds 时默认不展开连续传感器/声音事件：它们每秒
+             * 产生一条，会把 100 条默认预算占满，触摸/按键反而看不到。
+             * 需要它们时显式传 kinds，例如 ["sensor","sound"]。 */
+            if (!类型数组 && 连续事件类型(事件->类型)) {
                 continue;
             }
             if (结果.长度 >= 感知工具字节上限) {
@@ -1740,18 +1770,27 @@ static int 设备活动工具(void *用户, const char *参数JSON,
 /* 动态提示                                                                   */
 /* ------------------------------------------------------------------------- */
 
+static bool 连续事件类型(const char *类型)
+{
+    return 类型 && (strcmp(类型, "sound") == 0 ||
+                   strcmp(类型, "motion") == 0 ||
+                   strcmp(类型, "sensor") == 0 ||
+                   strcmp(类型, "input") == 0);
+}
+
 static bool 提示类型(const char *类型)
 {
     if (!类型) {
         return false;
     }
+    /* 连续传感器/声音事件在状态行里已经有摘要；把它们塞进事件列表会
+     * 按秒刷屏，占满提示预算并把真正的人类触摸挤掉。 */
     return strcmp(类型, "touch") == 0 || strcmp(类型, "key") == 0 ||
            strcmp(类型, "type") == 0 || strcmp(类型, "scroll") == 0 ||
-           strcmp(类型, "window") == 0 || strcmp(类型, "notification") == 0 ||
+           strcmp(类型, "window") == 0 ||
+           strcmp(类型, "notification") == 0 ||
            strcmp(类型, "screen") == 0 || strcmp(类型, "mouse") == 0 ||
-           strcmp(类型, "visual") == 0 || strcmp(类型, "sound") == 0 ||
-           strcmp(类型, "motion") == 0 || strcmp(类型, "sensor") == 0 ||
-           strcmp(类型, "input") == 0;
+           strcmp(类型, "visual") == 0;
 }
 
 static void 追加提示行(ag_buf *输出, 感知状态 *状态, size_t 索引,
@@ -1955,9 +1994,9 @@ static char *感知提示提供(void *用户, ag_error *错误)
         }
         缓冲追加字符串(
             &输出,
-            "Older activity is forgotten after a few requests to keep the "
-            "prompt small. Use device_activity with after_seq to recall the "
-            "full recent log, or set its wait_ms parameter to wait for the "
+            "The live prompt keeps user activity from the last 10 minutes; "
+            "older events stay in the activity log. Use device_activity "
+            "with after_seq to recall them, or wait_ms to wait for the "
             "next user action.\n");
         if (输出.长度 > 上限) {
             输出.长度 = 上限;

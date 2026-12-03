@@ -2,6 +2,7 @@ package dev.androidagent;
 
 import android.Manifest;
 import android.app.ActivityManager;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
@@ -54,10 +55,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
-import java.util.Date;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -112,6 +111,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     private String[] 感知类别键;
     private boolean 待启用听觉;
     private boolean 待启用系统听觉;
+    private String 待启用感知类别;
     private boolean 待启用摄像头;
     private boolean 待启用运动;
     private boolean 待启用环境;
@@ -250,19 +250,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         return 对象;
     }
 
-    private synchronized void 记录诊断(String 文本) {
-        try {
-            File 文件 = new File(getFilesDir(), "device_diagnostics.log");
-            if (文件.length() > 256 * 1024) {
-                文件.delete();
-            }
-            String 行 = new SimpleDateFormat("MM-dd HH:mm:ss.SSS",
-                    Locale.US).format(new Date()) + " " + 文本 + "\n";
-            try (FileOutputStream 输出 = new FileOutputStream(文件, true)) {
-                输出.write(行.getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (Throwable ignored) {
-        }
+    private void 记录诊断(String 文本) {
+        RunLog.append("device", 文本);
     }
 
     private 工具结果 调用设备工具(String 工具, JSONObject 参数) {
@@ -354,7 +343,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
 
     /** 设备控制总开关。只有后端真正可用时才保持开启；失败立即关回去。 */
     private void 设置设备控制开关(boolean 开) {
-        if (更新设备控制开关) {
+        if (更新设备控制开关 || 设备开关操作中) {
             return;
         }
         设备开关操作中 = true;
@@ -440,14 +429,16 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
         更新设备控制开关 = true;
         设备控制开关.setEnabled(false);
-        设备控制开关.setChecked(true);
+        /* 只有后端验证成功才让开关保持开启；连接期间显示“正在连接”，
+         * 不再把开关画成灰色开启状态。 */
+        设备控制开关.setChecked(false);
         更新设备控制开关 = false;
-        /* 激活期间允许自动开启无线调试/Nsd 发现；失败会在完成时改回 false。 */
         AgentRuntimeHost.setDeviceEnabled(this, true);
         if (ADB状态文本 != null) {
-            ADB状态文本.setText("设备控制：正在启用 "
+            ADB状态文本.setText("设备控制：正在连接 "
                     + 设备模式名称() + "…");
         }
+        Toast.makeText(this, "正在连接设备控制…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             激活结果 结果 = 激活设备模式(模式);
             if (结果.错误 != null) {
@@ -468,7 +459,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 if (结果.错误 == null) {
                     Toast.makeText(this, "设备控制已启用：" + 设备模式名称(),
                             Toast.LENGTH_LONG).show();
-                } else if (结果.需要配对) {
+                } else if (AgentRuntimeHost.是无线模式(模式)) {
+                    /* 无线没连上，不管是未配对、端口变了还是系统无线调试
+                     * 没开，都必须把用户带到系统页面。 */
                     自动进入无线配对();
                 } else {
                     Toast.makeText(this,
@@ -505,30 +498,6 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 return new 激活结果(提示 != null ? 提示 : "无线调试尚未配对",
                         true);
             }
-            工具结果 发现 = 调用设备工具("device_adb_config",
-                    参数对象("action", "discover"));
-            if (发现.数据 == null) {
-                /* 发现失败可能是无线调试没开，也可能是配对刚被删除。
-                 * 重新读一次状态，只有确认未配对才进入配对页。 */
-                工具结果 复查 = 调用设备工具("device_adb_status",
-                        new JSONObject());
-                if (复查.数据 != null) {
-                    ADB状态缓存 = 复查.数据;
-                }
-                boolean 未配对 = 复查.数据 == null ||
-                        !复查.数据.optBoolean("paired", false);
-                记录诊断("discover error=" +
-                        (发现.错误 == null ? "(empty)" : 发现.错误));
-                if (!未配对 && 应用系统发现端点()) {
-                    /* 原生 mDNS 失败但 NsdManager 已给出端点，继续连接。 */
-                } else {
-                    String 原因 = 发现.错误 == null
-                            ? "已配对但未发现连接端口，请确认系统无线调试已打开"
-                            : 发现.错误;
-                    return new 激活结果(原因,
-                            未配对 || 配对相关错误(原因));
-                }
-            }
             工具结果 配置 = 调用设备工具("device_adb_config",
                     参数对象("auth", "wireless"));
             if (配置.数据 == null) {
@@ -552,12 +521,6 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         if (后端.数据 == null && AgentRuntimeHost.DEVICE_WIRELESS.equals(模式)) {
             记录诊断("backend error=" +
                     (后端.错误 == null ? "(empty)" : 后端.错误));
-            /* 保存的端口可能已过期（无线调试重开后端口会变）；再用系统
-             * NsdManager 拿一次当前端点并重试，仍然是无线模式，不回退 5555。 */
-            if (应用系统发现端点()) {
-                后端 = 调用设备工具("device_backend",
-                        参数对象("mode", 后端模式));
-            }
         }
         if (后端.数据 == null) {
             String 原因 = 后端.错误 == null
@@ -568,25 +531,6 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     }
 
     /** 用系统 NsdManager 解析当前无线调试端点，写入插件并刷新缓存。 */
-    private boolean 应用系统发现端点() {
-        AgentRuntimeHost.无线端点 端点 =
-                AgentRuntimeHost.同步发现无线端点(7000);
-        if (端点 == null) {
-            记录诊断("nsd endpoint timeout");
-            return false;
-        }
-        工具结果 设置 = 调用设备工具("device_adb_config",
-                参数对象("action", "set_port", "host", 端点.主机,
-                        "port", 端点.端口));
-        记录诊断("nsd endpoint=" + 端点.主机 + ":" + 端点.端口 +
-                " saved=" + (设置.数据 != null));
-        if (设置.数据 == null) {
-            return false;
-        }
-        ADB状态缓存 = 设置.数据;
-        return true;
-    }
-
     private boolean 缓存已配对() {
         return ADB状态缓存 != null &&
                 ADB状态缓存.optBoolean("paired", false);
@@ -1007,6 +951,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                                 ? "已启用" : "未启用");
                 ADB状态文本.setText(文本);
                 刷新设备摘要();
+                同步设备控制开关();
             });
         }, "adb-status").start();
     }
@@ -1096,48 +1041,86 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             Toast.makeText(this,
                     "已打开无线调试页面；可下拉通知栏或回到这里输入配对码",
                     Toast.LENGTH_LONG).show();
-            打开无线调试设置(false);
-            return;
+        } else {
+            Toast.makeText(this,
+                    "通知不可用；从系统设置返回后在这张配对卡片输入配对码",
+                    Toast.LENGTH_LONG).show();
+            if (Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(
+                            Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.POST_NOTIFICATIONS}, 4108);
+            }
         }
-        /* 通知权限/渠道不可用时不能直接跳走，否则配对卡片被系统设置
-         * 盖住，用户既看不到通知也看不到输入框。 */
-        Toast.makeText(this,
-                "通知不可用；配对卡片已打开，请点“打开系统设置”查看配对码",
-                Toast.LENGTH_LONG).show();
-        if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                        PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{
-                    Manifest.permission.POST_NOTIFICATIONS}, 4108);
-        }
+        /* 无线没连上就必须打开系统无线调试页，让用户开开关或配对。 */
+        打开无线调试设置(false);
     }
 
-    private void 导出诊断日志() {
-        Toast.makeText(this, "正在导出诊断日志…", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            File 文件 = DiagnosticsExport.export(this);
-            runOnUiThread(() -> {
-                if (文件 == null) {
-                    Toast.makeText(this, "导出失败，请检查应用存储权限",
-                            Toast.LENGTH_LONG).show();
-                    return;
+    private void 导出日志() {
+        List<File> 日志 = RunLog.list(this);
+        if (日志.isEmpty()) {
+            Toast.makeText(this, "还没有运行日志", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] 名称 = new String[日志.size()];
+        boolean[] 选中 = new boolean[日志.size()];
+        for (int 索引 = 0; 索引 < 日志.size(); 索引++) {
+            名称[索引] = RunLog.describe(日志.get(索引));
+        }
+        androidx.appcompat.app.AlertDialog 对话框 =
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("选择要导出的运行日志")
+                        .setMultiChoiceItems(名称, 选中,
+                                (dialog, which, checked) ->
+                                        选中[which] = checked)
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("导出", null)
+                        .create();
+        对话框.setOnShowListener(忽略 -> 对话框.getButton(
+                androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    ArrayList<File> 选择 = new ArrayList<>();
+                    for (int 索引 = 0; 索引 < 日志.size(); 索引++) {
+                        if (选中[索引]) {
+                            选择.add(日志.get(索引));
+                        }
+                    }
+                    if (选择.isEmpty()) {
+                        Toast.makeText(this, "至少选择一份日志",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    对话框.dismiss();
+                    分享日志(选择);
+                }));
+        对话框.show();
+    }
+
+    private void 分享日志(List<File> 日志) {
+        ArrayList<Uri> 地址 = new ArrayList<>();
+        ClipData 剪贴 = null;
+        try {
+            for (File 文件 : 日志) {
+                Uri uri = androidx.core.content.FileProvider.getUriForFile(
+                        this, getPackageName() + ".files", 文件);
+                地址.add(uri);
+                if (剪贴 == null) {
+                    剪贴 = ClipData.newRawUri("AndroidAgent log", uri);
+                } else {
+                    剪贴.addItem(new ClipData.Item(uri));
                 }
-                String 路径 = 文件.getAbsolutePath();
-                try {
-                    android.net.Uri uri =
-                            androidx.core.content.FileProvider.getUriForFile(
-                                    this, getPackageName() + ".files", 文件);
-                    Intent 发送 = new Intent(Intent.ACTION_SEND);
-                    发送.setType("text/plain");
-                    发送.putExtra(Intent.EXTRA_STREAM, uri);
-                    发送.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivity(Intent.createChooser(发送, "发送诊断日志"));
-                } catch (Throwable 错误) {
-                    Toast.makeText(this, "日志已保存：" + 路径,
-                            Toast.LENGTH_LONG).show();
-                }
-            });
-        }, "export-diagnostics").start();
+            }
+            Intent 发送 = new Intent(Intent.ACTION_SEND_MULTIPLE);
+            发送.setType("text/plain");
+            发送.putParcelableArrayListExtra(Intent.EXTRA_STREAM, 地址);
+            发送.setClipData(剪贴);
+            发送.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(发送, "发送运行日志"));
+        } catch (Throwable 错误) {
+            Toast.makeText(this, "导出失败：" + 错误.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private void 打开无线调试设置(boolean 显示配对卡) {
@@ -1428,15 +1411,6 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         return false;
     }
 
-    /* 精确输入只用于判断触摸/按键/鼠标子开关，不再作为总开关条件。 */
-    private static boolean 设备感知就绪(JSONObject 数据) {
-        if (数据 == null) {
-            return false;
-        }
-        JSONObject 输入 = 数据.optJSONObject("input");
-        return 输入 != null && 输入.optBoolean("available", false);
-    }
-
     private void 应用感知开关状态() {
         if (感知总开关 == null) {
             return;
@@ -1446,10 +1420,10 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         boolean 应开 = AgentRuntimeHost.senseEnabled(this);
         感知总开关.setEnabled(true);
         if (查看感知按钮 != null) {
-            查看感知按钮.setEnabled(应开);
+            查看感知按钮.setEnabled(应开 && 感知插件已启用);
         }
         if (感知类别开关 != null) {
-            更新感知类别可用(应开);
+            更新感知类别可用(应开 && 感知插件已启用);
         }
         if (!应开) {
             AudioSense.停止();
@@ -1478,30 +1452,119 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         JSONObject 数据 = 最近权限数据;
         JSONObject 设备 = 数据 == null ? null
                 : 数据.optJSONObject("device");
-        boolean 原始输入 = 设备 != null &&
-                设备.optBoolean("raw_input", false);
-        boolean 精确输入 = 设备感知就绪(数据) || 原始输入;
+        JSONObject 输入 = 数据 == null ? null
+                : 数据.optJSONObject("input");
+        boolean 输入可用 = 输入 != null &&
+                输入.optBoolean("available", false);
         boolean 无障碍 = 设备 != null &&
                 设备.optBoolean("accessibility", false);
         boolean 通知 = 设备 != null &&
                 (设备.optBoolean("notifications", false) ||
                  设备.optBoolean("notification_granted", false));
+        boolean 自动开启 = false;
         for (int 索引 = 0; 索引 < 感知类别开关.length &&
                 索引 < 感知类别键.length; 索引++) {
-            String 键 = 感知类别键[索引];
-            boolean 依赖 = true;
+            String 键 = 感知类别键[索引];            boolean 依赖 = true;
             if ("touch".equals(键) || "key".equals(键) ||
                     "mouse".equals(键)) {
-                依赖 = 精确输入;
-            } else if ("text".equals(键) || "interface".equals(键) ||
-                    "visual".equals(键)) {
+                /* 触摸/按键/鼠标由 tools.device 的 getevent 流提供。 */
+                依赖 = 输入可用;
+            } else if ("text".equals(键) || "interface".equals(键)) {
+                /* 被动文本/窗口事件来自无障碍事件，不是 ADB。 */
                 依赖 = 无障碍;
+            } else if ("visual".equals(键)) {
+                /* 视觉检测是 ADB screencap 哈希，不依赖无障碍。 */
+                依赖 = 输入可用;
             } else if ("notification".equals(键)) {
                 依赖 = 通知;
             }
             MaterialSwitch 开关 = 感知类别开关[索引];
-            /* 已打开的类别即使依赖暂时失效也允许关闭，避免卡死。 */
-            开关.setEnabled(主开 && (依赖 || 开关.isChecked()));
+            if (!主开) {
+                设置类别开关值(键, false);
+                开关.setEnabled(false);
+            } else {
+                boolean 未知 = 数据 == null;
+                /* 依赖不满足时保持可点击：点击后提示缺什么并直接打开对应
+                 * 系统设置，而不是给一个没有任何反应的灰色开关。 */
+                if (!未知 && !依赖) {
+                    设置类别开关值(键, false);
+                } else if (依赖 && 键.equals(待启用感知类别)) {
+                    /* 用户为了开启这个类别去过系统设置，返回时权限已授予：
+                     * 直接替他打开，不用再点一次。 */
+                    AgentRuntimeHost.setSenseCategory(this, 键, true);
+                    设置类别开关值(键, true);
+                    待启用感知类别 = null;
+                    自动开启 = true;
+                } else {
+                    boolean 默认开 = !("visual".equals(键) ||
+                            "audio".equals(键) ||
+                            "audio_system".equals(键) ||
+                            "camera".equals(键) ||
+                            "motion".equals(键) ||
+                            "environment".equals(键));
+                    设置类别开关值(键, AgentRuntimeHost.senseCategory(
+                            this, 键, 默认开));
+                }
+                开关.setEnabled(true);
+            }
+        }
+        if (自动开启) {
+            应用感知类别();
+        }
+    }
+
+    /* 返回缺失的依赖名，null 表示可用。只在设置页的开关点击时使用；
+     * 真实采集仍由 DeviceSense/AgentRuntimeHost 的权限状态决定。 */
+    private String 感知依赖缺失(String 键) {
+        JSONObject 数据 = 最近权限数据;
+        if (数据 == null) {
+            return null;
+        }
+        JSONObject 设备 = 数据 == null ? null
+                : 数据.optJSONObject("device");
+        JSONObject 输入 = 数据 == null ? null
+                : 数据.optJSONObject("input");
+        boolean 输入可用 = 输入 != null &&
+                输入.optBoolean("available", false);
+        boolean 无障碍 = 设备 != null &&
+                设备.optBoolean("accessibility", false);
+        boolean 通知 = 设备 != null &&
+                (设备.optBoolean("notifications", false) ||
+                 设备.optBoolean("notification_granted", false));
+        if ("touch".equals(键) || "key".equals(键) || "mouse".equals(键) ||
+                "visual".equals(键)) {
+            return 输入可用 ? null : "device";
+        }
+        if ("text".equals(键) || "interface".equals(键)) {
+            return 无障碍 ? null : "accessibility";
+        }
+        if ("notification".equals(键)) {
+            return 通知 ? null : "notifications";
+        }
+        return null;
+    }
+
+    private void 打开感知依赖设置(String 依赖) {
+        if ("accessibility".equals(依赖)) {
+            Toast.makeText(this,
+                    "输入法文本和界面窗口事件来自无障碍服务；请在系统设置里开启 AndroidAgent 设备感知，返回后再打开开关",
+                    Toast.LENGTH_LONG).show();
+            打开无障碍设置();
+        } else if ("notifications".equals(依赖)) {
+            Toast.makeText(this,
+                    "通知感知需要通知使用权；请在系统设置里允许 AndroidAgent 读取通知，返回后再打开开关",
+                    Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(
+                        Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            } catch (Throwable 错误) {
+                Toast.makeText(this, "无法打开通知使用权设置",
+                        Toast.LENGTH_LONG).show();
+            }
+        } else {
+            Toast.makeText(this,
+                    "这个类别需要先打开设备控制（ADB 或 Root）",
+                    Toast.LENGTH_LONG).show();
         }
     }
 
@@ -1530,7 +1593,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                         this, "motion", false),
                 "capture_environment", AgentRuntimeHost.senseCategory(
                         this, "environment", false));
-        DeviceSense.handle("sense_control", 请求);
+        new Thread(() -> DeviceSense.handle("sense_control", 请求),
+                "sense-config").start();
     }
 
     private void 设置感知总开关(boolean 开) {
@@ -1543,23 +1607,21 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         更新感知总开关 = true;
         感知总开关.setChecked(开);
         更新感知总开关 = false;
-        if (!开) {
-            DeviceSense.handle("sense_control", 参数对象("action", "stop"));
-            AudioSense.停止();
-            PlaybackAudioSense.停止();
-        } else {
-            JSONObject 数据 = 最近权限数据;
-            if (数据 != null && !设备感知就绪(数据)) {
-                Toast.makeText(this,
-                        "设备感知已开启；ADB 精确输入未连接，触摸/按键事件可能不可用",
-                        Toast.LENGTH_LONG).show();
+        final boolean 开关 = 开;
+        new Thread(() -> {
+            if (!开关) {
+                DeviceSense.handle("sense_control",
+                        参数对象("action", "stop"));
+                AudioSense.停止();
+                PlaybackAudioSense.停止();
+            } else {
+                应用感知类别();
+                if (AgentRuntimeHost.senseCategory(this, "audio", false)) {
+                    AudioSense.启动(this);
+                }
             }
-            应用感知类别();
-            if (AgentRuntimeHost.senseCategory(this, "audio", false)) {
-                AudioSense.启动(this);
-            }
-        }
-        刷新权限摘要();
+            runOnUiThread(this::刷新权限摘要);
+        }, "sense-master").start();
     }
 
     private String 格式化感知状态(JSONObject 数据) {
@@ -1588,6 +1650,27 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             if (!输入后端.isEmpty()) {
                 文本.append("（").append(输入后端).append("）");
             }
+        }
+        boolean 原始输入 = 设备 != null &&
+                设备.optBoolean("raw_input", false);
+        boolean 无障碍 = 设备 != null &&
+                设备.optBoolean("accessibility", false);
+        boolean 通知授权 = 设备 != null &&
+                (设备.optBoolean("notifications", false) ||
+                 设备.optBoolean("notification_granted", false));
+        文本.append('\n').append("触摸/按键采集：")
+                .append(输入可用 ? "可用（ADB getevent）"
+                                : "不可用（需要 ADB/root）");
+        文本.append('\n').append("文本/界面事件采集：")
+                .append(无障碍 ? "可用（无障碍）"
+                                : "不可用（需要无障碍服务）");
+        文本.append('\n').append("通知事件采集：")
+                .append(通知授权 ? "可用（通知使用权）"
+                                : "不可用（需要通知使用权）");
+        if (原始输入 || 无障碍) {
+            文本.append('\n').append("可选增强：")
+                    .append(原始输入 ? "root getevent " : "")
+                    .append(无障碍 ? "无障碍" : "");
         }
         int 传感器数 = 数据.optInt("sensor_count", 0);
         boolean 传感器类别开 = AgentRuntimeHost.senseCategory(
@@ -2111,10 +2194,10 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                         ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView 感知条件 = new TextView(this);
         感知条件.setText("总开关只启停采集，不改变 device.sense 插件生命周期。"
-                + "子开关各自判断依赖：触摸/按键/鼠标需要精确输入或 root "
-                + "getevent，文本/界面需要无障碍，通知需要通知使用权；"
-                + "运动/环境传感器、摄像头和声音不依赖这些条件。"
-                + "权限申请统一由 device.access 插件处理。");
+                + "触摸/按键/鼠标走 ADB getevent，屏幕/视觉走 ADB 截图哈希；"
+                + "输入法文本/界面窗口需要无障碍，通知需要通知使用权；"
+                + "传感器/摄像头/声音不依赖这些。"
+                + "依赖未满足的类别仍可点击，会直接打开对应系统设置。");
         感知条件.setTextColor(onVariant);
         感知条件.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         感知条件.setLineSpacing(0, 1.2f);
@@ -2150,6 +2233,13 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             final String 键 = 类别键[索引];
             类别开关.setOnCheckedChangeListener((button, checked) -> {
                 if (更新感知类别) {
+                    return;
+                }
+                String 依赖 = 感知依赖缺失(键);
+                if (checked && 依赖 != null) {
+                    设置类别开关值(键, false);
+                    待启用感知类别 = 键;
+                    打开感知依赖设置(依赖);
                     return;
                 }
                 if ("audio_system".equals(键)) {
@@ -2339,9 +2429,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         ADB状态文本.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         ADB状态文本.setPadding(dp(4), dp(6), dp(4), dp(4));
         deviceSection.addView(ADB状态文本);
-        MaterialButton 导出诊断按钮 = tonal("导出诊断日志", surfaceHigh,
+        MaterialButton 导出诊断按钮 = tonal("导出运行日志", surfaceHigh,
                 onSurface);
-        导出诊断按钮.setOnClickListener(v -> 导出诊断日志());
+        导出诊断按钮.setOnClickListener(v -> 导出日志());
         deviceSection.addView(导出诊断按钮,
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,

@@ -54,8 +54,8 @@ android {
         /* 新宿主用 posix_spawn 启动插件 runner，bionic 从 API 28 提供。 */
         minSdk = 28
         targetSdk = 35
-        versionCode = 76
-        versionName = '0.7.9'
+        versionCode = 77
+        versionName = '0.7.10'
 
         ndk {
             abiFilters(*目标ABI)

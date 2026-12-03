@@ -42,22 +42,6 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private static ContentObserver 无线调试观察者;
     private static AdbNsdDiscovery nsd发现;
     private static volatile long 上次无线刷新;
-    /* 系统 NsdManager 最近解析到的无线调试端点；原生 mDNS 在部分 ROM
-     * 上会超时，但 NsdManager 仍可用。 */
-    private static volatile String 最近无线主机 = "";
-    private static volatile int 最近无线端口;
-    private static volatile long 最近无线端口时间;
-
-    /** NsdManager 解析出的无线调试连接端点。 */
-    public static final class 无线端点 {
-        public final String 主机;
-        public final int 端口;
-
-        无线端点(String 主机, int 端口) {
-            this.主机 = 主机;
-            this.端口 = 端口;
-        }
-    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final StringBuilder 最近回复 = new StringBuilder();
@@ -117,6 +101,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 KEY_AUTO_APPROVE, false);
         准备界面助手(context);
         AgentBridge.setContext(context);
+        RunLog.ensureStarted(context);
+        AgentBridge.nativeSetRunLogPath(RunLog.currentPath());
         DeviceSense.ensureStarted(context);
         AgentBridge.copyPluginManifest(
                 context.getFilesDir().getAbsolutePath());
@@ -346,13 +332,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
             nsd发现 = new AdbNsdDiscovery(context);
         }
         Context 应用 = context.getApplicationContext();
-        nsd发现.开始(应用, (主机, 端口) -> {
-            final String 端点主机 = 主机 == null || 主机.isEmpty()
-                    ? "127.0.0.1" : 主机;
-            final int 端点端口 = 端口;
-            最近无线主机 = 端点主机;
-            最近无线端口 = 端点端口;
-            最近无线端口时间 = System.currentTimeMillis();
+        nsd发现.开始(应用, 端口 -> {
             new Thread(() -> {
                 if (!AgentBridge.nativeInitialized() ||
                         !deviceEnabled(应用) ||
@@ -361,8 +341,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 }
                 String 设置 = AgentBridge.nativeDeviceTool(
                         "device_adb_config",
-                        "{\"action\":\"set_port\",\"host\":\"" +
-                                端点主机 + "\",\"port\":" + 端点端口 + "}");
+                        "{\"action\":\"set_port\",\"host\":\"127.0.0.1\"," +
+                                "\"port\":" + 端口 + "}");
                 if (设置 == null || !设置.contains("\"status\":0")) {
                     Log.w("AgentRuntimeHost",
                             "nsd set_port failed: " + 设置);
@@ -370,8 +350,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 }
                 String 切换 = AgentBridge.nativeDeviceTool(
                         "device_backend", "{\"mode\":\"adb\"}");
-                Log.i("AgentRuntimeHost", "nsd endpoint " + 端点主机 +
-                        ":" + 端点端口 + " apply=" + 切换);
+                Log.i("AgentRuntimeHost", "nsd port " + 端口 +
+                        " apply=" + 切换);
             }, "adb-nsd-port").start();
         });
     }
@@ -385,39 +365,6 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
             return;
         }
         启动Nsd发现(context);
-    }
-
-    /**
-     * 同步等待 NsdManager 解析无线调试端点。原生 mDNS 在部分 ROM 上会
-     * 超时，但系统 NsdManager 通常仍能拿到端口；调用方在后台线程使用。
-     */
-    public static 无线端点 同步发现无线端点(int 超时毫秒) {
-        Context context = INSTANCE.appContext;
-        if (context == null || Build.VERSION.SDK_INT < 30 ||
-                !是无线模式(deviceMode(context)) ||
-                !无线调试开启(context)) {
-            return null;
-        }
-        long 现在 = System.currentTimeMillis();
-        if (最近无线端口 > 0 && 现在 - 最近无线端口时间 < 15000) {
-            return new 无线端点(最近无线主机, 最近无线端口);
-        }
-        启动Nsd发现(context);
-        long 截止 = 现在 + Math.max(1000, Math.min(超时毫秒, 15000));
-        while (System.currentTimeMillis() < 截止) {
-            int 端口 = 最近无线端口;
-            if (端口 > 0 &&
-                    System.currentTimeMillis() - 最近无线端口时间 < 15000) {
-                return new 无线端点(最近无线主机, 端口);
-            }
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException 中断) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        return null;
     }
 
     public static SharedPreferences preferences(Context context) {

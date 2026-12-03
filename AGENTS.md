@@ -7,6 +7,7 @@
 ## 开发阶段约定
 
 - 当前软件处于开发阶段，**不考虑向后兼容**：可以直接删除或重命名旧配置项、旧插件接口、旧数据格式和旧安装数据；优先正确性、简单性和性能，不为旧版本保留兼容层。
+- **不要为了兼容而兼容**：新代码保持单一路径，不保留双分支或旧格式兜底；确实需要兼容旧数据时，必须写成一次性迁移（读取旧格式 → 转换 → 删除旧数据），迁移完成后删除迁移代码。
 
 ## 核心原则
 
@@ -19,7 +20,7 @@
 - **注册即 effect**：插件通过传入的 `ag_context` 注册资源；Agent 域的 `添加上下文工具/提供者/会话/...` 由 `agent.domain` 插件的域注册表实现，跨插件能力由插件接口表（`添加上下文接口` / `调用插件接口`）提供，UI slot 由 UI host 直接持有。内核不再有通用能力表，也不再有独立 service 注册表；不要绕过上下文直接改宿主全局表；资源卸载必须可回收。
 - **模块化**：`通用插件宿主` / `core` / `plugins` / `ui` / `platform` / `app` 的依赖方向由 CMake 目标固定。
 - **可移植**：`通用插件宿主/源码/`、`core/`、插件模块、CLI 必须能在普通 Linux 编译运行；Android 专有代码只在 `platform/android/` 或 `__ANDROID__` 适配文件。
-- **设备控制 ADB/root**：`tools.device` 不再提供无障碍控制后端；`auto` 在 Android 上也走 ADB/root，App 无障碍服务只保留给 `device.sense`/`device.access`。现有设备工具统一用 `display` 选择物理屏（0/省略）或虚拟屏（`device_virtual open` 返回的 id）；`device_virtual` 只负责 open/state/return/close。
+- **设备控制 ADB/root**：`tools.device` 不再提供无障碍控制后端；`auto` 在 Android 上也走 ADB/root，App 无障碍服务只作为 `device.sense` 的可选增强，不是采集前置条件。现有设备工具统一用 `display` 选择物理屏（0/省略）或虚拟屏（`device_virtual open` 返回的 id）；`device_virtual` 只负责 open/state/return/close。
 - **性能优先**：C23；热点允许 NEON/SSE2 汇编；避免无意义拷贝/每帧分配；Release `-O3 -flto`。
 - **工具自包含**：JDK、Gradle、NDK、CMake、Ninja、SDK、模拟器、AVD、debug keystore 都在 `.toolchains/`；不要把新工具装到系统目录。
 - **命名**：项目自有函数、结构体字段、参数、局部变量、静态函数一律中文；项目自有文件名、目录名和内部结构体名也用中文；只有 `main`、`SDL_main`、`ag_plugin_descriptor`、`ag_plugin_v2` 等公共 ABI 类型名、`agent/...` 公共头文件命名空间、`CMakeLists.txt`/`README.md` 等构建/文档约定名、第三方 API 和外部协议标识（工具名/事件名/JSON 字段）保留 ASCII。

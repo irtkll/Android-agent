@@ -16,7 +16,7 @@ import java.net.InetAddress;
  */
 public final class AdbNsdDiscovery {
     public interface 回调 {
-        void 发现(String 主机, int 端口);
+        void 发现(int 端口);
     }
 
     private static final String 服务类型 = "_adb-tls-connect._tcp";
@@ -91,11 +91,10 @@ public final class AdbNsdDiscovery {
                             if (端口 <= 0 || 端口 > 65535 || 地址 == null) {
                                 return;
                             }
-                            String 解析主机 = 地址.getHostAddress();
-                            if (解析主机 == null || 解析主机.isEmpty()) {
-                                解析主机 = "127.0.0.1";
+                            String 主机 = 地址.getHostAddress();
+                            if (主机 == null || 主机.isEmpty()) {
+                                主机 = "127.0.0.1";
                             }
-                            final String 主机 = 解析主机;
                             已找到 = true;
                             Log.i("AdbNsdDiscovery", "found " +
                                     主机 + ":" + 端口);
@@ -103,7 +102,7 @@ public final class AdbNsdDiscovery {
                             停止();
                             主线程.post(() -> {
                                 if (目标 != null) {
-                                    目标.发现(主机, 端口);
+                                    目标.发现(端口);
                                 }
                             });
                         }

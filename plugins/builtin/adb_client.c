@@ -57,7 +57,7 @@ static bool 请求已取消(void)
 #define ADB_MAX_MESSAGE (16u * 1024u * 1024u)
 #define ADB_KEY_BYTES 256
 
-#define ADB_网络超时毫秒 30000
+#define ADB_网络超时毫秒 5000
 
 typedef struct adb消息 {
     uint32_t 命令;
@@ -313,8 +313,10 @@ static int 握手(adb传输 *传输, adb密钥 *密钥, bool 发送连接请求,
     }
     bool 已签名 = false;
     bool 已发公钥 = false;
-    for (int 轮 = 0; 轮 < 12; 轮++) {
-        int64_t 截止 = 当前毫秒() + (已发公钥 ? 60000 : 15000);
+    for (int 轮 = 0; 轮 < 8; 轮++) {
+        /* 未授权时不要等满 60 秒：工具调用会一直占住宿主，设置页和感知
+         * 轮询全部排队。公钥发完只给 15 秒等用户确认/拒绝。 */
+        int64_t 截止 = 当前毫秒() + (已发公钥 ? 15000 : 5000);
         adb消息 消息;
         if (!读消息(传输, 截止, &消息, 错误)) {
             return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
@@ -388,7 +390,7 @@ static int 发起STLS(int 描述符, ag_error *错误)
         return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
     }
     adb消息 消息;
-    if (!读消息(&明文, 当前毫秒() + 15000, &消息, 错误)) {
+    if (!读消息(&明文, 当前毫秒() + 5000, &消息, 错误)) {
         return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
     }
     if (消息.命令 != ADB_CMD_STLS) {

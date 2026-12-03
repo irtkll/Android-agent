@@ -448,7 +448,7 @@ Android 原生 UI 的 17 个 `ui.android.*` 组件条目由宿主侧 `frontend.a
 | `ui.android.settings.provider` | Provider/模型/Key/上下文窗口分组 |
 | `ui.android.settings.plugins` | 插件管理分组 |
 | `ui.android.settings.workspace` | 工作区/环境分组 |
-| `ui.android.settings.device` | 设置页“设备感知”总开关和状态；总开关只启停采集，不改变 `device.sense` 插件生命周期。子类别各自判断依赖：触摸/按键/鼠标需要精确输入或 root getevent，文本/界面/视觉需要无障碍，通知需要通知使用权；传感器/摄像头/声音不依赖这些。权限管理插件 `device.access` 无 UI，只提供统一状态/请求接口 |
+| `ui.android.settings.device` | 设置页“设备感知”总开关和状态；总开关只启停采集，不改变 `device.sense` 插件生命周期。子类别依赖 ADB/root 的 `device.input`（触摸/按键/鼠标/文本/界面）；无障碍只是可选增强。通知需要通知使用权，传感器/摄像头/声音不依赖这些。权限管理插件 `device.access` 无 UI，只提供统一状态/请求接口 |
 
 约束：
 
@@ -767,7 +767,7 @@ Linux 二进制仍需 qemu-user 或桌面环境。
 
 ## tools.device（手机控制）
 
-> 设备控制只使用 ADB/root；无障碍服务只保留给 `device.sense` 的事件采集，不再作为设备控制后端。下文中提到“无障碍后端/无障碍 device_ui/无障碍输入”的旧描述仅作为历史实现参考，当前工具不会走这些路径。
+> 设备控制只使用 ADB/root；无障碍只是 `device.sense` 的可选增强，不是采集前置条件，也不再作为设备控制后端。
 
 `tools.device` 提供 computer-use 风格的手机操作：读取 UI 层级、坐标点击、
 滑动、按键、输入文本、启动应用和截屏。操作陌生 ROM 前，模型可先
@@ -779,7 +779,7 @@ Linux 二进制仍需 qemu-user 或桌面环境。
 | `adb` | 桌面宿主 / Android 无线 ADB | 设备控制的默认/唯一基础后端：纯 adb + 内嵌 UiAutomation 助手，多窗口 dump、`ACTION_SET_TEXT`、选区删除、多段/停留手势；助手不可用时回退 `uiautomator dump`/`input`。有 `adb` 可执行文件时走 adb；没有时走内置客户端，按 `adb_auth` 分为经典 TCP 和 Android 11 无线调试 TLS |
 | `su` | 已 root 的 Android | 纯 adb（root shell）：`su -c` 执行 `uiautomator`/`input`/`screencap`，不调用无障碍 |
 
-设备控制不再提供 `accessibility` 后端；App 的无障碍服务只保留给 `device.sense` 的事件采集和 `device.access` 状态展示，不参与设备操作。`auto` 在 Android 上也走 ADB/root。
+设备控制不再提供 `accessibility` 后端；无障碍只是 `device.sense` 的可选增强，不参与设备操作。`auto` 在 Android 上也走 ADB/root。
 
 所有屏幕操作工具都支持 `display` 参数：省略或 `0` 是物理屏，`device_virtual open` 返回的 id 是虚拟屏。`device_ui`、`device_screenshot`、`device_tap`、`device_long_press`、`device_swipe`、`device_scroll`、`device_type`、`device_key`、`device_open`、`device_tap_text`、`device_wait` 共用同一套参数，不再需要单独的虚拟屏操作工具。
 | `auto` | 默认 | Android 只接受 accessibility；服务被系统关闭时明确报错，不再静默切 adb；桌面用 adb |
@@ -948,17 +948,22 @@ ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
   - 通知监听服务：通知标题/正文（需要用户在“通知使用权”里授权
     `AndroidAgent 设备感知`）；
   - 屏幕亮灭、旋转和前台应用。
-- `tools.device` 的 `device.input` 接口用当前 ADB/root 后端读取
-  `dumpsys input` 的 `RecentQueue`（shell 即可，不需要 root），给出精确的
-  `MotionEvent` 坐标/动作和 `KeyEvent`；`device.sense` 在插件主线程调用它，
-  通过 `device.control` 的 `sense_inject` 注入 App 事件环。这是无 root/ADB
-  兜底路径。设备已有 root 时，App 侧 `DeviceSense` 还会启动
-  `su -c getevent -lt` 持续采集物理输入（触摸移动约 80ms、鼠标移动约
-  100ms 合并一次），避免 `RecentQueue` 只保留最近几十条；getevent 可用时
-  `device.sense` 跳过 `dumpsys input` 拉取，两条路径不会重复注入。
-  `root_input` 关闭时跳过这条路径；`capture_keys` 控制物理键。`device.input`
-  会忽略 `deviceId=-1` 的事件，这类事件来自 `adb shell input` / 设备工具
-  注入，不是用户物理输入。
+- `tools.device` 的 `device.input` 接口用当前 ADB/root 后端做被动输入：
+  - 无线/经典 ADB 下，`tools.device` 在后台用**独立 ADB transport** 持续
+    执行 `getevent -lt`，按 `ABS_MT_POSITION_X/Y`、`ABS_MT_TRACKING_ID`、
+    `BTN_TOUCH` 和 `SYN_REPORT` 生成 `down/move/up` 坐标事件；`adb shell`
+    在 `input` 组即可读 `/dev/input`，不需要 root。线程只做 socket I/O，
+    不调用插件接口；端口变化/后端关闭时停止并重建。
+  - 没有 getevent 线程时回退 `dumpsys input` 的 `RecentQueue`（仅部分
+    Android 版本带坐标细节；Android 11 的 OnePlus 只有事件摘要）。
+  - `device.sense` 在插件主线程调用 `device.input`，通过 `device.control`
+    的 `sense_inject` 注入 App 事件环。`available` 只表示 ADB/root 后端
+    可用，`streaming` 才表示 getevent 流在采集；只有 App 侧 root
+    `getevent` 的 `raw_input=true` 才会跳过 ADB 拉取，避免无 root 设备
+    因为后端可用而永远不采集。
+  - `root_input` 关闭时跳过这条路径；`capture_keys` 控制物理键。`device.input`
+    会忽略 `deviceId=-1` 的事件，这类事件来自 `adb shell input` / 设备工具
+    注入，不是用户物理输入。
 - 采用“物理输入源优先”的模型：`touch`/`key`/`mouse` 只来自
   `device.input` 的物理设备事件（`deviceId>0`，且 MotionEvent source 为
   TOUCHSCREEN/MOUSE/STYLUS，KeyEvent source 为 KEYBOARD/DPAD）；
@@ -972,18 +977,21 @@ ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
 - 工具 `device_activity`：返回最近事件、当前前台应用/屏幕/传感器状态；
   `kinds` 过滤类型（新增 `motion`/`sensor`/`input`），`after_seq` 从
   `next_after` 继续读；`wait_ms` 在有 `after_seq` 时等待游标之后的新事件，
-  无游标且已有内容时立即返回。输出默认 100 条、最多 300 条、最多 96 KiB；
-  需要更多历史时用 `after_seq` 分页。
+  无游标且已有内容时立即返回。默认不展开每秒产生的 `sound`/`motion`/
+  `sensor`/`input` 事件（状态行已有摘要），否则它们会占满默认 100 条把
+  触摸挤出窗口；需要时显式传 `kinds`。输出默认 100 条、最多 300 条、
+  最多 96 KiB；需要更多历史时用 `after_seq` 分页。
 - 工具 `device_sensors`：一次读取传感器/输入设备的当前快照
   （`motion`/`environment`/`steps`/`input`/`available` 可过滤），输出人类
   可读的数值和状态；系统提示里也会自动带同一份摘要。连续变化不需要工具
   轮询，会以事件形式出现。
 - 动态提示段 `device.activity`：每次模型请求前刷新，把当前状态和
-  **保留窗口内的全部活动事件**拼进系统提示，不再只取最近 8 条；
-  `prompt_max_chars` 默认 12000、上限 24000，超出预算时才截断并提示用
-  工具分页。事件默认在连续 2 次请求里出现（`prompt_repeat_steps`，0–10），
-  之后从提示中遗忘；模型需要旧活动时自己调用 `device_activity` 分页读取。
-  回合内工具步骤之间的新活动仍会出现在下一次请求里。
+  **最近 10 分钟的人类活动事件**（触摸/按键/输入/滚动/窗口/通知/屏幕/
+  视觉）拼进系统提示；连续传感器/声音只在状态行给摘要，避免刷屏挤掉
+  触摸。`prompt_max_chars` 默认 12000、上限 24000，超出预算时才截断并
+  提示用工具分页。事件默认在连续 2 次请求里出现（`prompt_repeat_steps`，
+  0–10），之后从提示中遗忘；模型需要旧活动时自己调用 `device_activity`
+  分页读取。回合内工具步骤之间的新活动仍会出现在下一次请求里。
 - 实现约束：官方插件 SDK 是单线程的，插件不能在自建线程里并发调用
   `调用插件接口`。本插件因此在工具/提示回调（插件主线程）里同步向
   `frontend.android` 的 `device.control` 发 `sense_poll`，不启动后台轮询
@@ -1069,7 +1077,7 @@ ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
   `background_start` 返回错误。开关真实反映“前台服务正在前台 + 宿主存活”，
   不再用“服务进程存在”冒充保活。
 - 后台只有两种模式：`root`（Root 宿主，无需前台服务）和 `normal`（普通宿主 + 前台服务 + 电池优化白名单）。
-- `adb` / `root` 属于设备控制后端，不是后台运行模式；无障碍服务只用于 `device.sense`，不再影响设备控制或后台开关。
+- `adb` / `root` 属于设备控制后端，不是后台运行模式；无障碍只是 `device.sense` 的可选增强，不影响设备控制或后台开关。
 - root 模式：宿主用 KSU 显式 su 授权启动为 UID 0，`setsid` 脱离 App；
   App 被 `force-stop` 后宿主继续运行，重新打开 App 时 attach 到同一宿主。
   插件在 root 宿主里启动权限修正线程，把 workspace 文件 chown 到 App UID。

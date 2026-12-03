@@ -27,8 +27,11 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -52,6 +55,14 @@
 #define 设备界面节点上限 2000
 #define 设备文本输入上限 4096
 #define 设备命令长度上限 16384
+#define 原始输入缓存数量 256
+
+typedef struct 原始输入事件 {
+    int64_t 时间毫秒;
+    char 动作[16];
+    int 屏幕x;
+    int 屏幕y;
+} 原始输入事件;
 
 typedef enum 设备后端 {
     设备后端_自动 = 0,
@@ -103,7 +114,23 @@ typedef struct 设备状态 {
     int 虚拟屏幕高;
     int 虚拟屏幕密度;
     adb客户端 内置ADB;
+    int64_t 下次端口扫描毫秒;
+    /* ADB getevent 被动输入流；独立 adb 客户端，不能和工具命令抢同一
+     * transport 的锁。线程只做 socket I/O，不调用插件接口。 */
+    adb客户端 原始输入ADB;
+    pthread_t 原始输入线程;
+    atomic_bool 原始输入运行;
+    pthread_mutex_t 原始输入锁;
+    原始输入事件 原始输入事件[原始输入缓存数量];
+    size_t 原始输入数量;
+    int 原始输入X最大;
+    int 原始输入Y最大;
+    int 原始输入屏宽;
+    int 原始输入屏高;
 } 设备状态;
+
+static void 启动原始输入线程(设备状态 *状态);
+static void 停止原始输入线程(设备状态 *状态);
 
 static int 设备虚拟屏幕工具(void *用户, const char *参数JSON,
                           ag_tool_output *输出, const ag_tool_exec *执行,
@@ -772,6 +799,83 @@ static bool 同步无线端口(设备状态 *状态)
     return true;
 }
 
+/* 判断主机是否是本机某个网络接口地址。旧版本 NsdManager 会把手机
+ * 的 Wi-Fi IP 写进配对文件；Wi-Fi 变化后连 LAN IP 会长时间失败。本机
+ * 控制统一收回 loopback，但仍保留用户显式配置的远程主机。 */
+static bool 是本机网络地址(const char *主机)
+{
+    if (!主机 || !*主机) {
+        return true;
+    }
+    if (strcmp(主机, "127.0.0.1") == 0 ||
+        strcmp(主机, "localhost") == 0 ||
+        strcmp(主机, "::1") == 0) {
+        return true;
+    }
+    struct ifaddrs *列表 = NULL;
+    if (getifaddrs(&列表) != 0) {
+        return false;
+    }
+    bool 匹配 = false;
+    char 文本[INET6_ADDRSTRLEN];
+    for (struct ifaddrs *项 = 列表; 项 && !匹配; 项 = 项->ifa_next) {
+        if (!项->ifa_addr) {
+            continue;
+        }
+        int 族 = 项->ifa_addr->sa_family;
+        const void *地址 = NULL;
+        if (族 == AF_INET) {
+            地址 = &((const struct sockaddr_in *)项->ifa_addr)->sin_addr;
+        } else if (族 == AF_INET6) {
+            地址 = &((const struct sockaddr_in6 *)项->ifa_addr)->sin6_addr;
+        } else {
+            continue;
+        }
+        if (inet_ntop(族, 地址, 文本, sizeof(文本)) &&
+            strcmp(文本, 主机) == 0) {
+            匹配 = true;
+        }
+    }
+    freeifaddrs(列表);
+    return 匹配;
+}
+
+static bool 是私有IPv4(const char *主机)
+{
+    if (!主机) {
+        return false;
+    }
+    if (strncmp(主机, "10.", 3) == 0 ||
+        strncmp(主机, "192.168.", 8) == 0) {
+        return true;
+    }
+    if (strncmp(主机, "172.", 4) == 0) {
+        int 第二段 = atoi(主机 + 4);
+        return 第二段 >= 16 && 第二段 <= 31;
+    }
+    return false;
+}
+
+/* Tailscale 使用 100.64.0.0/10。手机上的自配对如果保存的是自己的
+ * Tailscale IP，从 tun0 回连自己会经过 VPN 用户态转发，部分 ROM 上会
+ * 长时间无响应或直接超时。无线调试是“控制本机”，统一收回 loopback。 */
+static bool 是TailscaleIPv4(const char *主机)
+{
+    if (!主机 || strncmp(主机, "100.", 4) != 0) {
+        return false;
+    }
+    int 第二段 = atoi(主机 + 4);
+    return 第二段 >= 64 && 第二段 <= 127;
+}
+
+/* 无线自配对里可以安全改写成 loopback 的主机：本机网卡地址、私有网段
+ * 或 Tailscale CGNAT 地址。显式的经典 ADB 远程主机不走这里。 */
+static bool 是无线本机主机(const char *主机)
+{
+    return 是本机网络地址(主机) || 是私有IPv4(主机) ||
+           是TailscaleIPv4(主机);
+}
+
 /* 从保存的 adb_wireless.json 刷新运行态；设备状态工具必须用它，不能
  * 依赖插件启动时的旧值。 */
 static void 刷新无线配对状态(设备状态 *状态)
@@ -787,6 +891,14 @@ static void 刷新无线配对状态(设备状态 *状态)
     }
     bool 已配对 = 无线.已配置 && 无线.端口 > 0 &&
                   strcmp(无线.授权, "wireless") == 0;
+    if (已配对 && 无线.主机[0] &&
+        strcmp(无线.主机, "127.0.0.1") != 0 &&
+        是无线本机主机(无线.主机)) {
+        复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
+        ag_error 写错误;
+        清空错误(&写错误);
+        (void)adb写入无线配置(状态->ADB密钥, &无线, &写错误);
+    }
     bool 原来已配对 = 状态->ADB无线已配对;
     状态->ADB无线已配对 = 已配对;
     if (已配对) {
@@ -811,6 +923,7 @@ static void 清理无线运行态(设备状态 *状态)
     if (!状态) {
         return;
     }
+    停止原始输入线程(状态);
     状态->已准备 = false;
     状态->ADB无线已配对 = false;
     状态->ADB无线端口 = 0;
@@ -849,6 +962,9 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
                 "device control is disabled; turn on the switch in "
                 "Device control settings");
         return AG_ERR_UNSUPPORTED;
+    }
+    if (strcmp(状态->ADB认证, "wireless") == 0) {
+        刷新无线配对状态(状态);
     }
     if (状态->已准备) {
         /* 无线配对文件可能被用户删除/系统清理；不要让缓存的 已准备 继续
@@ -989,11 +1105,167 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
         return AG_ERR_INVALID;
     }
     状态->已准备 = true;
+    启动原始输入线程(状态);
     return AG_OK;
 }
 
 /* 无线调试端口会在 adbd 重启后变化；连接失败时用 mDNS 刷新一次并落盘，
  * 让 App 重启/无线调试重开后能自愈，不需要重新配对。 */
+
+#define 端口扫描批次 192
+#define 端口扫描预算毫秒 2000
+
+/* 非阻塞并行探测本机回环端口。Android 的 adbd 无线调试端口落在临时端口
+ * 范围；mDNS 在这台 OnePlus ROM 上经常超时，系统属性又读不到，扫描是
+ * 最后一道自愈路径。只返回已建立 TCP 的候选，ADB/TLS 由调用方验证。 */
+static int 探测本机监听端口(int 起始端口, int 结束端口, int *候选,
+                            int 候选上限)
+{
+    if (!候选 || 候选上限 <= 0 || 起始端口 <= 0 ||
+        结束端口 < 起始端口) {
+        return 0;
+    }
+    int 数量 = 0;
+    int64_t 截止 = 当前毫秒() + 端口扫描预算毫秒;
+    int 端口 = 起始端口;
+    while (端口 <= 结束端口 && 数量 < 候选上限 &&
+           当前毫秒() < 截止) {
+        struct pollfd 轮询[端口扫描批次];
+        int 轮询端口[端口扫描批次];
+        int 批次 = 0;
+        for (; 端口 <= 结束端口 && 批次 < 端口扫描批次; 端口++) {
+            int 描述符 = socket(AF_INET, SOCK_STREAM, 0);
+            if (描述符 < 0) {
+                continue;
+            }
+            int 标志 = fcntl(描述符, F_GETFL, 0);
+            if (标志 < 0) {
+                close(描述符);
+                continue;
+            }
+            (void)fcntl(描述符, F_SETFL, 标志 | O_NONBLOCK);
+            struct sockaddr_in 地址;
+            memset(&地址, 0, sizeof(地址));
+            地址.sin_family = AF_INET;
+            地址.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            地址.sin_port = htons((uint16_t)端口);
+            int 连接 = connect(描述符, (struct sockaddr *)&地址,
+                               sizeof(地址));
+            if (连接 == 0) {
+                if (数量 < 候选上限) {
+                    候选[数量++] = 端口;
+                }
+                close(描述符);
+                continue;
+            }
+            if (errno != EINPROGRESS && errno != EALREADY) {
+                close(描述符);
+                continue;
+            }
+            轮询[批次].fd = 描述符;
+            轮询[批次].events = POLLOUT;
+            轮询[批次].revents = 0;
+            轮询端口[批次] = 端口;
+            批次++;
+        }
+        if (批次 <= 0) {
+            continue;
+        }
+        int 就绪 = poll(轮询, (nfds_t)批次, 30);
+        for (int 索引 = 0; 索引 < 批次; 索引++) {
+            if (就绪 > 0 && 轮询[索引].revents != 0 && 数量 < 候选上限) {
+                int 套接字错误 = 0;
+                socklen_t 长度 = sizeof(套接字错误);
+                if (getsockopt(轮询[索引].fd, SOL_SOCKET, SO_ERROR,
+                               &套接字错误, &长度) == 0 &&
+                    套接字错误 == 0) {
+                    候选[数量++] = 轮询端口[索引];
+                }
+            }
+            close(轮询[索引].fd);
+        }
+    }
+    return 数量;
+}
+
+/* 端口变化后重新落盘，同时关闭旧 TLS transport，避免继续用死连接。 */
+static bool 采用无线端口(设备状态 *状态, int 端口, const char *来源)
+{
+    if (!状态 || 端口 <= 0 || 端口 > 65535) {
+        return false;
+    }
+    停止原始输入线程(状态);
+    if (状态->ADB无线端口 == 端口 &&
+        strcmp(状态->ADB无线主机, "127.0.0.1") == 0) {
+        return false;
+    }
+    adb客户端关闭连接(&状态->内置ADB);
+    状态->ADB无线端口 = 端口;
+    复制字符串(状态->ADB无线主机, "127.0.0.1",
+                sizeof(状态->ADB无线主机));
+    复制字符串(状态->内置ADB.主机, "127.0.0.1",
+                sizeof(状态->内置ADB.主机));
+    状态->内置ADB.端口 = 端口;
+    状态->内置ADB.使用TLS = true;
+    snprintf(状态->序列号, sizeof(状态->序列号), "127.0.0.1:%d", 端口);
+    状态->已准备 = false;
+    adb无线配置 无线;
+    ag_error 错误;
+    清空错误(&错误);
+    if (adb读取无线配置(状态->ADB密钥, &无线, &错误) == AG_OK &&
+        无线.已配置) {
+        复制字符串(无线.授权, "wireless", sizeof(无线.授权));
+        复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
+        无线.端口 = 端口;
+        (void)adb写入无线配置(状态->ADB密钥, &无线, &错误);
+    }
+    fprintf(stderr, "device: wireless endpoint -> 127.0.0.1:%d (%s)\n",
+            端口, 来源 ? 来源 : "probe");
+    return true;
+}
+
+/* 扫描 + TLS/ADB 探测。只在显式后端激活/发现路径调用，并做 10 秒退避；
+ * 不放在 device.input/status 这类读接口里。 */
+static bool 扫描本机ADB端口(设备状态 *状态)
+{
+    if (!状态 || !状态->ADB无线已配对 ||
+        strcmp(状态->ADB认证, "wireless") != 0) {
+        return false;
+    }
+    int64_t 现在 = 当前毫秒();
+    if (现在 < 状态->下次端口扫描毫秒) {
+        return false;
+    }
+    状态->下次端口扫描毫秒 = 现在 + 10000;
+    int 候选[4];
+    int 数量 = 探测本机监听端口(32768, 60999, 候选, 4);
+    for (int 索引 = 0; 索引 < 数量; 索引++) {
+        if (候选[索引] == 状态->ADB无线端口) {
+            continue;
+        }
+        adb客户端 临时;
+        memset(&临时, 0, sizeof(临时));
+        复制字符串(临时.主机, "127.0.0.1", sizeof(临时.主机));
+        临时.端口 = 候选[索引];
+        临时.使用TLS = true;
+        复制字符串(临时.密钥路径, 状态->ADB密钥,
+                    sizeof(临时.密钥路径));
+        ag_buf 输出;
+        初始化缓冲(&输出);
+        ag_error 探测错误;
+        清空错误(&探测错误);
+        int 退出码 = -1;
+        int 结果码 = adb执行(&临时, "echo androidagent-adb-ok", 3000,
+                              4096, &输出, &退出码, &探测错误);
+        adb客户端关闭连接(&临时);
+        释放缓冲(&输出);
+        if (结果码 == AG_OK && 退出码 == 0) {
+            return 采用无线端口(状态, 候选[索引], "scan");
+        }
+    }
+    return false;
+}
+
 static bool 刷新无线端点(设备状态 *状态)
 {
     if (strcmp(状态->ADB认证, "wireless") != 0 ||
@@ -1023,136 +1295,13 @@ static bool 刷新无线端点(设备状态 *状态)
         端口 = 属性端口;
     }
     if (端口 <= 0 && 发现码 != AG_OK) {
-        return false;
+        return 扫描本机ADB端口(状态);
     }
-    if (端口 <= 0 || 端口 > 65535 || 端口 == 状态->ADB无线端口) {
-        return false;
+    if (端口 > 0 && 端口 <= 65535 && 端口 != 状态->ADB无线端口) {
+        return 采用无线端口(状态, 端口, "mDNS");
     }
-    状态->ADB无线端口 = 端口;
-    复制字符串(状态->内置ADB.主机, "127.0.0.1",
-                sizeof(状态->内置ADB.主机));
-    状态->内置ADB.端口 = 端口;
-    状态->内置ADB.使用TLS = true;
-    snprintf(状态->序列号, sizeof(状态->序列号), "127.0.0.1:%d", 端口);
-    adb无线配置 无线;
-    清空错误(&错误);
-    if (adb读取无线配置(状态->ADB密钥, &无线, &错误) == AG_OK &&
-        无线.已配置) {
-        复制字符串(无线.授权, "wireless", sizeof(无线.授权));
-        复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
-        无线.端口 = 端口;
-        (void)adb写入无线配置(状态->ADB密钥, &无线, &错误);
-    }
-    return true;
-}
-
-/* mDNS 在部分 ROM/Android 11 上不可用；在 127.0.0.1 上扫描无线
- * 调试的临时端口，并用已配对密钥做一次 ADB shell 探测。 */
-static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
-{
-    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0 ||
-        !状态->ADB无线已配对) {
-        return AG_ERR_UNSUPPORTED;
-    }
-    const char *主机 = 状态->ADB无线主机[0] ? 状态->ADB无线主机
-                                            : "127.0.0.1";
-    if (strcmp(主机, "127.0.0.1") != 0 &&
-        strcmp(主机, "localhost") != 0) {
-        return AG_ERR_UNSUPPORTED;
-    }
-    int 候选[32];
-    size_t 候选数量 = 0;
-    struct sockaddr_in 地址;
-    memset(&地址, 0, sizeof(地址));
-    地址.sin_family = AF_INET;
-    地址.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    /* Android 的临时端口范围是 32768..60999；一些 ROM 会把 adbd 的
-     * TLS 端口放到 50000 之后，旧范围会漏掉。 */
-    for (int 端口 = 32768; 端口 <= 60999 && 候选数量 < 32; 端口++) {
-        int 描述符 = socket(AF_INET, SOCK_STREAM, 0);
-        if (描述符 < 0) {
-            continue;
-        }
-        int 标志 = fcntl(描述符, F_GETFL, 0);
-        (void)fcntl(描述符, F_SETFL, 标志 | O_NONBLOCK);
-        地址.sin_port = htons((uint16_t)端口);
-        int 连接 = connect(描述符, (struct sockaddr *)&地址,
-                           sizeof(地址));
-        bool 打开 = 连接 == 0;
-        if (!打开 && errno == EINPROGRESS) {
-            struct pollfd 就绪 = {.fd = 描述符, .events = POLLOUT};
-            if (poll(&就绪, 1, 3) > 0) {
-                int 套接字错误 = 0;
-                socklen_t 长度 = sizeof(套接字错误);
-                if (getsockopt(描述符, SOL_SOCKET, SO_ERROR,
-                               &套接字错误, &长度) == 0 &&
-                    套接字错误 == 0) {
-                    打开 = true;
-                }
-            }
-        }
-        close(描述符);
-        if (打开) {
-            候选[候选数量++] = 端口;
-        }
-    }
-    if (候选数量 == 0) {
-        return AG_ERR_IO;
-    }
-    int 旧端口 = 状态->ADB无线端口;
-    int 旧内置端口 = 状态->内置ADB.端口;
-    bool 旧TLS = 状态->内置ADB.使用TLS;
-    char 旧主机[128];
-    char 旧序列号[128];
-    char 旧实际[32];
-    复制字符串(旧主机, 状态->内置ADB.主机, sizeof(旧主机));
-    复制字符串(旧序列号, 状态->序列号, sizeof(旧序列号));
-    复制字符串(旧实际, 状态->实际后端, sizeof(旧实际));
-    bool 成功 = false;
-    for (size_t 索引 = 0; 索引 < 候选数量 && !成功; 索引++) {
-        int 端口 = 候选[索引];
-        复制字符串(状态->内置ADB.主机, 主机,
-                    sizeof(状态->内置ADB.主机));
-        状态->内置ADB.端口 = 端口;
-        状态->内置ADB.使用TLS = true;
-        复制字符串(状态->内置ADB.密钥路径, 状态->ADB密钥,
-                    sizeof(状态->内置ADB.密钥路径));
-        snprintf(状态->序列号, sizeof(状态->序列号), "%.100s:%d",
-                 主机, 端口);
-        ag_error 探测错误;
-        清空错误(&探测错误);
-        ag_buf 输出;
-        初始化缓冲(&输出);
-        int 退出码 = -1;
-        int 结果码 = adb执行(&状态->内置ADB,
-                             "echo androidagent-adb-ok", 3000, 4096,
-                             &输出, &退出码, &探测错误);
-        释放缓冲(&输出);
-        if (结果码 == AG_OK && 退出码 == 0) {
-            状态->ADB无线端口 = 端口;
-            复制字符串(状态->实际后端, "adb-wireless",
-                        sizeof(状态->实际后端));
-            成功 = true;
-        }
-    }
-    if (!成功) {
-        状态->ADB无线端口 = 旧端口;
-        状态->内置ADB.端口 = 旧内置端口;
-        状态->内置ADB.使用TLS = 旧TLS;
-        复制字符串(状态->内置ADB.主机, 旧主机,
-                    sizeof(状态->内置ADB.主机));
-        复制字符串(状态->序列号, 旧序列号, sizeof(状态->序列号));
-        复制字符串(状态->实际后端, 旧实际, sizeof(状态->实际后端));
-        return AG_ERR_IO;
-    }
-    adb无线配置 无线配置;
-    清空错误(错误);
-    if (adb读取无线配置(状态->ADB密钥, &无线配置, 错误) == AG_OK &&
-        无线配置.已配置) {
-        无线配置.端口 = 状态->ADB无线端口;
-        (void)adb写入无线配置(状态->ADB密钥, &无线配置, 错误);
-    }
-    return AG_OK;
+    /* mDNS 返回的还是旧端口（或没有结果）时，回环扫描一次当前 adbd。 */
+    return 扫描本机ADB端口(状态);
 }
 
 /* 切换后端时做一次真实连通性探测，避免设置页保存一个不可用的 ADB 端点。 */
@@ -1166,20 +1315,9 @@ static int 验证后端连接(设备状态 *状态, ag_error *错误)
     int 退出码 = -1;
     int 结果码 = adb执行(&状态->内置ADB, "echo androidagent-adb-ok",
                           5000, 4096, &输出, &退出码, 错误);
-    if (结果码 != AG_OK && 刷新无线端点(状态)) {
-        释放缓冲(&输出);
-        初始化缓冲(&输出);
-        退出码 = -1;
-        清空错误(错误);
-        结果码 = adb执行(&状态->内置ADB, "echo androidagent-adb-ok",
-                          5000, 4096, &输出, &退出码, 错误);
-    }
     释放缓冲(&输出);
     if (结果码 != AG_OK && 状态->ADB认证[0] &&
         strcmp(状态->ADB认证, "wireless") == 0) {
-        if (扫描本机ADB端口(状态, 错误) == AG_OK) {
-            return AG_OK;
-        }
         const char *消息 = 错误 && 错误->消息[0] ? 错误->消息 : "";
         if (strstr(消息, "authenticate") || strstr(消息, "unauthorized") ||
             strstr(消息, "permission") || strstr(消息, "handshake") ||
@@ -1229,15 +1367,6 @@ static int 执行设备命令(设备状态 *状态, const char *命令, int64_t 
         int 结果码 = adb执行(&状态->内置ADB, 命令,
                              超时毫秒 > 0 ? 超时毫秒 : 20000,
                              输出上限, &结果->标准输出, &退出码, 错误);
-        if (结果码 != AG_OK && 刷新无线端点(状态)) {
-            释放缓冲(&结果->标准输出);
-            初始化缓冲(&结果->标准输出);
-            退出码 = -1;
-            清空错误(错误);
-            结果码 = adb执行(&状态->内置ADB, 命令,
-                             超时毫秒 > 0 ? 超时毫秒 : 20000,
-                             输出上限, &结果->标准输出, &退出码, 错误);
-        }
         adb设置取消检查(NULL, NULL);
         if (结果码 == AG_OK) {
             结果->退出码 = 退出码;
@@ -4942,6 +5071,10 @@ static int 设备输入工具(void *用户, const char *参数JSON,
     return 返回JSON(输出, 回包);
 }
 
+static int 设备系统工具(void *用户, const char *参数JSON,
+                        ag_tool_output *输出, const ag_tool_exec *执行,
+                        ag_error *错误);
+
 static int 设备按键工具(void *用户, const char *参数JSON,
                         ag_tool_output *输出, const ag_tool_exec *执行,
                         ag_error *错误)
@@ -4952,14 +5085,29 @@ static int 设备按键工具(void *用户, const char *参数JSON,
         return AG_ERR_INVALID;
     }
     int 虚拟显示号 = 0;
+    yyjson_val *根 = yyjson_doc_get_root(文档);
+    yyjson_val *键值 = yyjson_obj_get(根, "key");
+    if (yyjson_is_str(键值)) {
+        const char *名称 = yyjson_get_str(键值);
+        if (名称 && (strcasecmp(名称, "volume_up") == 0 ||
+                     strcasecmp(名称, "volume_down") == 0)) {
+            /* 部分 ROM 的 input keyevent 不改变音量；统一走已经验证
+             * 有效的 App 侧 AudioManager 调整。 */
+            char 参数[96];
+            snprintf(参数, sizeof(参数),
+                     "{\"action\":\"volume_adjust\",\"direction\":\"%s\"}",
+                     strcasecmp(名称, "volume_down") == 0 ? "down" : "up");
+            int 结果 = 设备系统工具(用户, 参数, 输出, 执行, 错误);
+            yyjson_doc_free(文档);
+            return 结果;
+        }
+    }
     if (取显示号参数(文档, &虚拟显示号)) {
         int 分派结果 = 分派虚拟工具((设备状态 *)用户, 执行, "key", 文档,
                                     输出, 错误);
         yyjson_doc_free(文档);
         return 分派结果;
     }
-    yyjson_val *根 = yyjson_doc_get_root(文档);
-    yyjson_val *键值 = yyjson_obj_get(根, "key");
     int 键码 = -1;
     bool 特殊键 = false;
     const char *特殊名称 = NULL;
@@ -6480,6 +6628,8 @@ static const ag_tool_spec 打开规格 = {
         "\"activity\":{\"type\":\"string\",\"description\":\"可选 activity，"
         "例如 .ui.MainActivity\"},"
         "\"url\":{\"type\":\"string\"},"
+        "\"fresh\":{\"type\":\"boolean\",\"description\":\"虚拟屏上请求独立任务，"
+        "不优先搬运物理屏已有任务\"},"
         "\"wait_ms\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
     .只读 = false,
     .需要授权 = true,
@@ -6788,6 +6938,7 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
                     sizeof(无线.设备GUID));
     }
     bool 需要写入 = false;
+    bool 端点已变更 = false;
     if (strcmp(动作, "forget") == 0) {
         bool 原无线 = strcmp(状态->ADB认证, "wireless") == 0 ||
                       strcmp(无线.授权, "wireless") == 0;
@@ -6811,11 +6962,17 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
         }
         无线.已配置 = true;
         无线.端口 = (int)指定端口;
-        if (指定主机) {
+        端点已变更 = 状态->ADB无线端口 != (int)指定端口;
+        if (指定主机 && 是无线本机主机(指定主机)) {
+            复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
+        } else if (指定主机) {
             复制字符串(无线.主机, 指定主机, sizeof(无线.主机));
         }
         if (!无线.主机[0]) {
             复制字符串(无线.主机, "127.0.0.1", sizeof(无线.主机));
+        }
+        if (strcmp(无线.主机, 状态->ADB无线主机) != 0) {
+            端点已变更 = true;
         }
         复制字符串(无线.授权, "wireless", sizeof(无线.授权));
         需要写入 = true;
@@ -6853,7 +7010,13 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
             端口 = 属性端口;
         }
         if (端口 <= 0 && 发现码 != AG_OK) {
-            return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+            /* mDNS 在部分 ROM（包括这台 OnePlus）会稳定超时；系统属性
+             * 又为空。回环扫描是最后兜底，成功后直接采用新端口。 */
+            if (本机 && 扫描本机ADB端口(状态)) {
+                端口 = 状态->ADB无线端口;
+            } else {
+                return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+            }
         }
         无线.端口 = 端口;
         if (!无线.主机[0]) {
@@ -6873,24 +7036,10 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
                 return AG_ERR_UNSUPPORTED;
             }
             if (无线.端口 <= 0 || 无线.端口 > 65535) {
-                /* 配对成功但当时没发现连接端口时，这里再试一次 mDNS，
-                 * 避免用户重新输入配对码。 */
-                int 端口 = 0;
-                ag_error 发现错误;
-                清空错误(&发现错误);
-                if (adb发现本机端口(adb连接服务类型, 6000, &端口,
-                                    NULL, 0, &发现错误) != AG_OK ||
-                    端口 <= 0) {
-                    设置错误(错误, AG_ERR_UNSUPPORTED,
-                            "wireless adb paired but the connect port was "
-                            "not found; keep Wireless debugging on and "
-                            "retry (%s)",
-                            发现错误.消息[0] ? 发现错误.消息
-                                            : "mDNS timeout");
-                    return AG_ERR_UNSUPPORTED;
-                }
-                无线.端口 = 端口;
-                需要写入 = true;
+                设置错误(错误, AG_ERR_UNSUPPORTED,
+                        "wireless adb paired but the connect port is missing; "
+                        "turn Wireless debugging on and re-pair");
+                return AG_ERR_UNSUPPORTED;
             }
             复制字符串(无线.授权, "wireless", sizeof(无线.授权));
             需要写入 = true;
@@ -6919,6 +7068,11 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
     复制字符串(状态->ADB设备GUID, 无线.设备GUID,
                 sizeof(状态->ADB设备GUID));
     状态->已准备 = false;
+    if (端点已变更) {
+        /* 新端口可能刚由 NsdManager 发现；不要复用旧 TLS transport。 */
+        停止原始输入线程(状态);
+        adb客户端关闭连接(&状态->内置ADB);
+    }
     if (strcmp(动作, "forget") == 0) {
         adb客户端关闭连接(&状态->内置ADB);
     }
@@ -7059,6 +7213,7 @@ static int 设备后端工具(void *用户, const char *参数JSON,
     }
     yyjson_doc_free(文档);
     if (关闭) {
+        停止原始输入线程(状态);
         状态->已启用 = false;
         状态->已准备 = false;
         状态->实际后端[0] = '\0';
@@ -7075,6 +7230,7 @@ static int 设备后端工具(void *用户, const char *参数JSON,
         return AG_ERR_INVALID;
     }
     /* 激活请求本身必须能在关闭状态下执行，否则开关永远打不开。 */
+    停止原始输入线程(状态);
     状态->已启用 = true;
     状态->后端 = 新后端;
     状态->已准备 = false;
@@ -7084,9 +7240,25 @@ static int 设备后端工具(void *用户, const char *参数JSON,
     if (结果 == AG_OK) {
         结果 = 验证后端连接(状态, 错误);
     }
+    if (结果 != AG_OK && 状态->ADB内部 &&
+        strcmp(状态->ADB认证, "wireless") == 0) {
+        /* 端口在 adbd 重启/无线调试重开后变化时，mDNS 或系统属性经常
+         * 拿不到当前值；这里做一次有上限的端点刷新（含回环扫描）再验证。
+         * 只有显式激活路径做这件事，普通工具不会反复扫描。 */
+        if (刷新无线端点(状态)) {
+            if (错误) {
+                清空错误(错误);
+            }
+            结果 = 准备后端(状态, 执行, 错误);
+            if (结果 == AG_OK) {
+                结果 = 验证后端连接(状态, 错误);
+            }
+        }
+    }
     if (结果 != AG_OK) {
         /* 显式选择的模式必须保持，绝不因为连接失败静默切回无障碍。
          * 开关保持关闭，后续工具会明确提示设备控制未启用。 */
+        停止原始输入线程(状态);
         状态->已启用 = false;
         状态->已准备 = false;
         return 结果;
@@ -8677,7 +8849,10 @@ static void 设备插件卸载(void *用户)
 {
     设备状态 *状态 = (设备状态 *)用户;
     if (状态) {
+        停止原始输入线程(状态);
+        adb客户端关闭连接(&状态->原始输入ADB);
         adb客户端关闭连接(&状态->内置ADB);
+        pthread_mutex_destroy(&状态->原始输入锁);
         free(状态);
     }
 }
@@ -9265,7 +9440,7 @@ static yyjson_mut_doc *解析最近输入文档(设备状态 *状态, const char
     yyjson_val *根 = 请求 ? yyjson_doc_get_root(请求) : NULL;
     int64_t 起点时间 = 0;
     int64_t 限制 = 200;
-    int64_t 最大年龄 = 5000;
+    int64_t 最大年龄 = 120000;
     if (根 && yyjson_is_obj(根)) {
         yyjson_val *值 = yyjson_obj_get(根, "since_ms");
         if (yyjson_is_int(值)) {
@@ -9292,8 +9467,8 @@ static yyjson_mut_doc *解析最近输入文档(设备状态 *状态, const char
     if (最大年龄 < 0) {
         最大年龄 = 0;
     }
-    if (最大年龄 > 60000) {
-        最大年龄 = 60000;
+    if (最大年龄 > 600000) {
+        最大年龄 = 600000;
     }
 
     ag_tool_exec 执行 = {0};
@@ -9302,7 +9477,27 @@ static yyjson_mut_doc *解析最近输入文档(设备状态 *状态, const char
     初始化命令结果(&结果);
     ag_error 本地错误;
     清空错误(&本地错误);
-    int 结果码 = 执行设备命令(状态, "dumpsys input", 8000,
+    /* 读接口不能顺手触发 ADB 连接：连接是 device_backend 的职责。
+     * 后端未就绪时立即返回，否则 device.sense/access 的轮询会把
+     * tools.device runner 占住，其他设备工具全部排队超时。 */
+    if (!状态 || !状态->已启用 || !状态->已准备 ||
+        (状态->解析后端 != 设备后端_ADB &&
+         状态->解析后端 != 设备后端_SU)) {
+        yyjson_mut_doc *回包 = 新输入回包(false);
+        if (!回包) {
+            return NULL;
+        }
+        yyjson_mut_val *对象 = yyjson_mut_doc_get_root(回包);
+        yyjson_mut_obj_add_str(回包, 对象, "code", "backend_not_ready");
+        yyjson_mut_obj_add_str(回包, 对象, "error",
+                               "device control backend is not connected");
+        if (错误) {
+            设置错误(错误, AG_ERR_UNSUPPORTED,
+                    "device control backend is not connected");
+        }
+        return 回包;
+    }
+    int 结果码 = 执行设备命令(状态, "dumpsys input", 2500,
                               4u * 1024u * 1024u, &执行, &结果, &本地错误);
     if (结果码 != AG_OK) {
         yyjson_mut_doc *回包 = 新输入回包(false);
@@ -9521,6 +9716,346 @@ static yyjson_mut_doc *生成界面快照JSON(设备状态 *状态, int64_t 限�
     return 文档;
 }
 
+/* ADB getevent 原始触摸流：shell 在 input 组即可读 /dev/input，
+ * 不需要 root；dumpsys input 在 Android 11 只输出事件摘要，拿不到坐标。 */
+/* ------------------------------------------------------------------------- */
+/* ADB getevent 原始触摸流                                                   */
+/* ------------------------------------------------------------------------- */
+
+static int 原始值(const char *行)
+{
+    if (!行) {
+        return -1;
+    }
+    const char *尾 = 行 + strlen(行);
+    while (尾 > 行 && (尾[-1] == ' ' || 尾[-1] == '\t' ||
+                       尾[-1] == '\r' || 尾[-1] == '\n')) {
+        尾--;
+    }
+    const char *头 = 尾;
+    while (头 > 行 && 头[-1] != ' ' && 头[-1] != '\t' &&
+           头[-1] != ':') {
+        头--;
+    }
+    if (头 >= 尾) {
+        return -1;
+    }
+    char 文本[32];
+    size_t 长度 = (size_t)(尾 - 头);
+    if (长度 >= sizeof(文本)) {
+        长度 = sizeof(文本) - 1;
+    }
+    memcpy(文本, 头, 长度);
+    文本[长度] = '\0';
+    return (int)strtoul(文本, NULL, 16);
+}
+
+static int 解析最大轴(const char *文本, const char *键)
+{
+    const char *游标 = 文本;
+    while (游标 && *游标) {
+        const char *行尾 = strchr(游标, '\n');
+        size_t 长度 = 行尾 ? (size_t)(行尾 - 游标) : strlen(游标);
+        char 行[512];
+        if (长度 >= sizeof(行)) {
+            长度 = sizeof(行) - 1;
+        }
+        memcpy(行, 游标, 长度);
+        行[长度] = '\0';
+        if (strstr(行, 键) && strstr(行, "max ")) {
+            const char *最大 = strstr(行, "max ");
+            int 值 = atoi(最大 + 4);
+            if (值 > 0) {
+                return 值;
+            }
+        }
+        游标 = 行尾 ? 行尾 + 1 : NULL;
+    }
+    return 0;
+}
+
+static void 追加原始输入事件(设备状态 *状态, const char *动作,
+                             int x, int y)
+{
+    if (!状态 || !动作 || !*动作) {
+        return;
+    }
+    pthread_mutex_lock(&状态->原始输入锁);
+    if (状态->原始输入数量 >= 原始输入缓存数量) {
+        memmove(状态->原始输入事件, 状态->原始输入事件 + 1,
+                sizeof(状态->原始输入事件[0]) *
+                        (原始输入缓存数量 - 1));
+        状态->原始输入数量 = 原始输入缓存数量 - 1;
+    }
+    原始输入事件 *事件 = &状态->原始输入事件[状态->原始输入数量++];
+    事件->时间毫秒 = 当前毫秒();
+    事件->屏幕x = x;
+    事件->屏幕y = y;
+    复制字符串(事件->动作, 动作, sizeof(事件->动作));
+    pthread_mutex_unlock(&状态->原始输入锁);
+}
+
+static void 解析原始输入(设备状态 *状态, const char *文本,
+                         int *当前x, int *当前y, bool *按下,
+                         bool *上次按下)
+{
+    if (!文本) {
+        return;
+    }
+    const char *游标 = 文本;
+    while (游标 && *游标) {
+        const char *行尾 = strchr(游标, '\n');
+        size_t 长度 = 行尾 ? (size_t)(行尾 - 游标) : strlen(游标);
+        char 行[512];
+        if (长度 >= sizeof(行)) {
+            长度 = sizeof(行) - 1;
+        }
+        memcpy(行, 游标, 长度);
+        行[长度] = '\0';
+        if (strstr(行, "ABS_MT_POSITION_X")) {
+            int 值 = 原始值(行);
+            if (值 >= 0) {
+                *当前x = 值;
+            }
+        } else if (strstr(行, "ABS_MT_POSITION_Y")) {
+            int 值 = 原始值(行);
+            if (值 >= 0) {
+                *当前y = 值;
+            }
+        } else if (strstr(行, "ABS_MT_TRACKING_ID")) {
+            /* 没有 BTN_TOUCH 的触摸屏用 tracking id == -1 表示抬起。 */
+            int 值 = 原始值(行);
+            if (值 == (int)0xffffffffu) {
+                *按下 = false;
+            } else if (值 >= 0) {
+                *按下 = true;
+            }
+        } else if (strstr(行, "BTN_TOUCH")) {
+            if (strstr(行, "DOWN")) {
+                *按下 = true;
+            } else if (strstr(行, "UP")) {
+                *按下 = false;
+            }
+        } else if (strstr(行, "SYN_REPORT")) {
+            if (*当前x >= 0 && *当前y >= 0) {
+                const char *动作 = NULL;
+                if (*按下 && !*上次按下) {
+                    动作 = "down";
+                } else if (*按下) {
+                    动作 = "move";
+                } else if (*上次按下) {
+                    动作 = "up";
+                }
+                if (动作) {
+                    int x = *当前x;
+                    int y = *当前y;
+                    if (状态->原始输入X最大 > 0 &&
+                        状态->原始输入屏宽 > 0) {
+                        x = x * 状态->原始输入屏宽 /
+                            状态->原始输入X最大;
+                    }
+                    if (状态->原始输入Y最大 > 0 &&
+                        状态->原始输入屏高 > 0) {
+                        y = y * 状态->原始输入屏高 /
+                            状态->原始输入Y最大;
+                    }
+                    追加原始输入事件(状态, 动作, x, y);
+                }
+                *上次按下 = *按下;
+            }
+        }
+        游标 = 行尾 ? 行尾 + 1 : NULL;
+    }
+}
+
+static void *原始输入线程函数(void *用户)
+{
+    设备状态 *状态 = (设备状态 *)用户;
+    if (!状态) {
+        return NULL;
+    }
+    memset(&状态->原始输入ADB, 0, sizeof(状态->原始输入ADB));
+    复制字符串(状态->原始输入ADB.主机,
+                状态->内置ADB.主机[0] ? 状态->内置ADB.主机
+                                      : "127.0.0.1",
+                sizeof(状态->原始输入ADB.主机));
+    状态->原始输入ADB.端口 = 状态->内置ADB.端口;
+    状态->原始输入ADB.使用TLS = 状态->内置ADB.使用TLS;
+    复制字符串(状态->原始输入ADB.密钥路径,
+                状态->内置ADB.密钥路径,
+                sizeof(状态->原始输入ADB.密钥路径));
+
+    ag_buf 轴输出;
+    初始化缓冲(&轴输出);
+    ag_error 轴错误;
+    清空错误(&轴错误);
+    int 轴码 = adb执行(&状态->原始输入ADB, "getevent -lp", 2500,
+                       256 * 1024, &轴输出, NULL, &轴错误);
+    if (轴码 == AG_OK && 轴输出.数据) {
+        状态->原始输入X最大 =
+            解析最大轴(轴输出.数据, "ABS_MT_POSITION_X");
+        状态->原始输入Y最大 =
+            解析最大轴(轴输出.数据, "ABS_MT_POSITION_Y");
+    }
+    释放缓冲(&轴输出);
+
+    ag_buf 尺寸输出;
+    初始化缓冲(&尺寸输出);
+    清空错误(&轴错误);
+    if (adb执行(&状态->原始输入ADB, "wm size", 2500, 64 * 1024,
+                &尺寸输出, NULL, &轴错误) == AG_OK &&
+        尺寸输出.数据) {
+        const char *物理 = strstr(尺寸输出.数据, "Physical size:");
+        int 宽 = 0, 高 = 0;
+        if (物理 &&
+            (sscanf(物理, "Physical size: %d x %d", &宽, &高) == 2 ||
+             sscanf(物理, "Physical size: %dx%d", &宽, &高) == 2)) {
+            状态->原始输入屏宽 = 宽;
+            状态->原始输入屏高 = 高;
+        }
+    }
+    释放缓冲(&尺寸输出);
+
+    int 当前x = -1;
+    int 当前y = -1;
+    bool 按下 = false;
+    bool 上次按下 = false;
+    while (atomic_load(&状态->原始输入运行)) {
+        if (!状态->已启用 || !状态->已准备) {
+            struct timespec 睡眠 = {.tv_sec = 0, .tv_nsec = 500000000L};
+            nanosleep(&睡眠, NULL);
+            continue;
+        }
+        ag_buf 输出;
+        初始化缓冲(&输出);
+        ag_error 错误;
+        清空错误(&错误);
+        /* 读所有输入设备：getevent 会热插拔枚举新设备，外接触控/手写笔
+         * 也能被采集；解析只接受 ABS_MT_POSITION 事件，不会混入按键。 */
+        int 结果码 = adb执行(&状态->原始输入ADB,
+                             "timeout 1 getevent -lt -c 500", 2500,
+                             512 * 1024, &输出, NULL, &错误);
+        if (结果码 == AG_OK && 输出.数据) {
+            解析原始输入(状态, 输出.数据, &当前x, &当前y, &按下,
+                          &上次按下);
+        }
+        释放缓冲(&输出);
+    }
+    adb客户端关闭连接(&状态->原始输入ADB);
+    return NULL;
+}
+
+static void 停止原始输入线程(设备状态 *状态)
+{
+    if (!状态) {
+        return;
+    }
+    bool 原来 = atomic_exchange(&状态->原始输入运行, false);
+    if (原来 && 状态->原始输入线程) {
+        pthread_join(状态->原始输入线程, NULL);
+        状态->原始输入线程 = 0;
+    }
+}
+
+static void 启动原始输入线程(设备状态 *状态)
+{
+    if (!状态 || !状态->已启用 || !状态->已准备 ||
+        !状态->ADB内部 ||
+        (strcmp(状态->ADB认证, "wireless") != 0 &&
+         strcmp(状态->ADB认证, "classic") != 0)) {
+        return;
+    }
+    if (atomic_load(&状态->原始输入运行)) {
+        return;
+    }
+    atomic_store(&状态->原始输入运行, true);
+    if (pthread_create(&状态->原始输入线程, NULL, 原始输入线程函数,
+                       状态) != 0) {
+        atomic_store(&状态->原始输入运行, false);
+        状态->原始输入线程 = 0;
+    }
+}
+
+static yyjson_mut_doc *读取原始输入缓存(设备状态 *状态, const char *请求JSON)
+{
+    yyjson_doc *请求 = yyjson_read(
+        请求JSON && *请求JSON ? 请求JSON : "{}",
+        请求JSON && *请求JSON ? strlen(请求JSON) : 2, 0);
+    yyjson_val *根 = 请求 ? yyjson_doc_get_root(请求) : NULL;
+    int64_t 起点 = 0;
+    int64_t 限制 = 200;
+    int64_t 最大年龄 = 120000;
+    if (根 && yyjson_is_obj(根)) {
+        yyjson_val *值 = yyjson_obj_get(根, "since_ms");
+        if (yyjson_is_int(值)) {
+            起点 = yyjson_get_sint(值);
+        }
+        值 = yyjson_obj_get(根, "limit");
+        if (yyjson_is_int(值)) {
+            限制 = yyjson_get_sint(值);
+        }
+        值 = yyjson_obj_get(根, "max_age_ms");
+        if (yyjson_is_int(值)) {
+            最大年龄 = yyjson_get_sint(值);
+        }
+    }
+    if (请求) {
+        yyjson_doc_free(请求);
+    }
+    if (限制 < 1) {
+        限制 = 1;
+    }
+    if (限制 > 500) {
+        限制 = 500;
+    }
+    if (最大年龄 < 0) {
+        最大年龄 = 0;
+    }
+    if (最大年龄 > 600000) {
+        最大年龄 = 600000;
+    }
+    yyjson_mut_doc *文档 = yyjson_mut_doc_new(NULL);
+    if (!文档) {
+        return NULL;
+    }
+    yyjson_mut_val *对象 = yyjson_mut_obj(文档);
+    yyjson_mut_doc_set_root(文档, 对象);
+    yyjson_mut_val *数组 = yyjson_mut_arr(文档);
+    yyjson_mut_obj_add_val(文档, 对象, "events", 数组);
+    yyjson_mut_obj_add_bool(文档, 对象, "ok", true);
+    yyjson_mut_obj_add_str(文档, 对象, "source", "getevent");
+    int64_t 现在 = 当前毫秒();
+    int64_t 最新 = 起点;
+    size_t 数量 = 0;
+    pthread_mutex_lock(&状态->原始输入锁);
+    for (size_t 索引 = 0;
+         索引 < 状态->原始输入数量 && 数量 < (size_t)限制; 索引++) {
+        原始输入事件 *事件 = &状态->原始输入事件[索引];
+        if (事件->时间毫秒 <= 起点 ||
+            现在 - 事件->时间毫秒 > 最大年龄) {
+            continue;
+        }
+        yyjson_mut_val *项 = yyjson_mut_arr_add_obj(文档, 数组);
+        yyjson_mut_obj_add_str(文档, 项, "kind", "touch");
+        yyjson_mut_obj_add_strcpy(文档, 项, "action", 事件->动作);
+        yyjson_mut_obj_add_int(文档, 项, "x", 事件->屏幕x);
+        yyjson_mut_obj_add_int(文档, 项, "y", 事件->屏幕y);
+        char 文本[64];
+        snprintf(文本, sizeof(文本), "%s x=%d y=%d", 事件->动作,
+                 事件->屏幕x, 事件->屏幕y);
+        yyjson_mut_obj_add_strcpy(文档, 项, "text", 文本);
+        yyjson_mut_obj_add_int(文档, 项, "time_ms", 事件->时间毫秒);
+        yyjson_mut_obj_add_int(文档, 项, "age_ms",
+                               现在 - 事件->时间毫秒);
+        最新 = 事件->时间毫秒;
+        数量++;
+    }
+    pthread_mutex_unlock(&状态->原始输入锁);
+    yyjson_mut_obj_add_int(文档, 对象, "next_since", 最新);
+    yyjson_mut_obj_add_int(文档, 对象, "count", (int64_t)数量);
+    return 文档;
+}
+
 static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响应,
                         ag_error *错误)
 {
@@ -9541,6 +10076,24 @@ static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响�
         }
     }
     yyjson_mut_doc *回包 = NULL;
+    bool 后端就绪 = 状态->已启用 && 状态->已准备 &&
+                    (状态->解析后端 == 设备后端_ADB ||
+                     状态->解析后端 == 设备后端_SU);
+    /* 除 status 外，所有读接口都只读缓存/已建立的传输，绝不在这里
+     * 触发 ADB 连接。连接由 device_backend 负责，否则 sense 的 1.5s
+     * 视觉/输入轮询会把 tools.device runner 永久占满。 */
+    if (strcmp(操作, "status") != 0 && !后端就绪) {
+        回包 = 新输入回包(false);
+        if (!回包) {
+            if (文档) yyjson_doc_free(文档);
+            return AG_ERR_NOMEM;
+        }
+        yyjson_mut_val *对象 = yyjson_mut_doc_get_root(回包);
+        yyjson_mut_obj_add_str(回包, 对象, "code", "backend_not_ready");
+        yyjson_mut_obj_add_str(回包, 对象, "error",
+                               "device control backend is not connected");
+        goto 序列化;
+    }
     if (strcmp(操作, "hash") == 0) {
         ag_tool_exec 执行 = {0};
         执行.插件上下文 = 状态->上下文;
@@ -9599,11 +10152,6 @@ static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响�
             return AG_ERR_NOMEM;
         }
     } else if (strcmp(操作, "status") == 0) {
-        ag_error 准备错误;
-        清空错误(&准备错误);
-        ag_tool_exec 执行 = {0};
-        执行.插件上下文 = 状态->上下文;
-        int 结果码 = 准备后端(状态, &执行, &准备错误);
         回包 = 新输入回包(true);
         if (!回包) {
             if (文档) yyjson_doc_free(文档);
@@ -9613,18 +10161,29 @@ static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响�
         const char *后端 = 状态->解析后端 == 设备后端_ADB
                                 ? "adb"
                                 : (状态->解析后端 == 设备后端_SU
-                                       ? "root" : "accessibility");
-        bool 可用 = 结果码 == AG_OK &&
+                                       ? "root" : "none");
+        /* 只报告状态，不触发连接；连接由 device_backend 负责。 */
+        bool 可用 = 状态->已启用 && 状态->已准备 &&
                     (状态->解析后端 == 设备后端_ADB ||
                      状态->解析后端 == 设备后端_SU);
         yyjson_mut_obj_add_bool(回包, 对象, "available", 可用);
+        /* available 只表示 ADB/root 后端可用；streaming 才是 getevent
+         * 被动输入线程是否在采集。 */
+        bool 采集 = atomic_load(&状态->原始输入运行);
+        yyjson_mut_obj_add_bool(回包, 对象, "streaming", 采集);
         yyjson_mut_obj_add_str(回包, 对象, "backend", 后端);
-        yyjson_mut_obj_add_str(回包, 对象, "source", "dumpsys input");
+        yyjson_mut_obj_add_str(回包, 对象, "source",
+                               采集 ? "getevent" : "dumpsys input");
         if (!可用) {
             yyjson_mut_obj_add_strcpy(
                 回包, 对象, "error",
-                准备错误.消息[0] ? 准备错误.消息
-                                 : "input requires adb or root backend");
+                "device control backend is not connected");
+        }
+    } else if (atomic_load(&状态->原始输入运行)) {
+        回包 = 读取原始输入缓存(状态, 请求JSON);
+        if (!回包) {
+            if (文档) yyjson_doc_free(文档);
+            return AG_ERR_NOMEM;
         }
     } else {
         回包 = 解析最近输入文档(状态, 请求JSON, 错误);
@@ -9633,6 +10192,7 @@ static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响�
             return AG_ERR_NOMEM;
         }
     }
+序列化:
     if (文档) {
         yyjson_doc_free(文档);
     }
@@ -9662,6 +10222,8 @@ static int 设备插件应用(ag_context 上下文, const char *配置JSON,
     状态->允许外壳 = true;
     状态->已启用 = true;
     状态->命令超时毫秒 = 20000;
+    pthread_mutex_init(&状态->原始输入锁, NULL);
+    atomic_init(&状态->原始输入运行, false);
     解析设备配置(状态, 配置JSON);
     int 结果码 = 添加上下文清理(上下文, 设备插件卸载, 状态, 错误);
     if (结果码 != AG_OK) {

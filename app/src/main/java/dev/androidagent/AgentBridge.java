@@ -143,6 +143,7 @@ public final class AgentBridge {
 
     public static native boolean nativeInit(String filesDir, Listener listener,
                                              boolean rootMode);
+    public static native void nativeSetRunLogPath(String path);
     public static native void nativePump();
     public static native boolean nativeSend(String text);
     public static native boolean nativeBusy();

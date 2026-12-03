@@ -298,7 +298,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
         if (intent.hasExtra("export_diagnostics")) {
             new Thread(() -> {
-                java.io.File 文件 = DiagnosticsExport.export(this);
+                java.io.File 文件 = RunLog.currentFile();
                 android.util.Log.i("AndroidAgentDeviceProbe",
                         文件 == null ? "export failed"
                                      : 文件.getAbsolutePath());
@@ -594,8 +594,8 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         应用设备控制模式();
     }
 
-    /** 前端刚启动时 IPC 可能还没就绪；按保存的模式重试几次，避免静默退回 auto。
-     * 设备控制总开关关闭时明确调用 mode=off。 */
+    /** App 启动时只做一次后端激活；失败就关闭总开关，避免“开关开着但
+     * 后端未连接”。无线先让 NsdManager 重新发现一次端点。 */
     private void 应用设备控制模式() {
         if (!AgentRuntimeHost.deviceEnabled(this)) {
             new Thread(() -> AgentBridge.nativeDeviceTool(
@@ -604,43 +604,32 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             return;
         }
         String 模式 = AgentRuntimeHost.deviceMode(this);
+        String 后端模式 = AgentRuntimeHost.是ADB模式(模式) ? "adb" : 模式;
         new Thread(() -> {
-            boolean 成功 = false;
-            for (int 尝试 = 0; 尝试 < 3 && !成功; 尝试++) {
-                if (AgentRuntimeHost.DEVICE_WIRELESS.equals(模式)) {
-                    String 发现 = AgentBridge.nativeDeviceTool(
-                            "device_adb_config", "{\"action\":\"discover\"}");
-                    if (发现 == null || !发现.contains("\"status\":0")) {
-                        continue;
-                    }
-                    AgentBridge.nativeDeviceTool("device_adb_config",
-                            "{\"auth\":\"wireless\"}");
-                } else if (AgentRuntimeHost.DEVICE_CLASSIC.equals(模式)) {
-                    AgentBridge.nativeDeviceTool("device_adb_config",
-                            "{\"auth\":\"classic\"}");
-                }
-                String 后端模式 = AgentRuntimeHost.是ADB模式(模式)
-                        ? "adb" : 模式;
-                String 结果 = AgentBridge.nativeDeviceTool(
-                        "device_backend",
-                        "{\"mode\":\"" + 后端模式 + "\"}");
-                成功 = 结果 != null && 结果.contains("\"status\":0");
-                if (!成功) {
-                    try {
-                        Thread.sleep(600);
-                    } catch (InterruptedException e) {
-                        return;
-                    }
-                }
-            }
+            boolean 成功 = 应用设备后端(后端模式);
             if (!成功) {
                 AgentBridge.nativeDeviceTool("device_backend",
                         "{\"mode\":\"off\"}");
                 AgentRuntimeHost.setDeviceEnabled(this, false);
                 android.util.Log.i("AndroidAgentDeviceProbe",
                         "device_backend apply failed mode=" + 模式);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    Toast.makeText(this,
+                            "设备控制未连接，已自动关闭；请重新打开或重新配对",
+                            Toast.LENGTH_LONG).show();
+                });
             }
         }, "device-backend-apply").start();
+    }
+
+    private boolean 应用设备后端(String 后端模式) {
+        String 结果 = AgentBridge.nativeDeviceTool(
+                "device_backend",
+                "{\"mode\":\"" + 后端模式 + "\"}");
+        return 结果 != null && 结果.contains("\"status\":0");
     }
 
     private void loadConfig() {

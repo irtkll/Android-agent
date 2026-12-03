@@ -785,10 +785,9 @@ public final class DeviceSense {
                 synchronized (锁) {
                     原始进程 = 进程;
                 }
-                /* 进程已经起来就优先使用它；即使暂时没有触摸事件，也不要
-                 * 再让 device.input 轮询 RecentQueue，避免重复注入。 */
-                原始输入可用 = true;
-                原始输入错误 = "";
+                /* 进程起来不等于 getevent 可用：没有 root 时 su 会立刻
+                 * 报错退出。只有真正读到 EV_ 事件才把原始流标为可用，
+                 * 否则插件会误停 ADB device.input 轮询。 */
                 BufferedReader 读取 = new BufferedReader(
                         new InputStreamReader(进程.getInputStream(),
                                 StandardCharsets.UTF_8));
@@ -1779,10 +1778,8 @@ public final class DeviceSense {
                 数量++;
             }
         }
-        if (数量 > 0) {
-            原始输入可用 = true;
-            原始输入错误 = "";
-        }
+        /* ADB device.input 注入是外部拉取通道；不能把 原始输入可用 置
+         * true，否则插件会误以为 root getevent 流已存在而停止继续拉取。 */
         JSONObject 结果 = new JSONObject();
         try {
             结果.put("ok", true);
