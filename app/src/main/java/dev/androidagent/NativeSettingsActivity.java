@@ -53,6 +53,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -239,6 +244,21 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         return 对象;
     }
 
+    private synchronized void 记录诊断(String 文本) {
+        try {
+            File 文件 = new File(getFilesDir(), "device_diagnostics.log");
+            if (文件.length() > 256 * 1024) {
+                文件.delete();
+            }
+            String 行 = new SimpleDateFormat("MM-dd HH:mm:ss.SSS",
+                    Locale.US).format(new Date()) + " " + 文本 + "\n";
+            try (FileOutputStream 输出 = new FileOutputStream(文件, true)) {
+                输出.write(行.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private 工具结果 调用设备工具(String 工具, JSONObject 参数) {
         try {
             String 原始 = AgentBridge.nativeDeviceTool(工具, 参数.toString());
@@ -249,6 +269,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             int 状态 = 外壳.optInt("status", -1);
             String 错误 = 外壳.optString("error", "");
             if (状态 != 0) {
+                记录诊断("tool=" + 工具 + " status=" + 状态 +
+                        " error=" + (错误.isEmpty() ? "(empty)" : 错误));
                 return new 工具结果(
                         null,
                         错误.isEmpty()
@@ -286,6 +308,18 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
     }
 
+    private static boolean 配对相关错误(String 错误) {
+        if (错误 == null) {
+            return false;
+        }
+        String 小写 = 错误.toLowerCase(java.util.Locale.ROOT);
+        return 小写.contains("not paired") ||
+                小写.contains("pairing") ||
+                小写.contains("re-pair") ||
+                错误.contains("未配对") ||
+                错误.contains("配对");
+    }
+
     /** 设备控制总开关。只有后端真正可用时才保持开启；失败立即关回去。 */
     private void 设置设备控制开关(boolean 开) {
         if (更新设备控制开关) {
@@ -293,6 +327,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
         设备开关操作中 = true;
         String 模式 = AgentRuntimeHost.deviceMode(this);
+        记录诊断("device_control_on mode=" + 模式);
         if (!开) {
             无障碍待授权 = false;
             无线待返回启用 = false;
@@ -388,6 +423,10 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                         "{\"mode\":\"off\"}");
             }
             runOnUiThread(() -> {
+                记录诊断("activation mode=" + 模式 + " error=" +
+                        (结果.错误 == null ? "(ok)" : 结果.错误) +
+                        " need_pair=" + 结果.需要配对 +
+                        " paired=" + 缓存已配对());
                 设备开关操作中 = false;
                 更新设备控制开关 = true;
                 设备控制开关.setEnabled(true);
@@ -420,8 +459,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             工具结果 状态 = 调用设备工具("device_adb_status",
                     new JSONObject());
             if (状态.数据 == null) {
-                return new 激活结果(状态.错误 == null ? "无法读取 ADB 状态"
-                                                    : 状态.错误, false);
+                String 原因 = 状态.错误 == null ? "无法读取 ADB 状态"
+                                               : 状态.错误;
+                return new 激活结果(原因, 配对相关错误(原因));
             }
             ADB状态缓存 = 状态.数据;
             if (!状态.数据.optBoolean("paired", false)) {
@@ -431,17 +471,27 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             工具结果 发现 = 调用设备工具("device_adb_config",
                     参数对象("action", "discover"));
             if (发现.数据 == null) {
-                /* 已配对时发现不到端口不是“需要配对”，而是系统无线调试
-                 * 没打开或 mDNS 暂时不可用；不要把用户送进配对页。 */
-                return new 激活结果(发现.错误 == null
+                /* 发现失败可能是无线调试没开，也可能是配对刚被删除。
+                 * 重新读一次状态，只有确认未配对才进入配对页。 */
+                工具结果 复查 = 调用设备工具("device_adb_status",
+                        new JSONObject());
+                if (复查.数据 != null) {
+                    ADB状态缓存 = 复查.数据;
+                }
+                boolean 未配对 = 复查.数据 == null ||
+                        !复查.数据.optBoolean("paired", false);
+                String 原因 = 发现.错误 == null
                         ? "已配对但未发现连接端口，请确认系统无线调试已打开"
-                        : 发现.错误, false);
+                        : 发现.错误;
+                return new 激活结果(原因,
+                        未配对 || 配对相关错误(原因));
             }
             工具结果 配置 = 调用设备工具("device_adb_config",
                     参数对象("auth", "wireless"));
             if (配置.数据 == null) {
-                return new 激活结果(配置.错误 == null
-                        ? "无法保存无线 ADB 配置" : 配置.错误, false);
+                String 原因 = 配置.错误 == null
+                        ? "无法保存无线 ADB 配置" : 配置.错误;
+                return new 激活结果(原因, 配对相关错误(原因));
             }
             ADB状态缓存 = 配置.数据;
         } else if (AgentRuntimeHost.DEVICE_CLASSIC.equals(模式)) {
@@ -457,8 +507,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         工具结果 后端 = 调用设备工具("device_backend",
                 参数对象("mode", 后端模式));
         if (后端.数据 == null) {
-            return new 激活结果(后端.错误 == null
-                    ? "该模式当前不可用" : 后端.错误, false);
+            String 原因 = 后端.错误 == null
+                    ? "该模式当前不可用" : 后端.错误;
+            return new 激活结果(原因, 配对相关错误(原因));
         }
         return new 激活结果(null, false);
     }
@@ -958,6 +1009,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     /** 无线调试开关打开但尚未配对：自动跳系统页面，同时保留通知输入框
      * 和 App 内配对对话框（部分 ROM 的通知不支持 RemoteInput）。 */
     private void 自动进入无线配对() {
+        记录诊断("auto_pair mode=wireless");
         PairingNotification.show(this);
         if (ADB状态文本 != null) {
             ADB状态文本.setText("无线调试：请在系统页面点“使用配对码配对设备”，"
@@ -968,6 +1020,34 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 Toast.LENGTH_LONG).show();
         显示配对对话框(false);
         打开无线调试设置(false);
+    }
+
+    private void 导出诊断日志() {
+        Toast.makeText(this, "正在导出诊断日志…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            File 文件 = DiagnosticsExport.export(this);
+            runOnUiThread(() -> {
+                if (文件 == null) {
+                    Toast.makeText(this, "导出失败，请检查应用存储权限",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String 路径 = 文件.getAbsolutePath();
+                try {
+                    android.net.Uri uri =
+                            androidx.core.content.FileProvider.getUriForFile(
+                                    this, getPackageName() + ".files", 文件);
+                    Intent 发送 = new Intent(Intent.ACTION_SEND);
+                    发送.setType("text/plain");
+                    发送.putExtra(Intent.EXTRA_STREAM, uri);
+                    发送.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(发送, "发送诊断日志"));
+                } catch (Throwable 错误) {
+                    Toast.makeText(this, "日志已保存：" + 路径,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "export-diagnostics").start();
     }
 
     private void 打开无线调试设置(boolean 显示配对卡) {
@@ -2171,6 +2251,13 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         ADB状态文本.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         ADB状态文本.setPadding(dp(4), dp(6), dp(4), dp(4));
         deviceSection.addView(ADB状态文本);
+        MaterialButton 导出诊断按钮 = tonal("导出诊断日志", surfaceHigh,
+                onSurface);
+        导出诊断按钮.setOnClickListener(v -> 导出诊断日志());
+        deviceSection.addView(导出诊断按钮,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
         刷新设备摘要();
         刷新ADB状态();
 

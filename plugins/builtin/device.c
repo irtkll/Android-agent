@@ -741,7 +741,8 @@ static int 解析ADB序列号(设备状态 *状态, const ag_tool_exec *执行,
  * 关闭再打开后端口会变化，这里优先用属性同步，避免 mDNS 缓存旧端口。 */
 static bool 同步无线端口(设备状态 *状态)
 {
-    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0) {
+    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0 ||
+        !状态->ADB无线已配对) {
         return false;
     }
     const char *主机 = 状态->ADB无线主机[0] ? 状态->ADB无线主机
@@ -769,6 +770,40 @@ static bool 同步无线端口(设备状态 *状态)
         (void)adb写入无线配置(状态->ADB密钥, &无线配置, &错误);
     }
     return true;
+}
+
+/* 从保存的 adb_wireless.json 刷新运行态；设备状态工具必须用它，不能
+ * 依赖插件启动时的旧值。 */
+static void 刷新无线配对状态(设备状态 *状态)
+{
+    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0) {
+        return;
+    }
+    adb无线配置 无线;
+    ag_error 错误;
+    清空错误(&错误);
+    if (adb读取无线配置(状态->ADB密钥, &无线, &错误) != AG_OK) {
+        return;
+    }
+    bool 已配对 = 无线.已配置 && 无线.端口 > 0 &&
+                  strcmp(无线.授权, "wireless") == 0;
+    bool 原来已配对 = 状态->ADB无线已配对;
+    状态->ADB无线已配对 = 已配对;
+    if (已配对) {
+        状态->ADB无线端口 = 无线.端口;
+        复制字符串(状态->ADB无线主机,
+                    无线.主机[0] ? 无线.主机 : "127.0.0.1",
+                    sizeof(状态->ADB无线主机));
+        复制字符串(状态->ADB设备GUID, 无线.设备GUID,
+                    sizeof(状态->ADB设备GUID));
+    } else {
+        状态->ADB无线端口 = 0;
+        状态->ADB设备GUID[0] = '\0';
+        if (原来已配对) {
+            状态->已准备 = false;
+            adb客户端关闭连接(&状态->内置ADB);
+        }
+    }
 }
 
 static void 清理无线运行态(设备状态 *状态)
@@ -962,7 +997,8 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
 static bool 刷新无线端点(设备状态 *状态)
 {
     if (strcmp(状态->ADB认证, "wireless") != 0 ||
-        状态->解析后端 != 设备后端_ADB || !状态->ADB内部) {
+        状态->解析后端 != 设备后端_ADB || !状态->ADB内部 ||
+        !状态->ADB无线已配对) {
         return false;
     }
     bool 本机 = strcmp(状态->内置ADB.主机, "127.0.0.1") == 0 ||
@@ -1063,7 +1099,8 @@ static int 尝试经典ADB回退(设备状态 *状态, ag_error *错误)
  * 调试的临时端口，并用已配对密钥做一次 ADB shell 探测。 */
 static int 扫描本机ADB端口(设备状态 *状态, ag_error *错误)
 {
-    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0) {
+    if (!状态 || strcmp(状态->ADB认证, "wireless") != 0 ||
+        !状态->ADB无线已配对) {
         return AG_ERR_UNSUPPORTED;
     }
     const char *主机 = 状态->ADB无线主机[0] ? 状态->ADB无线主机
@@ -6723,6 +6760,7 @@ static int 设备ADB状态工具(void *用户, const char *参数JSON,
     (void)执行;
     (void)错误;
     设备状态 *状态 = (设备状态 *)用户;
+    刷新无线配对状态(状态);
     同步无线端口(状态);
     char *文本 = ADB状态JSON(状态);
     if (!文本) {
@@ -6814,6 +6852,10 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
         状态->实际后端[0] = '\0';
     } else if (strcmp(动作, "discover") == 0) {
         if (!无线.已配置) {
+            状态->已准备 = false;
+            状态->ADB无线已配对 = false;
+            状态->ADB无线端口 = 0;
+            adb客户端关闭连接(&状态->内置ADB);
             设置错误(错误, AG_ERR_UNSUPPORTED,
                     "wireless adb is not paired yet; pair it first");
             return AG_ERR_UNSUPPORTED;

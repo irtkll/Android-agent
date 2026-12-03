@@ -296,6 +296,18 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             }, "device-probe").start();
             return true;
         }
+        if (intent.hasExtra("export_diagnostics")) {
+            new Thread(() -> {
+                java.io.File 文件 = DiagnosticsExport.export(this);
+                android.util.Log.i("AndroidAgentDeviceProbe",
+                        文件 == null ? "export failed"
+                                     : 文件.getAbsolutePath());
+                if (结束活动) {
+                    runOnUiThread(this::finish);
+                }
+            }, "export-diagnostics").start();
+            return true;
+        }
         String 设备工具 = intent.getStringExtra("device_tool_probe");
         if (设备工具 != null && !设备工具.isEmpty()) {
             String 设备参数 = intent.getStringExtra("device_tool_args");
