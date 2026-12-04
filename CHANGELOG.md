@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## getevent 失败退避，修复工具全部超时（0.7.23，2026-12-04）
+
+- 版本 0.7.23（versionCode 90）。
+- tombstone/进程状态显示 `tools.device` 的 getevent 线程在无线连接失败时以 `R` 状态每秒消耗约 1 秒 CPU：`adb执行` 立即失败后 while 循环没有退避，持续重连把 adbd 打满，导致主线程的工具调用也排队超时。
+- getevent 循环现在在 `adb执行` 失败后 sleep 1 秒；成功但 150ms 内提前返回也 sleep 500ms。正常 `timeout 1 getevent` 本身约 1 秒，不受影响。
+- 这修复“插件还在但所有工具超时、CPU 被 getevent 线程占满”的状态；不需要手动重启插件。
+
 ## 无线端口发现逐个验证（0.7.22，2026-12-04）
 
 - 版本 0.7.22（versionCode 89）。

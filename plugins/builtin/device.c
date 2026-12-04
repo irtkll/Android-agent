@@ -9947,6 +9947,7 @@ static void *原始输入线程函数(void *用户)
     int 当前y = -1;
     bool 按下 = false;
     bool 上次按下 = false;
+    int64_t 上次错误日志 = 0;
     while (atomic_load(&状态->原始输入运行)) {
         if (!状态->已启用 || !状态->已准备) {
             struct timespec 睡眠 = {.tv_sec = 0, .tv_nsec = 500000000L};
@@ -9957,6 +9958,7 @@ static void *原始输入线程函数(void *用户)
         初始化缓冲(&输出);
         ag_error 错误;
         清空错误(&错误);
+        int64_t 开始 = 当前毫秒();
         /* 读所有输入设备：getevent 会热插拔枚举新设备，外接触控/手写笔
          * 也能被采集；解析只接受 ABS_MT_POSITION 事件，不会混入按键。 */
         int 结果码 = adb执行(&状态->原始输入ADB,
@@ -9967,6 +9969,23 @@ static void *原始输入线程函数(void *用户)
                           &上次按下);
         }
         释放缓冲(&输出);
+        /* 连接失败时 adb执行 可能立刻返回；没有这个退避会变成每秒上千次
+         * 重连，把 adbd 打满，其他设备工具跟着超时。正常 getevent 本身
+         * 阻塞约 1 秒，不会走到这里。 */
+        int64_t 耗时 = 当前毫秒() - 开始;
+        if (结果码 != AG_OK) {
+            int64_t 现在 = 当前毫秒();
+            if (现在 - 上次错误日志 >= 5000) {
+                fprintf(stderr, "device: getevent failed: %s\n",
+                        错误.消息[0] ? 错误.消息 : "unknown error");
+                上次错误日志 = 现在;
+            }
+            struct timespec 睡眠 = {.tv_sec = 1, .tv_nsec = 0};
+            nanosleep(&睡眠, NULL);
+        } else if (耗时 < 150) {
+            struct timespec 睡眠 = {.tv_sec = 0, .tv_nsec = 500000000L};
+            nanosleep(&睡眠, NULL);
+        }
     }
     adb客户端关闭连接(&状态->原始输入ADB);
     return NULL;
