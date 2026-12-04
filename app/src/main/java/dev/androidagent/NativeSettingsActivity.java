@@ -1577,6 +1577,74 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         return null;
     }
 
+    /** ADB 后端可用时，用 shell 身份把本 App 的无障碍/通知监听合并进
+     * 系统授权列表；这比自己跳转系统设置再让用户手点更直接。失败时才
+     * 回退到系统设置页面。 */
+    private boolean 尝试用ADB自授权(String 依赖) {
+        JSONObject 数据 = 最近权限数据;
+        JSONObject 输入 = 数据 == null ? null
+                : 数据.optJSONObject("input");
+        boolean 输入可用 = 输入 != null &&
+                输入.optBoolean("available", false);
+        if (!输入可用) {
+            return false;
+        }
+        final String 能力;
+        if ("accessibility".equals(依赖)) {
+            能力 = "accessibility";
+        } else if ("notifications".equals(依赖)) {
+            能力 = "notifications";
+        } else {
+            return false;
+        }
+        Toast.makeText(this,
+                "正在通过 ADB 自动授权，不需要手动打开系统开关…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            if (!AgentRuntimeHost.ensureStarted(this)) {
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "宿主未启动，改为打开系统设置",
+                            Toast.LENGTH_LONG).show();
+                    打开感知依赖设置(依赖);
+                });
+                return;
+            }
+            String 原始;
+            try {
+                JSONObject 参数 = new JSONObject();
+                参数.put("capability", 能力);
+                原始 = AgentBridge.nativeDeviceTool("device_self_grant",
+                        参数.toString());
+            } catch (Throwable 错误) {
+                原始 = null;
+            }
+            boolean 成功 = 原始 != null && 原始.contains("\"status\":0");
+            runOnUiThread(() -> {
+                if (成功) {
+                    Toast.makeText(this,
+                            "已通过 ADB 启用，等待服务绑定后自动打开类别…",
+                            Toast.LENGTH_LONG).show();
+                    刷新权限摘要();
+                    /* 无障碍/通知监听绑定有延迟，再刷新一次让待启用类别
+                     * 自动打开。 */
+                    new Thread(() -> {
+                        try {
+                            Thread.sleep(1500);
+                        } catch (InterruptedException ignored) {
+                        }
+                        runOnUiThread(this::刷新权限摘要);
+                    }, "adb-grant-refresh").start();
+                } else {
+                    Toast.makeText(this,
+                            "ADB 自动授权失败，改为打开系统设置",
+                            Toast.LENGTH_LONG).show();
+                    打开感知依赖设置(依赖);
+                }
+            });
+        }, "adb-grant").start();
+        return true;
+    }
+
     private void 打开感知依赖设置(String 依赖) {
         if ("accessibility".equals(依赖)) {
             Toast.makeText(this,
@@ -2277,6 +2345,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 if (checked && 依赖 != null) {
                     设置类别开关值(键, false);
                     待启用感知类别 = 键;
+                    if (尝试用ADB自授权(依赖)) {
+                        return;
+                    }
                     打开感知依赖设置(依赖);
                     return;
                 }

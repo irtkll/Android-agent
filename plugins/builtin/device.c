@@ -7206,6 +7206,106 @@ static int 设备虚拟屏幕工具(void *用户, const char *参数JSON,
                           ag_tool_output *输出, const ag_tool_exec *执行,
                           ag_error *错误);
 
+static const ag_tool_spec 自授权规格 = {
+    .名称 = "device_self_grant",
+    .描述 = "用当前 ADB/root 后端（shell 身份）把本 App 的无障碍服务和/或"
+            "通知监听服务合并进系统授权列表，用于 App 内一键授权；不会覆盖"
+            "或删除其他服务，只在用户明确触发时调用。",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"capability\":{\"type\":\"string\",\"enum\":[\"accessibility\","
+        "\"notifications\",\"all\"]}},"
+        "\"additionalProperties\":false}",
+    .只读 = false,
+    .需要授权 = true,
+};
+
+static int 设备自授权工具(void *用户, const char *参数JSON,
+                          ag_tool_output *输出, const ag_tool_exec *执行,
+                          ag_error *错误)
+{
+    设备状态 *状态 = (设备状态 *)用户;
+    yyjson_doc *文档 = 解析参数文档(参数JSON, 错误);
+    if (!文档) {
+        return AG_ERR_INVALID;
+    }
+    const char *能力 = 取字符串参数(文档, "capability", "all");
+    bool 要无障碍 = strcmp(能力, "accessibility") == 0 ||
+                    strcmp(能力, "all") == 0;
+    bool 要通知 = strcmp(能力, "notifications") == 0 ||
+                  strcmp(能力, "all") == 0;
+    yyjson_doc_free(文档);
+    if (!要无障碍 && !要通知) {
+        return 工具错误(输出,
+                        "capability must be accessibility, notifications, or all");
+    }
+    if (准备后端(状态, 执行, 错误) != AG_OK) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+    }
+    if (!((状态->解析后端 == 设备后端_ADB && 状态->ADB内部) ||
+          状态->解析后端 == 设备后端_SU)) {
+        return 工具错误(输出,
+                        "automatic permission grant requires the ADB or root backend");
+    }
+    ag_buf 命令;
+    初始化缓冲(&命令);
+    bool 成功 = true;
+    if (要无障碍) {
+        成功 = 缓冲追加字符串(
+            &命令,
+            "acc='dev.androidagent/dev.androidagent.DeviceAccessibilityService'; "
+            "cur=$(settings get secure enabled_accessibility_services); "
+            "[ \"$cur\" = \"null\" ] && cur=; "
+            "case \":$cur:\" in *\":$acc:\"*) ;; *) "
+            "if [ -n \"$cur\" ]; then cur=\"$cur:$acc\"; else cur=\"$acc\"; fi; "
+            "settings put secure enabled_accessibility_services \"$cur\" || exit 1;; esac; "
+            "settings put secure accessibility_enabled 1 || exit 1; ");
+    }
+    if (成功 && 要通知) {
+        成功 = 缓冲追加字符串(
+            &命令,
+            "nl='dev.androidagent/dev.androidagent.AgentNotificationListenerService'; "
+            "cur=$(settings get secure enabled_notification_listeners); "
+            "[ \"$cur\" = \"null\" ] && cur=; "
+            "case \":$cur:\" in *\":$nl:\"*) ;; *) "
+            "if [ -n \"$cur\" ]; then cur=\"$cur:$nl\"; else cur=\"$nl\"; fi; "
+            "settings put secure enabled_notification_listeners \"$cur\" || exit 1;; esac; ");
+    }
+    成功 = 成功 && 缓冲追加字符串(
+                        &命令, "echo androidagent-grant-ok");
+    if (!成功) {
+        释放缓冲(&命令);
+        return 工具错误(输出, "out of memory");
+    }
+    命令结果 结果;
+    初始化命令结果(&结果);
+    ag_error 本地错误;
+    清空错误(&本地错误);
+    int 结果码 = 执行设备命令(状态, 命令.数据, 10000, 64u * 1024u,
+                              执行, &结果, &本地错误);
+    释放缓冲(&命令);
+    bool 已授权 = 结果码 == AG_OK && 结果.退出码 == 0 &&
+                  !结果.超时 && 结果.标准输出.数据 &&
+                  strstr(结果.标准输出.数据,
+                         "androidagent-grant-ok") != NULL;
+    if (!已授权) {
+        const char *原因 = 结果.标准错误.数据 && 结果.标准错误.长度
+                               ? 结果.标准错误.数据
+                               : (本地错误.消息[0] ? 本地错误.消息
+                                                   : "settings put failed");
+        释放命令结果(&结果);
+        return 工具错误(输出, "automatic permission grant failed: %s",
+                        原因);
+    }
+    释放命令结果(&结果);
+    工具文本(输出,
+             要无障碍 && 要通知
+                 ? "granted accessibility and notification listener"
+                 : (要无障碍 ? "granted accessibility"
+                             : "granted notification listener"));
+    return AG_OK;
+}
+
 static const 设备工具入口 设备工具表[] = {
     {&信息规格, 设备信息工具},
     {&截屏规格, 设备截屏工具},
@@ -7230,6 +7330,7 @@ static const 设备工具入口 设备工具表[] = {
     {&ADB状态规格, 设备ADB状态工具},
     {&ADB配置规格, 设备ADB配置工具},
     {&ADB配对规格, 设备ADB配对工具},
+    {&自授权规格, 设备自授权工具},
 };
 
 static int 设备音频工具(void *用户, const char *参数JSON,

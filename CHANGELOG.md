@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## ADB 自动授权感知权限（0.7.17，2026-12-04）
+
+- 版本 0.7.17（versionCode 84）。
+- 新增 `device_self_grant`：用当前 ADB/root 后端的 shell 身份，把本 App 的 `DeviceAccessibilityService` / `AgentNotificationListenerService` **合并**进系统 `enabled_accessibility_services` / `enabled_notification_listeners`，不覆盖其他服务。
+- 设置页在 ADB 后端可用时，点“输入法输入文本/界面窗口和控件/通知”会优先通过 ADB 自动授权，授权后自动打开类别；ADB 不可用或授权失败才回退到系统设置页。
+- 通知监听仍需要系统通知使用权，但不再要求用户手动进设置点开关；无障碍同理。用户显式关闭类别时不会撤销系统授权。
+
 ## 虚拟屏图像回调崩溃修复（0.7.16，2026-12-04）
 
 - 版本 0.7.16（versionCode 83）。
