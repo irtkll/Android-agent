@@ -2222,7 +2222,8 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         TextView 感知条件 = new TextView(this);
         感知条件.setText("总开关只启停采集，不改变 device.sense 插件生命周期。"
                 + "触摸/按键/鼠标走 ADB getevent，屏幕/视觉走 ADB 截图哈希；"
-                + "输入法文本/界面窗口需要无障碍，通知需要通知使用权；"
+                + "输入法文本/界面窗口的被动事件需要无障碍，通知需要通知使用权；"
+                + "这些权限只用于被动感知，device_* 控制仍走 ADB，不需要无障碍。"
                 + "传感器/摄像头/声音不依赖这些。"
                 + "依赖未满足的类别仍可点击，会直接打开对应系统设置。");
         感知条件.setTextColor(onVariant);

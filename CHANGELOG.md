@@ -1,5 +1,14 @@
 # 变更清单（2026-11-06）
 
+## 虚拟屏与感知测试修复（0.7.14，2026-12-04）
+
+- 版本 0.7.14（versionCode 81）。
+- 修复 `device_tap_text display=<虚拟屏>` 仍读取物理屏窗口的问题：uiauto 助手按 `display` 选择 `getWindowsOnAllDisplays()` 的窗口列表和屏幕矩形；`device_ui`/`device_tap` 的行为不变。
+- 禁止 `device_open`/`device_virtual launch` 把 AndroidAgent 自己启动到虚拟屏：关闭虚拟屏会连带销毁当前会话 Activity，表现为“软件停止运行但通知还在”。目标包是宿主 App 时直接返回 `invalid_target`。
+- `device_open display=` 的任务确认等待从 0.7s/1.0s 放宽到 1.2s/1.5s，减少“应用已起来但回执说无任务”的误报。
+- 宿主子进程被 LMK/异常杀掉时，App 的 pump 会自动重建宿主（最多 5 次），不再出现界面还在但 Agent/工具完全停止响应、通知卡片仍挂着的情况。
+- 设置页说明补充：无障碍/通知使用权只用于**被动感知**，`device_*` 控制仍走 ADB，不需要无障碍。
+
 ## 对齐 Shizuku：连接端口只用 Nsd/mDNS（0.7.13，2026-12-04）
 
 - 版本 0.7.13（versionCode 80）。

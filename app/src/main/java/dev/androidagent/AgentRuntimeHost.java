@@ -51,6 +51,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private volatile Context appContext;
     private volatile boolean uiVisible;
     private boolean pumping;
+    private volatile boolean 重启中;
+    private int 重启次数;
     private boolean autoApprove;
 
     private final Runnable pump = new Runnable() {
@@ -58,8 +60,27 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         public void run() {
             if (!AgentBridge.nativeInitialized()) {
                 pumping = false;
+                /* 宿主子进程可能被 LMK/异常杀掉，而 App 前台服务和通知卡片
+                 * 还在；这里自动重建宿主，避免界面看起来“停止运行”但通知
+                 * 还挂着。限定次数，避免 nativeInit 持续失败时无限重启。 */
+                Context 上下文 = appContext;
+                if (!重启中 && 上下文 != null && 重启次数 < 5) {
+                    重启中 = true;
+                    重启次数++;
+                    main.postDelayed(() -> new Thread(() -> {
+                        try {
+                            ensureStarted(上下文);
+                        } finally {
+                            重启中 = false;
+                            if (!AgentBridge.nativeInitialized()) {
+                                startPump();
+                            }
+                        }
+                    }, "agent-host-restart").start(), 1500);
+                }
                 return;
             }
+            重启次数 = 0;
             AgentBridge.nativePump();
             int delay = ui == null ? 100 : 8;
             main.postDelayed(this, delay);

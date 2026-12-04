@@ -839,8 +839,8 @@ public final class DeviceAutomation extends UiAutomatorTestCase {
             错误(结果, "invalid_args", "tap_text requires text, resource_id, or desc");
             return;
         }
-        List<窗口> 全部窗口 = 窗口列表(自动化);
-        Rect 屏幕 = 屏幕矩形();
+        List<窗口> 全部窗口 = 窗口列表(自动化, 显示号);
+        Rect 屏幕 = 显示屏幕矩形(显示号, 全部窗口);
         List<窗口> 选中 = new ArrayList<窗口>();
         for (窗口 项 : 全部窗口) {
             if (包名.isEmpty() || 包名.equals(项.包名)) {

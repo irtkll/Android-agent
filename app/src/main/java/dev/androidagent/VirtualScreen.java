@@ -163,6 +163,12 @@ public final class VirtualScreen {
         String 包名 = 请求.optString("package", "");
         String 活动 = 请求.optString("activity", "");
         String 地址 = 请求.optString("uri", "");
+        if (包名.equals(应用.getPackageName())) {
+            /* 把 Agent 自己搬到虚拟屏，关闭虚拟屏时会把当前会话的 Activity
+             * 一起销毁；控制目标永远不应该是宿主 App 本身。 */
+            return 错误("invalid_target",
+                    "cannot launch the Agent itself on the virtual screen");
+        }
         if (包名.isEmpty() && 地址.isEmpty() && 活动.isEmpty()) {
             return 错误("missing_target",
                     "launch requires package, activity, or uri");
