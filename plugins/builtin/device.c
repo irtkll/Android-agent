@@ -7336,11 +7336,15 @@ static int 设备自授权工具(void *用户, const char *参数JSON,
                         原因);
     }
     释放命令结果(&结果);
-    工具文本(输出,
-             要无障碍 && 要通知
-                 ? "granted accessibility and notification listener"
-                 : (要无障碍 ? "granted accessibility"
-                             : "granted notification listener"));
+    const char *内容 = 要无障碍 && 要通知
+                          ? "granted accessibility and notification listener"
+                          : (要无障碍 ? "granted accessibility"
+                                      : "granted notification listener");
+    char *文本 = strdup(内容);
+    if (!文本) {
+        return 工具错误(输出, "out of memory");
+    }
+    工具文本(输出, 文本);
     return AG_OK;
 }
 

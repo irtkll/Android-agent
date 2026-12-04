@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## 修复 ADB 自动授权导致 tools.device 崩溃停用（0.7.19，2026-12-04）
+
+- 版本 0.7.19（versionCode 86）。
+- 修复 `device_self_grant` 把字符串字面量传给 `工具文本` 的问题：`工具文本` 接管指针，插件退出/下一次调用时对字面量 `free`，Scudo 报 `corrupted chunk header` 并 SIGABRT，整个 `tools.device` runner 被杀，宿主随即停用该插件。
+- 这解释了“ADB 状态读取失败、工具调用失败、设备感知不可用、点开关又跳到无障碍”：self-grant 一崩，tools.device 就被停用，后续所有 ADB 状态/后端调用都是 `-17`，UI 只能回退到系统无障碍设置。
+- 现在 self-grant 用 `strdup` 分配输出文本；插件不再崩溃。构建路径/SHA 变化时仍会清掉旧的 `disabled_plugins`，安装新版本后 tools.device 会重新加载。
+
 ## 已配对只重连，不再重复配对（0.7.18，2026-12-04）
 
 - 版本 0.7.18（versionCode 85）。
