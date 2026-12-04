@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## 虚拟屏图像回调崩溃修复（0.7.16，2026-12-04）
+
+- 版本 0.7.16（versionCode 83）。
+- 修复虚拟屏测试期间 App 进程 SIGSEGV：tombstone 指向 `VirtualScreen.处理图像`（ImageReader 回调）。关闭虚拟屏时 `ImageReader.close()` 已让 Image 的 ByteBuffer 失效，回调仍在 `copyPixelsFromBuffer`，导致 native 越界崩溃；同时原代码对 `rowStride`/`pixelStride` 只做宽松的补充像素计算，异常 stride 也会越界。
+- 现在帧复制与 `释放锁定` 共用同一把锁，`关闭中` 标志/读取器身份校验后才复制；复制前校验 `pixelStride == 4`、`rowStride` 合法且 buffer 容量足够，非法帧直接丢弃并记录 `last_error`。
+- 这是“测试期间软件停止运行、通知卡片还在”的实际原因：崩溃的是 App 进程的 `virtual-screen` 线程，前台服务/通知可能在进程重启后继续存在。
+
 ## 输入框文本改用 ADB 轮询（0.7.15，2026-12-04）
 
 - 版本 0.7.15（versionCode 82）。

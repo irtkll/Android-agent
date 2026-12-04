@@ -57,6 +57,7 @@ public final class VirtualScreen {
     private int 密度 = 默认密度;
     private int 显示号 = -1;
     private boolean 公共;
+    private boolean 关闭中;
     private String 名称 = "AndroidAgent virtual screen";
     private String 最后错误 = "";
 
@@ -118,6 +119,7 @@ public final class VirtualScreen {
             公共 = 请求.optBoolean("public", true);
             try {
                 初始化线程锁定();
+                关闭中 = false;
                 读取器 = ImageReader.newInstance(宽, 高,
                         PixelFormat.RGBA_8888, 2);
                 读取器.setOnImageAvailableListener(
@@ -339,32 +341,61 @@ public final class VirtualScreen {
             if (现在 - 上次复制时刻 < 帧间隔毫秒) {
                 return;
             }
-            上次复制时刻 = 现在;
-            Image.Plane 平面 = 图像.getPlanes()[0];
-            ByteBuffer 缓冲 = 平面.getBuffer();
-            缓冲.rewind();
-            int 像素步长 = Math.max(1, 平面.getPixelStride());
-            int 行步长 = 平面.getRowStride();
-            int 补充像素 = (行步长 - 像素步长 * 宽) / 像素步长;
-            if (补充像素 < 0) {
-                补充像素 = 0;
-            }
-            Bitmap 带边 = Bitmap.createBitmap(宽 + 补充像素, 高,
-                    Bitmap.Config.ARGB_8888);
-            带边.copyPixelsFromBuffer(缓冲);
-            Bitmap 裁剪;
-            if (补充像素 == 0) {
-                裁剪 = 带边;
-            } else {
-                裁剪 = Bitmap.createBitmap(带边, 0, 0, 宽, 高);
-                带边.recycle();
-            }
             synchronized (锁) {
+                /* 释放虚拟屏会 close ImageReader；如果回调已经拿到 Image，
+                 * 它的 ByteBuffer 在 close 后可能失效，直接 copy 会 SIGSEGV。
+                 * 复制过程放在同一把锁里，close 必须等这一帧复制完。 */
+                if (关闭中 || 显示 == null || this.读取器 != 读取器) {
+                    return;
+                }
+                Image.Plane[] 平面数组 = 图像.getPlanes();
+                if (平面数组 == null || 平面数组.length == 0) {
+                    return;
+                }
+                Image.Plane 平面 = 平面数组[0];
+                if (平面.getPixelStride() != 4) {
+                    最后错误 = "unexpected pixel stride " +
+                            平面.getPixelStride();
+                    return;
+                }
+                int 行步长 = 平面.getRowStride();
+                if (行步长 <= 0 || 行步长 % 4 != 0 ||
+                        行步长 < 宽 * 4) {
+                    最后错误 = "invalid image row stride " + 行步长;
+                    return;
+                }
+                ByteBuffer 缓冲 = 平面.getBuffer();
+                if (缓冲 == null) {
+                    return;
+                }
+                long 需要 = (long) 行步长 * 高;
+                if (需要 > Integer.MAX_VALUE ||
+                        缓冲.capacity() < 需要) {
+                    最后错误 = "image buffer is smaller than the frame";
+                    return;
+                }
+                缓冲.rewind();
+                if (缓冲.remaining() < 需要) {
+                    最后错误 = "image buffer is incomplete";
+                    return;
+                }
+                int 带边宽 = 行步长 / 4;
+                Bitmap 带边 = Bitmap.createBitmap(
+                        带边宽, 高, Bitmap.Config.ARGB_8888);
+                带边.copyPixelsFromBuffer(缓冲);
+                Bitmap 裁剪;
+                if (带边宽 == 宽) {
+                    裁剪 = 带边;
+                } else {
+                    裁剪 = Bitmap.createBitmap(带边, 0, 0, 宽, 高);
+                    带边.recycle();
+                }
                 if (最新位图 != null) {
                     最新位图.recycle();
                 }
                 最新位图 = 裁剪;
                 最后帧时刻 = 现在;
+                上次复制时刻 = 现在;
             }
         } catch (Throwable 错误) {
             synchronized (锁) {
@@ -378,6 +409,7 @@ public final class VirtualScreen {
     }
 
     private void 释放锁定() {
+        关闭中 = true;
         if (读取器 != null) {
             try {
                 读取器.setOnImageAvailableListener(null, null);
