@@ -1286,18 +1286,57 @@ static int 执行设备命令(设备状态 *状态, const char *命令, int64_t 
         }
         if (状态->ADB认证[0] &&
             strcmp(状态->ADB认证, "wireless") == 0) {
-            const char *消息 = 错误 && 错误->消息[0] ? 错误->消息 : "";
-            if (strstr(消息, "authenticate") ||
-                strstr(消息, "unauthorized") ||
-                strstr(消息, "permission") ||
-                strstr(消息, "handshake") ||
-                strstr(消息, "protocol fault") ||
-                strstr(消息, "closed")) {
+            char 失败消息[512];
+            复制字符串(失败消息,
+                        错误 && 错误->消息[0] ? 错误->消息 : "",
+                        sizeof(失败消息));
+            bool 认证失败 = strstr(失败消息, "authenticate") ||
+                            strstr(失败消息, "unauthorized") ||
+                            strstr(失败消息, "permission") ||
+                            strstr(失败消息, "handshake") ||
+                            strstr(失败消息, "protocol fault") ||
+                            strstr(失败消息, "closed");
+            /* 无线调试端口会漂移；第一个命令失败时用 mDNS 验证并换端口
+             * 重试一次，不需要模型再显式调用 device_backend。认证失败
+             * 不重试，直接走重新配对。 */
+            if (!认证失败 && 结果码 != AG_ERR_CANCELLED &&
+                刷新无线端点(状态)) {
+                fprintf(stderr,
+                        "device: adb command failed (%s); endpoint "
+                        "refreshed, retrying\n", 失败消息);
+                结果->标准输出.长度 = 0;
+                if (结果->标准输出.数据) {
+                    结果->标准输出.数据[0] = '\0';
+                }
+                结果->退出码 = -1;
+                退出码 = -1;
+                if (错误) {
+                    清空错误(错误);
+                }
+                结果码 = adb执行(&状态->内置ADB, 命令,
+                                 超时毫秒 > 0 ? 超时毫秒 : 20000,
+                                 输出上限, &结果->标准输出, &退出码,
+                                 错误);
+                if (结果码 == AG_OK) {
+                    结果->退出码 = 退出码;
+                    清洗NUL(&结果->标准输出);
+                    return AG_OK;
+                }
+                复制字符串(失败消息,
+                            错误 && 错误->消息[0] ? 错误->消息 : "",
+                            sizeof(失败消息));
+            }
+            if (strstr(失败消息, "authenticate") ||
+                strstr(失败消息, "unauthorized") ||
+                strstr(失败消息, "permission") ||
+                strstr(失败消息, "handshake") ||
+                strstr(失败消息, "protocol fault") ||
+                strstr(失败消息, "closed")) {
                 标记无线配对失效(状态, 错误);
                 return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
             }
             状态->已准备 = false;
-            if (!消息[0]) {
+            if (!失败消息[0]) {
                 设置错误(错误, AG_ERR_IO,
                         "wireless adb connection failed; turn on Wireless "
                         "debugging and retry, or re-pair if needed");

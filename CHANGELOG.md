@@ -1,5 +1,13 @@
 # 变更清单（2026-11-06）
 
+## 无线端口漂移自动重连与闹钟权限（0.7.25，2026-12-04）
+
+- 版本 0.7.25（versionCode 92）。
+- `执行设备命令` 在无线 ADB 连接失败时自动调用 `刷新无线端点`（mDNS + 已配对密钥探测）并重试一次，不再需要模型手动调用 `device_backend adb`；认证/握手失败不走重试，直接进入重新配对。
+- 端点刷新/重试写入运行日志：`device: adb command failed (...); endpoint refreshed, retrying`；Nsd 结果也追加到运行日志，便于定位端口漂移。
+- AndroidManifest 增加 `com.android.alarm.permission.SET_ALARM`，`device_system alarm_set/timer_set` 不再因缺权限失败。
+- 摄像头/麦克风感知开关未打开属于设置状态，不是权限缺失；raw_input 无 root、浮窗仅 ColorOS 属于能力边界。
+
 ## 移除感知轮询，恢复事件驱动（0.7.24，2026-12-04）
 
 - 版本 0.7.24（versionCode 91）。

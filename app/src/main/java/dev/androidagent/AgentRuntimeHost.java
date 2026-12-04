@@ -437,6 +437,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 }
                 Log.i("AgentRuntimeHost", "nsd port " + 端口 +
                         " apply=" + 切换);
+                RunLog.append("adb", "nsd port=" + 端口 +
+                        " apply=" + (切换 == null ? "null" : 切换));
             }, "adb-nsd-port").start();
         });
     }
