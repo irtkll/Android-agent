@@ -98,6 +98,9 @@ typedef struct 感知状态 {
     bool 通知可用;
     bool 原始输入可用;
     bool 界面采集启用;
+    bool 文本采集启用;
+    char 上次输入框文本[2048];
+    int64_t 下次输入框拉取毫秒;
     bool 视觉采集启用;
     bool 听觉采集启用;
     bool 麦克风听觉启用;
@@ -599,6 +602,10 @@ static void 应用状态对象(感知状态 *状态, yyjson_val *状态值)
     yyjson_val *界面采集 = yyjson_obj_get(状态值, "capture_interface");
     if (yyjson_is_bool(界面采集)) {
         状态->界面采集启用 = yyjson_get_bool(界面采集);
+    }
+    yyjson_val *文本采集 = yyjson_obj_get(状态值, "capture_text");
+    if (yyjson_is_bool(文本采集)) {
+        状态->文本采集启用 = yyjson_get_bool(文本采集);
     }
     yyjson_val *视觉采集 = yyjson_obj_get(状态值, "capture_visual");
     if (yyjson_is_bool(视觉采集)) {
@@ -1111,6 +1118,105 @@ static void 拉取原始输入(感知状态 *状态)
     释放缓冲(&响应);
 }
 
+/* 输入框文本也可以从 ADB 的 uiautomator 树里读：聚焦的 editable 节点
+ * 就是当前输入框。它不是事件流，但在模型请求/工具调用时轮询一次就能拿到
+ * 最终文本，不需要无障碍；App 侧仍按 capture_text 开关过滤。 */
+static void 拉取输入框文本(感知状态 *状态)
+{
+    if (!状态) {
+        return;
+    }
+    pthread_mutex_lock(&状态->锁);
+    bool 启用 = 状态->文本采集启用;
+    int64_t 下次 = 状态->下次输入框拉取毫秒;
+    char 上次[2048];
+    复制字符串(上次, 状态->上次输入框文本, sizeof(上次));
+    pthread_mutex_unlock(&状态->锁);
+    int64_t 现在 = 当前毫秒();
+    if (!启用 || 现在 < 下次) {
+        return;
+    }
+
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 错误;
+    清空错误(&错误);
+    int 结果 = 调用设备输入(状态, "{\"op\":\"focused_text\"}",
+                            &响应, &错误);
+    char 新文本[2048] = {0};
+    bool 有输入框 = false;
+    if (结果 == AG_OK && 响应.长度 > 0) {
+        yyjson_doc *文档 = yyjson_read(响应.数据, 响应.长度, 0);
+        if (文档) {
+            yyjson_val *根 = yyjson_doc_get_root(文档);
+            if (yyjson_is_obj(根) &&
+                yyjson_get_bool(yyjson_obj_get(根, "ok")) &&
+                yyjson_get_bool(yyjson_obj_get(根, "found"))) {
+                有输入框 = true;
+                const char *文本 = yyjson_get_str(
+                    yyjson_obj_get(根, "text"));
+                if (文本) {
+                    复制字符串(新文本, 文本, sizeof(新文本));
+                }
+            }
+            yyjson_doc_free(文档);
+        }
+    }
+    释放缓冲(&响应);
+    if (!有输入框) {
+        pthread_mutex_lock(&状态->锁);
+        状态->下次输入框拉取毫秒 = 现在 + 2000;
+        pthread_mutex_unlock(&状态->锁);
+        return;
+    }
+    if (strcmp(新文本, 上次) == 0) {
+        pthread_mutex_lock(&状态->锁);
+        状态->下次输入框拉取毫秒 = 现在 + 1000;
+        pthread_mutex_unlock(&状态->锁);
+        return;
+    }
+
+    /* 文本变化才注入；清空输入框只更新基线，不产生事件。 */
+    bool 注入成功 = false;
+    if (新文本[0]) {
+        yyjson_mut_doc *注入 = yyjson_mut_doc_new(NULL);
+        if (注入) {
+            yyjson_mut_val *根 = yyjson_mut_obj(注入);
+            yyjson_mut_doc_set_root(注入, 根);
+            yyjson_mut_obj_add_str(注入, 根, "op", "sense_inject");
+            yyjson_mut_obj_add_int(注入, 根, "timeout_ms", 5000);
+            yyjson_mut_val *事件 = yyjson_mut_arr_add_obj(注入, 根);
+            yyjson_mut_obj_add_str(注入, 事件, "kind", "type");
+            yyjson_mut_obj_add_strcpy(注入, 事件, "text", 新文本);
+            yyjson_mut_obj_add_int(注入, 事件, "time_ms", 现在);
+            size_t 长度 = 0;
+            char *请求 = yyjson_mut_write(注入, YYJSON_WRITE_NOFLAG,
+                                           &长度);
+            yyjson_mut_doc_free(注入);
+            if (请求) {
+                ag_buf 注入响应;
+                初始化缓冲(&注入响应);
+                ag_error 注入错误;
+                清空错误(&注入错误);
+                注入成功 = 调用设备控制(状态, 请求, &注入响应,
+                                        &注入错误) == AG_OK &&
+                           strstr(注入响应.数据, "\"ok\":true") != NULL;
+                释放缓冲(&注入响应);
+                free(请求);
+            }
+        }
+    } else {
+        注入成功 = true;
+    }
+    if (注入成功) {
+        pthread_mutex_lock(&状态->锁);
+        复制字符串(状态->上次输入框文本, 新文本,
+                    sizeof(状态->上次输入框文本));
+        状态->下次输入框拉取毫秒 = 现在 + 1000;
+        pthread_mutex_unlock(&状态->锁);
+    }
+}
+
 /* 从 App 拉取增量事件。必须在插件 SDK 主线程调用：官方 SDK 是单线程的，
  * 自建线程并发调用会把依赖边和反向调用卡住。 */
 typedef struct 权限状态参数 {
@@ -1281,6 +1387,7 @@ static bool 刷新事件(感知状态 *状态, ag_error *错误)
     }
     /* 先注入 ADB/root 原始输入，让随后的 sense_poll 一起返回。 */
     拉取原始输入(状态);
+    拉取输入框文本(状态);
     刷新权限状态(状态);
     刷新视觉变化(状态);
 
@@ -2416,6 +2523,7 @@ static int 感知插件应用(ag_context 上下文, const char *配置JSON,
     状态->提示启用 = true;
     状态->根输入 = true;
     状态->界面采集启用 = true;
+    状态->文本采集启用 = true;
     状态->最大事件 = 感知默认事件上限;
     状态->提示最大字符 = 感知提示默认字符;
     状态->提示保留步数 = 感知提示默认保留步数;
