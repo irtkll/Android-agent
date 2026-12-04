@@ -447,6 +447,9 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         }
         Toast.makeText(this, "正在连接设备控制…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
+            /* 上次 runner 异常可能让宿主把 tools.device 写进 disabled；
+             * 打开设备控制前先纠正，否则后面所有 ADB 工具都是 -17。 */
+            AgentRuntimeHost.确保设备插件启用(this);
             激活结果 结果 = 激活设备模式(模式);
             if (结果.错误 != null) {
                 AgentBridge.nativeDeviceTool("device_backend",

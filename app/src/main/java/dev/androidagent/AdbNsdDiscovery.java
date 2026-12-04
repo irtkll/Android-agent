@@ -27,7 +27,8 @@ public final class AdbNsdDiscovery {
     private 回调 回调函数;
     private NsdManager.DiscoveryListener 监听;
     private boolean 运行中;
-    private boolean 已找到;
+    private final java.util.Set<Integer> 已回调 =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     private final Runnable 超时任务 = this::停止;
 
     public AdbNsdDiscovery(Context context) {
@@ -54,7 +55,7 @@ public final class AdbNsdDiscovery {
             return;
         }
         运行中 = true;
-        已找到 = false;
+        已回调.clear();
         回调函数 = 回调;
         监听 = new NsdManager.DiscoveryListener() {
             @Override
@@ -80,7 +81,7 @@ public final class AdbNsdDiscovery {
 
             @Override
             public void onServiceFound(NsdServiceInfo 服务) {
-                if (服务 == null || 已找到) {
+                if (服务 == null) {
                     return;
                 }
                 try {
@@ -95,7 +96,7 @@ public final class AdbNsdDiscovery {
 
                         @Override
                         public void onServiceResolved(NsdServiceInfo 信息) {
-                            if (信息 == null || 已找到) {
+                            if (信息 == null) {
                                 return;
                             }
                             InetAddress 地址 = 信息.getHost();
@@ -107,11 +108,12 @@ public final class AdbNsdDiscovery {
                             if (主机 == null || 主机.isEmpty()) {
                                 主机 = "127.0.0.1";
                             }
-                            已找到 = true;
+                            if (!已回调.add(端口)) {
+                                return;
+                            }
                             Log.i("AdbNsdDiscovery", "found " +
                                     主机 + ":" + 端口);
                             回调 目标 = 回调函数;
-                            停止();
                             主线程.post(() -> {
                                 if (目标 != null) {
                                     目标.发现(端口);

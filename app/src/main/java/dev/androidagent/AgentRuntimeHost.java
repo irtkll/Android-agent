@@ -53,6 +53,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private boolean pumping;
     private volatile boolean 重启中;
     private int 重启次数;
+    private long 上次设备插件检查;
+    private volatile boolean 设备插件检查中;
     private boolean autoApprove;
 
     private final Runnable pump = new Runnable() {
@@ -81,6 +83,21 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 return;
             }
             重启次数 = 0;
+            Context 插件上下文 = appContext;
+            if (插件上下文 != null && !设备插件检查中) {
+                long 现在 = System.currentTimeMillis();
+                if (现在 - 上次设备插件检查 >= 5000) {
+                    上次设备插件检查 = 现在;
+                    设备插件检查中 = true;
+                    new Thread(() -> {
+                        try {
+                            确保设备插件启用(插件上下文);
+                        } finally {
+                            设备插件检查中 = false;
+                        }
+                    }, "device-plugin-watchdog").start();
+                }
+            }
             AgentBridge.nativePump();
             int delay = ui == null ? 100 : 8;
             main.postDelayed(this, delay);
@@ -132,6 +149,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         if (AgentBridge.nativeInitialized()) {
             INSTANCE.startPump();
             确保前端插件启用();
+            确保设备插件启用(context);
             同步感知采集状态(context);
             监听无线调试(context);
             尝试开启无线调试(context);
@@ -145,6 +163,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         if (成功) {
             INSTANCE.startPump();
             确保前端插件启用();
+            确保设备插件启用(context);
             同步感知采集状态(context);
             监听无线调试(context);
             尝试开启无线调试(context);
@@ -184,6 +203,41 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
             }
         } catch (Throwable 错误) {
             Log.w("AgentRuntimeHost", "frontend plugin check failed", 错误);
+        }
+    }
+
+    /** tools.device 是设备控制/ADB 状态的必需插件。它可能因为一次 runner
+     * 异常被宿主写进 disabled_plugins；这里在启动、打开开关和 5 秒看门狗
+     * 里主动纠正，避免 ADB 状态和所有设备工具永久 -17。 */
+    public static void 确保设备插件启用(Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            String json = AgentBridge.nativePlugins();
+            if (json == null) {
+                return;
+            }
+            JSONArray plugins = new JSONObject(json).optJSONArray("plugins");
+            if (plugins == null) {
+                return;
+            }
+            for (int 索引 = 0; 索引 < plugins.length(); 索引++) {
+                JSONObject 项 = plugins.optJSONObject(索引);
+                if (项 == null ||
+                        !"tools.device".equals(项.optString("id", ""))) {
+                    continue;
+                }
+                if (!项.optBoolean("enabled", true)) {
+                    AgentBridge.nativePluginSetEnabledResult(
+                            "tools.device", true);
+                    Log.i("AgentRuntimeHost",
+                            "re-enabled tools.device after runner failure");
+                }
+                return;
+            }
+        } catch (Throwable 错误) {
+            Log.w("AgentRuntimeHost", "device plugin check failed", 错误);
         }
     }
 
@@ -375,6 +429,11 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                         "device_backend", "{\"mode\":\"adb\"}");
                 if (切换 != null && 切换.contains("\"status\":0")) {
                     setDeviceEnabled(应用, true);
+                    /* 可能有旧的 mDNS 记录；这个端口能用就停止继续尝试，
+                     * 避免后续过期端口把刚建立的连接覆盖掉。 */
+                    if (nsd发现 != null) {
+                        nsd发现.停止();
+                    }
                 }
                 Log.i("AgentRuntimeHost", "nsd port " + 端口 +
                         " apply=" + 切换);
