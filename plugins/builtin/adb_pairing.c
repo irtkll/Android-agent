@@ -128,16 +128,13 @@ static void 释放SPAKE2(spake2接口 *接口)
     }
 }
 
-static int 写满(adb_tls *TLS, const void *数据, size_t 长度, int 超时毫秒,
-               ag_error *错误)
+static int 写满(adb_tls *TLS, const void *数据, size_t 长度, ag_error *错误)
 {
-    return adb_tls写(TLS, 数据, 长度,
-                    当前毫秒() + (超时毫秒 > 0 ? 超时毫秒 : 配对超时毫秒),
-                    错误);
+    return adb_tls写(TLS, 数据, 长度, 当前毫秒() + 配对超时毫秒, 错误);
 }
 
 static int 写配对包(adb_tls *TLS, uint8_t 类型, const void *负载,
-                    uint32_t 长度, int 超时毫秒, ag_error *错误)
+                    uint32_t 长度, ag_error *错误)
 {
     if (长度 == 0 || 长度 > 配对最大负载) {
         设置错误(错误, AG_ERR_LIMIT, "invalid pairing packet size");
@@ -148,22 +145,21 @@ static int 写配对包(adb_tls *TLS, uint8_t 类型, const void *负载,
     头[1] = 类型;
     uint32_t 网络长度 = htonl(长度);
     memcpy(头 + 2, &网络长度, sizeof(网络长度));
-    int 结果 = 写满(TLS, 头, sizeof(头), 超时毫秒, 错误);
+    int 结果 = 写满(TLS, 头, sizeof(头), 错误);
     if (结果 != AG_OK) {
         return 结果;
     }
-    return 写满(TLS, 负载, 长度, 超时毫秒, 错误);
+    return 写满(TLS, 负载, 长度, 错误);
 }
 
 static int 读配对包(adb_tls *TLS, uint8_t *类型, unsigned char **负载,
-                    uint32_t *长度, int 超时毫秒, ag_error *错误)
+                    uint32_t *长度, ag_error *错误)
 {
     *类型 = 0;
     *负载 = NULL;
     *长度 = 0;
     unsigned char 头[6];
-    int64_t 截止 = 当前毫秒() +
-                   (超时毫秒 > 0 ? 超时毫秒 : 配对超时毫秒);
+    int64_t 截止 = 当前毫秒() + 配对超时毫秒;
     int 结果 = adb_tls读(TLS, 头, sizeof(头), 截止, 错误);
     if (结果 != AG_OK) {
         return 结果;
@@ -191,10 +187,7 @@ static int 读配对包(adb_tls *TLS, uint8_t *类型, unsigned char **负载,
         设置错误(错误, AG_ERR_NOMEM, "out of memory");
         return AG_ERR_NOMEM;
     }
-    结果 = adb_tls读(TLS, 缓冲, 大小,
-                    当前毫秒() +
-                        (超时毫秒 > 0 ? 超时毫秒 : 配对超时毫秒),
-                    错误);
+    结果 = adb_tls读(TLS, 缓冲, 大小, 当前毫秒() + 配对超时毫秒, 错误);
     if (结果 != AG_OK) {
         free(缓冲);
         return 结果;
@@ -309,7 +302,6 @@ int adb配对(const adb配对选项 *选项, adb配对结果 *结果,
         return AG_ERR_INVALID;
     }
     memset(结果, 0, sizeof(*结果));
-    int 超时 = 选项->超时毫秒 > 0 ? 选项->超时毫秒 : 配对超时毫秒;
 
     char 配对主机[128];
     复制字符串(配对主机,
@@ -410,9 +402,9 @@ int adb配对(const adb配对选项 *选项, adb配对结果 *结果,
     unsigned char *对方消息 = NULL;
     uint32_t 对方长 = 0;
     结果码 = 写配对包(&TLS, 配对类型SPAKE2, 我方消息,
-                      (uint32_t)我方长, 超时, 错误);
+                      (uint32_t)我方长, 错误);
     if (结果码 == AG_OK) {
-        结果码 = 读配对包(&TLS, &类型, &对方消息, &对方长, 超时, 错误);
+        结果码 = 读配对包(&TLS, &类型, &对方消息, &对方长, 错误);
     }
     if (结果码 == AG_OK && 类型 != 配对类型SPAKE2) {
         设置错误(错误, AG_ERR_INVALID,
@@ -465,13 +457,12 @@ int adb配对(const adb配对选项 *选项, adb配对结果 *结果,
                            &密文长度, 错误);
     if (结果码 == AG_OK) {
         结果码 = 写配对包(&TLS, 配对类型PEERINFO, 密文,
-                          (uint32_t)密文长度, 超时, 错误);
+                          (uint32_t)密文长度, 错误);
     }
     unsigned char *对方密文 = NULL;
     uint32_t 对方密文长 = 0;
     if (结果码 == AG_OK) {
-        结果码 = 读配对包(&TLS, &类型, &对方密文, &对方密文长, 超时,
-                          错误);
+        结果码 = 读配对包(&TLS, &类型, &对方密文, &对方密文长, 错误);
     }
     if (结果码 == AG_OK && 类型 != 配对类型PEERINFO) {
         设置错误(错误, AG_ERR_INVALID,

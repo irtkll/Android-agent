@@ -17,7 +17,6 @@ typedef struct adb配对选项 {
     int 配对端口;       /* 0 表示通过 mDNS 自动发现 */
     char 配对码[64];
     int 连接端口;       /* 0 表示配对成功后通过 mDNS 自动发现 */
-    int 超时毫秒;       /* 0 表示默认 30 秒；端口扫描试探用更短值 */
 } adb配对选项;
 
 typedef struct adb配对结果 {
