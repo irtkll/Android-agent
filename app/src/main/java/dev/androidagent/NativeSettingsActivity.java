@@ -652,10 +652,12 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         TextView 说明 = new TextView(this);
         说明.setText((已配对 ? "当前已有配对记录；重新配对会替换它。\n\n" : "") +
                 "1. 打开系统“无线调试”，点“使用配对码配对设备”，" +
-                "屏幕上会显示 6 位配对码。\n" +
-                "2. 可下拉通知栏，在“无线调试配对”通知里直接输入配对码；" +
-                "也可以回到这里输入。地址留空会自动发现配对端口。\n" +
-                "3. 配对成功后会自动连接无线调试端口。\n\n" +
+                "会弹出一个窗口，里面有 WLAN 配对码和 IP 地址和端口。\n" +
+                "2. 把 6 位配对码填到下面；把弹窗里的 IP:端口 也填到“配对地址”。" +
+                "这个端口通常不是无线调试主页显示的端口。\n" +
+                "3. 配对地址留空会尝试自动发现；OnePlus 等 ROM 的 mDNS 经常超时，" +
+                "手动填更快。\n" +
+                "4. 配对成功后会自动连接无线调试连接端口。\n\n" +
                 "如果系统无线调试开关打不开，请先临时断开 VPN（如 " +
                 "Tailscale）再开启；系统的 Wi-Fi 检测会被 VPN 网络误判。");
         说明.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -669,10 +671,15 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         内容.addView(配对码);
 
         EditText 地址 = new EditText(this);
-        地址.setHint("配对地址 IP:端口（可选）");
+        地址.setHint("配对地址 IP:端口（系统配对弹窗里的，例如 192.168.2.141:41283）");
         地址.setInputType(InputType.TYPE_CLASS_TEXT);
         内容.addView(地址);
 
+        AdbNsdDiscovery 配对发现 = new AdbNsdDiscovery(this, 60000);
+        int 已有配对端口 = AgentRuntimeHost.配对端口();
+        if (已有配对端口 > 0) {
+            地址.setText("127.0.0.1:" + 已有配对端口);
+        }
         androidx.appcompat.app.AlertDialog 对话框 =
                 new MaterialAlertDialogBuilder(this)
                         .setTitle("配对 Android 11 无线调试")
@@ -681,6 +688,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                         .setNeutralButton("打开系统设置", null)
                         .setNegativeButton("取消", null)
                         .create();
+        对话框.setOnDismissListener(忽略 -> 配对发现.停止());
         对话框.setOnShowListener(忽略 -> 对话框
                 .getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
@@ -715,6 +723,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                         }
                     }
                     v.setEnabled(false);
+                    配对发现.停止();
                     Toast.makeText(this, "正在配对，请保持无线调试页面开启…",
                             Toast.LENGTH_LONG).show();
                     JSONObject 参数 = 参数对象("code", 码);
@@ -724,6 +733,18 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                     开始配对(对话框, 参数);
                 }));
         对话框.show();
+        配对发现.开始(this, AdbNsdDiscovery.配对服务类型, 端口 -> {
+            if (!对话框.isShowing() || 端口 <= 0 || 端口 > 65535) {
+                return;
+            }
+            if (!地址.getText().toString().trim().isEmpty()) {
+                return;
+            }
+            地址.setText("127.0.0.1:" + 端口);
+            AgentRuntimeHost.记录配对端口(端口);
+            Toast.makeText(this, "已自动发现配对端口 " + 端口,
+                    Toast.LENGTH_SHORT).show();
+        });
         对话框.getButton(androidx.appcompat.app.AlertDialog.BUTTON_NEUTRAL)
                 .setOnClickListener(v -> 打开无线调试设置());
     }
@@ -748,10 +769,16 @@ public final class NativeSettingsActivity extends AppCompatActivity {
             工具结果 配对 = 调用设备工具("device_adb_pair", 参数);
             if (配对.数据 == null) {
                 String 原因 = 配对.错误 == null ? "未知错误" : 配对.错误;
+                if (原因.contains("pairing service") ||
+                        原因.contains("mDNS") ||
+                        原因.contains("timeout")) {
+                    原因 += "；请把系统“与设备配对”弹窗里的 IP:端口 填到“配对地址”再试";
+                }
+                final String 显示原因 = 原因;
                 runOnUiThread(() -> {
                     ADB操作中 = false;
                     ADB期望认证 = null;
-                    Toast.makeText(this, "配对失败：" + 原因,
+                    Toast.makeText(this, "配对失败：" + 显示原因,
                             Toast.LENGTH_LONG).show();
                     对话框.dismiss();
                     刷新ADB状态();

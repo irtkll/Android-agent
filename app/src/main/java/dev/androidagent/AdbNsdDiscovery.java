@@ -19,10 +19,11 @@ public final class AdbNsdDiscovery {
         void 发现(int 端口);
     }
 
-    private static final String 服务类型 = "_adb-tls-connect._tcp";
-    private static final int 超时毫秒 = 20000;
+    private static final String 连接服务类型 = "_adb-tls-connect._tcp";
+    public static final String 配对服务类型 = "_adb-tls-pairing._tcp";
     private final NsdManager 管理器;
     private final Handler 主线程 = new Handler(Looper.getMainLooper());
+    private final int 超时毫秒;
     private 回调 回调函数;
     private NsdManager.DiscoveryListener 监听;
     private boolean 运行中;
@@ -30,12 +31,23 @@ public final class AdbNsdDiscovery {
     private final Runnable 超时任务 = this::停止;
 
     public AdbNsdDiscovery(Context context) {
+        this(context, 20000);
+    }
+
+    public AdbNsdDiscovery(Context context, int 超时毫秒) {
         管理器 = (NsdManager) context.getApplicationContext()
                 .getSystemService(Context.NSD_SERVICE);
+        this.超时毫秒 = 超时毫秒 > 0 ? 超时毫秒 : 20000;
     }
 
     public synchronized void 开始(Context context, 回调 回调) {
-        if (Build.VERSION.SDK_INT < 30 || 管理器 == null || 回调 == null) {
+        开始(context, 连接服务类型, 回调);
+    }
+
+    /** 服务类型可指定：连接用 _adb-tls-connect，配对用 _adb-tls-pairing。 */
+    public synchronized void 开始(Context context, String 类型, 回调 回调) {
+        if (Build.VERSION.SDK_INT < 30 || 管理器 == null || 回调 == null ||
+                类型 == null || 类型.isEmpty()) {
             return;
         }
         if (运行中) {
@@ -117,7 +129,7 @@ public final class AdbNsdDiscovery {
             }
         };
         try {
-            管理器.discoverServices(服务类型,
+            管理器.discoverServices(类型,
                     NsdManager.PROTOCOL_DNS_SD, 监听);
             主线程.postDelayed(超时任务, 超时毫秒);
         } catch (Throwable 错误) {

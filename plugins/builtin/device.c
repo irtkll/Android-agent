@@ -7137,7 +7137,57 @@ static int 设备ADB配对工具(void *用户, const char *参数JSON,
 
     adb配对结果 配对结果;
     int 结果码 = adb配对(&选项, &配对结果, 错误);
+    if (结果码 != AG_OK && 选项.配对端口 <= 0 &&
+        (!选项.配对主机[0] || 是本机网络地址(选项.配对主机))) {
+        /* 这台 OnePlus 的原生 mDNS 对 _adb-tls-pairing 经常超时；系统配对
+         * 弹窗打开时配对服务只在本地临时端口上。扫描回环端口并逐个尝试
+         * 配对协议，通常只有配对端口和无线调试连接端口，代价很小。
+         * 显式填了配对端口的调用不扫描。 */
+        int 候选[8];
+        int 数量 = 探测本机监听端口(32768, 60999, 候选, 8);
+        fprintf(stderr, "device: pairing scan candidates=%d\n", 数量);
+        for (int 索引 = 0; 索引 < 数量; 索引++) {
+            int 端口 = 候选[索引];
+            if (端口 == 状态->ADB无线端口 ||
+                端口 == 状态->ADB端口) {
+                continue;
+            }
+            adb配对选项 尝试 = 选项;
+            尝试.配对端口 = 端口;
+            尝试.超时毫秒 = 3000;
+            ag_error 尝试错误;
+            清空错误(&尝试错误);
+            int 尝试结果 = adb配对(&尝试, &配对结果, &尝试错误);
+            if (尝试结果 == AG_OK) {
+                结果码 = AG_OK;
+                if (错误) {
+                    清空错误(错误);
+                }
+                fprintf(stderr, "device: paired via scanned port %d\n",
+                        端口);
+                break;
+            }
+            if (尝试结果 == AG_ERR_PERMISSION) {
+                /* 配对服务找到了，但配对码不对；不要再试其他端口。 */
+                结果码 = 尝试结果;
+                if (错误) {
+                    *错误 = 尝试错误;
+                }
+                break;
+            }
+        }
+        if (结果码 != AG_OK && (!错误 || !错误->消息[0])) {
+            设置错误(错误, AG_ERR_IO,
+                    "no adb pairing service found; open Wireless debugging > "
+                    "Pair device with pairing code, and enter the IP:port "
+                    "shown in that dialog if auto-discovery keeps failing");
+        }
+    }
     if (结果码 != AG_OK) {
+        if (错误 && !错误->消息[0]) {
+            设置错误(错误, 结果码, "adb pairing failed (status %d)",
+                    结果码);
+        }
         return 结果码;
     }
     adb无线配置 无线;

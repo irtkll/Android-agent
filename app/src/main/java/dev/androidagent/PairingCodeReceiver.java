@@ -41,6 +41,10 @@ public final class PairingCodeReceiver extends BroadcastReceiver {
             JSONObject 参数 = new JSONObject();
             try {
                 参数.put("code", 配对码);
+                int 配对端口 = AgentRuntimeHost.配对端口();
+                if (配对端口 > 0) {
+                    参数.put("pair_port", 配对端口);
+                }
             } catch (Exception ignored) {
                 PairingNotification.update(应用, "无线调试配对失败",
                         "参数错误");
@@ -48,6 +52,7 @@ public final class PairingCodeReceiver extends BroadcastReceiver {
             }
             String 原始 = AgentBridge.nativeDeviceTool("device_adb_pair",
                     参数.toString());
+            AgentRuntimeHost.清空配对端口();
             boolean 成功 = 原始 != null && 原始.contains("\"status\":0");
             if (!成功) {
                 String 原因 = "配对失败";
@@ -63,6 +68,11 @@ public final class PairingCodeReceiver extends BroadcastReceiver {
                         }
                     } catch (Exception ignored) {
                     }
+                }
+                if (原因.contains("pairing service") ||
+                        原因.contains("mDNS") ||
+                        原因.contains("timeout")) {
+                    原因 += "；请到 App 的设置 → 配对卡片，把系统配对弹窗里的 IP:端口 一起填入";
                 }
                 PairingNotification.update(应用, "无线调试配对失败", 原因);
                 return;

@@ -222,7 +222,15 @@ static ssl接口 *加载接口(ag_error *错误)
         return NULL;
     }
     for (size_t 索引 = 0; 索引 < sizeof(候选) / sizeof(候选[0]); 索引++) {
-        接口->库 = dlopen(候选[索引], RTLD_NOW | RTLD_LOCAL);
+        /* getevent 采集线程也会建立 TLS 连接；线程退出时 Bionic 会调用
+         * OpenSSL 注册的线程局部 destructor。若这里 dlclose 卸载了
+         * libssl，destructor 的代码地址已经无效，线程退出会 SIGSEGV，
+         * 直接把整个 tools.device runner 打掉。系统库保持常驻即可。 */
+#ifndef RTLD_NODELETE
+#define RTLD_NODELETE 0
+#endif
+        接口->库 = dlopen(候选[索引],
+                          RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
         if (接口->库) {
             break;
         }

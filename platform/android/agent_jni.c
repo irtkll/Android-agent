@@ -808,6 +808,46 @@ static void 追加禁用列表(yyjson_mut_doc *文档, yyjson_mut_val *目标,
     }
 }
 
+static bool 插件列表一致(yyjson_val *旧列表, yyjson_val *新列表)
+{
+    if (!yyjson_is_arr(旧列表) || !yyjson_is_arr(新列表) ||
+        yyjson_arr_size(旧列表) != yyjson_arr_size(新列表)) {
+        return false;
+    }
+    size_t 数量 = yyjson_arr_size(新列表);
+    for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+        yyjson_val *新项 = yyjson_arr_get(新列表, 索引);
+        const char *标识 = yyjson_get_str(yyjson_obj_get(新项, "id"));
+        if (!标识 || !*标识) {
+            return false;
+        }
+        yyjson_val *旧项 = NULL;
+        for (size_t 旧索引 = 0; 旧索引 < 数量; 旧索引++) {
+            yyjson_val *候选 = yyjson_arr_get(旧列表, 旧索引);
+            const char *候选标识 =
+                yyjson_get_str(yyjson_obj_get(候选, "id"));
+            if (候选标识 && strcmp(候选标识, 标识) == 0) {
+                旧项 = 候选;
+                break;
+            }
+        }
+        if (!旧项) {
+            return false;
+        }
+        const char *新路径 = yyjson_get_str(yyjson_obj_get(新项, "path"));
+        const char *旧路径 = yyjson_get_str(yyjson_obj_get(旧项, "path"));
+        const char *新SHA = yyjson_get_str(yyjson_obj_get(新项, "sha256"));
+        const char *旧SHA = yyjson_get_str(yyjson_obj_get(旧项, "sha256"));
+        if (!新路径 || !旧路径 || strcmp(新路径, 旧路径) != 0) {
+            return false;
+        }
+        if (!新SHA || !旧SHA || strcmp(新SHA, 旧SHA) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static char *构造主机配置(const char *文件目录, const char *库目录,
                           bool 根模式)
 {
@@ -854,6 +894,13 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
         const char *构建 = yyjson_is_str(旧构建)
                                ? yyjson_get_str(旧构建) : NULL;
         保留禁用 = 构建 && strcmp(构建, AGENT_BUILD_ID) == 0;
+        /* debug 与 release 共用 versionCode，单看 build_id 会把上次构建
+         * 因 SHA/路径不匹配自动禁用的插件带进新构建。插件列表（路径和
+         * SHA-256）变了就丢弃旧的 disabled_plugins。 */
+        if (保留禁用) {
+            保留禁用 = 插件列表一致(
+                yyjson_obj_get(旧根, "plugins"), 源插件);
+        }
     }
 
     yyjson_mut_doc *文档 = yyjson_mut_doc_new(NULL);

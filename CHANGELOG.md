@@ -1,5 +1,13 @@
 # 变更清单（2026-11-06）
 
+## 无线配对通知与 getevent 线程崩溃修复（0.7.11，2026-12-04）
+
+- 版本 0.7.11（versionCode 78）。
+- 修复 `tools.device` runner 在 getevent 采集线程退出时 SIGSEGV：`adb_tls关闭` 会 `dlclose(libssl)`，Bionic 随后执行 OpenSSL 的线程局部析构函数时跳进已卸载代码。现在 libssl 以 `RTLD_NODELETE` 常驻，线程正常退出不再打崩插件。
+- 配套修复：插件崩溃后宿主会把 `tools.device` 写进 `disabled_plugins`；debug/release 共用 versionCode 时旧禁用状态会被带进新构建，导致后续 `device_adb_pair`/`device_backend` 全部 `-17`。现在插件路径或 SHA-256 变化时清空旧禁用列表。
+- 无线配对按 Shizuku 的方式使用系统 `NsdManager` 发现 `_adb-tls-pairing._tcp`，缓存配对端口并传给通知里的配对码入口；在通知里只输 6 位码即可配对，不再依赖原生 mDNS。配对对话框仍保留手动 `IP:端口` 输入和本机端口扫描兜底。
+- 配对失败回执带真实状态码，不再只显示“配对失败”。
+
 ## 设备工具阻塞与总开关响应修复（0.7.10，2026-12-04）
 
 - 版本 0.7.10（versionCode 77）。

@@ -41,6 +41,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private static final AgentRuntimeHost INSTANCE = new AgentRuntimeHost();
     private static ContentObserver 无线调试观察者;
     private static AdbNsdDiscovery nsd发现;
+    private static AdbNsdDiscovery 配对发现;
+    private static volatile int 配对端口;
     private static volatile long 上次无线刷新;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -354,6 +356,38 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                         " apply=" + 切换);
             }, "adb-nsd-port").start();
         });
+    }
+
+    /** 配对服务只在系统“与设备配对”弹窗打开时短暂广播；连接服务的
+     * NsdManager 发现不能代替它。这里单独维护一个长时间配对发现，结果
+     * 供配对通知/对话框直接使用，避免依赖原生 mDNS。 */
+    public static synchronized void 开始配对发现(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        配对端口 = 0;
+        Context 应用 = context.getApplicationContext();
+        if (配对发现 == null) {
+            配对发现 = new AdbNsdDiscovery(应用, 60000);
+        } else {
+            配对发现.停止();
+        }
+        配对发现.开始(应用, AdbNsdDiscovery.配对服务类型,
+                端口 -> 配对端口 = 端口);
+    }
+
+    public static int 配对端口() {
+        return 配对端口;
+    }
+
+    public static void 记录配对端口(int 端口) {
+        if (端口 > 0 && 端口 <= 65535) {
+            配对端口 = 端口;
+        }
+    }
+
+    public static void 清空配对端口() {
+        配对端口 = 0;
     }
 
     /** Shizuku 同款 NsdManager 发现；找到端口后写入插件并重连。 */
