@@ -337,6 +337,13 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         return 小写.contains("not paired") ||
                 小写.contains("pairing") ||
                 小写.contains("re-pair") ||
+                小写.contains("authenticate") ||
+                小写.contains("unauthorized") ||
+                小写.contains("handshake") ||
+                小写.contains("permission") ||
+                小写.contains("protocol fault") ||
+                小写.contains("tls") ||
+                小写.contains("closed") ||
                 错误.contains("未配对") ||
                 错误.contains("配对");
     }
@@ -460,9 +467,17 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                     Toast.makeText(this, "设备控制已启用：" + 设备模式名称(),
                             Toast.LENGTH_LONG).show();
                 } else if (AgentRuntimeHost.是无线模式(模式)) {
-                    /* 无线没连上，不管是未配对、端口变了还是系统无线调试
-                     * 没开，都必须把用户带到系统页面。 */
-                    自动进入无线配对();
+                    /* 已经配对过、系统配对列表里还有本 App 的 key 时，
+                     * 端口变了只需要重新发现连接端口，不能再弹配对；
+                     * 只有配对被撤销/认证失败才进入配对流程。 */
+                    if (结果.需要配对 || !缓存已配对()) {
+                        自动进入无线配对();
+                    } else {
+                        Toast.makeText(this,
+                                "无线调试已配对，正在重新发现连接端口…",
+                                Toast.LENGTH_LONG).show();
+                        重试无线连接();
+                    }
                 } else {
                     Toast.makeText(this,
                             "无法启用设备控制：" + 结果.错误,
@@ -576,6 +591,11 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         new Thread(() -> {
             工具结果 发现 = 调用设备工具("device_adb_config",
                     参数对象("action", "discover"));
+            if (发现.数据 == null) {
+                /* 原生 mDNS 有时会拿到旧端口；让系统 NsdManager 再发现一次，
+                 * 回调里会 set_port + device_backend。 */
+                AgentRuntimeHost.重新发现无线端口(this);
+            }
             工具结果 后端 = 发现.数据 == null ? null : 调用设备工具(
                     "device_backend", 参数对象("mode", "adb"));
             String 原因 = 发现.数据 == null

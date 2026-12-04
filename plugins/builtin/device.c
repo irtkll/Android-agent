@@ -1111,17 +1111,48 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
 /* 无线调试端口会在 adbd 重启后变化；连接失败时用 mDNS 刷新一次并落盘，
  * 让 App 重启/无线调试重开后能自愈，不需要重新配对。 */
 
+/* mDNS 可能返回旧端口；只有用已配对密钥真正打开一次 ADB shell，
+ * 才能确认它仍是当前无线调试连接端口。 */
+static bool 验证无线端口(设备状态 *状态, int 端口)
+{
+    if (!状态 || 端口 <= 0 || 端口 > 65535) {
+        return false;
+    }
+    adb客户端 临时;
+    memset(&临时, 0, sizeof(临时));
+    复制字符串(临时.主机, "127.0.0.1", sizeof(临时.主机));
+    临时.端口 = 端口;
+    临时.使用TLS = true;
+    复制字符串(临时.密钥路径, 状态->ADB密钥,
+                sizeof(临时.密钥路径));
+    ag_buf 输出;
+    初始化缓冲(&输出);
+    ag_error 错误;
+    清空错误(&错误);
+    int 退出码 = -1;
+    int 结果码 = adb执行(&临时, "echo androidagent-adb-ok", 3000,
+                          4096, &输出, &退出码, &错误);
+    adb客户端关闭连接(&临时);
+    释放缓冲(&输出);
+    fprintf(stderr, "device: probe 127.0.0.1:%d rc=%d exit=%d\n",
+            端口, 结果码, 退出码);
+    return 结果码 == AG_OK && 退出码 == 0;
+}
+
 /* 端口变化后重新落盘，同时关闭旧 TLS transport，避免继续用死连接。 */
 static bool 采用无线端口(设备状态 *状态, int 端口, const char *来源)
 {
     if (!状态 || 端口 <= 0 || 端口 > 65535) {
         return false;
     }
-    停止原始输入线程(状态);
     if (状态->ADB无线端口 == 端口 &&
         strcmp(状态->ADB无线主机, "127.0.0.1") == 0) {
         return false;
     }
+    if (!验证无线端口(状态, 端口)) {
+        return false;
+    }
+    停止原始输入线程(状态);
     adb客户端关闭连接(&状态->内置ADB);
     状态->ADB无线端口 = 端口;
     复制字符串(状态->ADB无线主机, "127.0.0.1",
@@ -6891,6 +6922,13 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
         }
         if (端口 <= 0 && 发现码 != AG_OK) {
             return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+        }
+        if (!验证无线端口(状态, 端口)) {
+            设置错误(错误, AG_ERR_IO,
+                    "discovered wireless port %d is not reachable with the "
+                    "paired key; the system may have changed its connect port",
+                    端口);
+            return AG_ERR_IO;
         }
         无线.端口 = 端口;
         if (!无线.主机[0]) {

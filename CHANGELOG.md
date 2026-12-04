@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## 已配对只重连，不再重复配对（0.7.18，2026-12-04）
+
+- 版本 0.7.18（versionCode 85）。
+- 已配对（`paired=true` 且系统配对列表仍保留本 App key）时，`device_backend` 连接失败只重新发现连接端口，不再自动弹出配对对话框；只有未配对或认证/握手被撤销时才进入配对流程。
+- `device_adb_config discover` 和 `刷新无线端点` 现在会用已配对密钥真正打开一次 ADB shell 验证端口；mDNS/Nsd 返回的旧端口不再被写回，避免反复连接 40845 这类过期端口。
+- 原生 mDNS 拿不到有效端口时，设置页会调用系统 `NsdManager` 重新发现 `_adb-tls-connect._tcp`，回调里 `set_port` + `device_backend` 并恢复设备控制开关。
+
 ## ADB 自动授权感知权限（0.7.17，2026-12-04）
 
 - 版本 0.7.17（versionCode 84）。

@@ -373,6 +373,9 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                 }
                 String 切换 = AgentBridge.nativeDeviceTool(
                         "device_backend", "{\"mode\":\"adb\"}");
+                if (切换 != null && 切换.contains("\"status\":0")) {
+                    setDeviceEnabled(应用, true);
+                }
                 Log.i("AgentRuntimeHost", "nsd port " + 端口 +
                         " apply=" + 切换);
             }, "adb-nsd-port").start();
@@ -409,6 +412,11 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
 
     public static void 清空配对端口() {
         配对端口 = 0;
+    }
+
+    /** 已配对但连接端口变化时，重新用 NsdManager 发现连接端口。 */
+    public static void 重新发现无线端口(Context context) {
+        开始Nsd发现(context);
     }
 
     /** Shizuku 同款 NsdManager 发现；找到端口后写入插件并重连。 */
