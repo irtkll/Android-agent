@@ -114,7 +114,6 @@ typedef struct 设备状态 {
     int 虚拟屏幕高;
     int 虚拟屏幕密度;
     adb客户端 内置ADB;
-    int64_t 下次端口扫描毫秒;
     /* ADB getevent 被动输入流；独立 adb 客户端，不能和工具命令抢同一
      * transport 的锁。线程只做 socket I/O，不调用插件接口。 */
     adb客户端 原始输入ADB;
@@ -1112,82 +1111,6 @@ static int 准备后端(设备状态 *状态, const ag_tool_exec *执行,
 /* 无线调试端口会在 adbd 重启后变化；连接失败时用 mDNS 刷新一次并落盘，
  * 让 App 重启/无线调试重开后能自愈，不需要重新配对。 */
 
-#define 端口扫描批次 192
-#define 端口扫描预算毫秒 2000
-
-/* 非阻塞并行探测本机回环端口。Android 的 adbd 无线调试端口落在临时端口
- * 范围；mDNS 在这台 OnePlus ROM 上经常超时，系统属性又读不到，扫描是
- * 最后一道自愈路径。只返回已建立 TCP 的候选，ADB/TLS 由调用方验证。 */
-static int 探测本机监听端口(int 起始端口, int 结束端口, int *候选,
-                            int 候选上限)
-{
-    if (!候选 || 候选上限 <= 0 || 起始端口 <= 0 ||
-        结束端口 < 起始端口) {
-        return 0;
-    }
-    int 数量 = 0;
-    int64_t 截止 = 当前毫秒() + 端口扫描预算毫秒;
-    int 端口 = 起始端口;
-    while (端口 <= 结束端口 && 数量 < 候选上限 &&
-           当前毫秒() < 截止) {
-        struct pollfd 轮询[端口扫描批次];
-        int 轮询端口[端口扫描批次];
-        int 批次 = 0;
-        for (; 端口 <= 结束端口 && 批次 < 端口扫描批次; 端口++) {
-            int 描述符 = socket(AF_INET, SOCK_STREAM, 0);
-            if (描述符 < 0) {
-                continue;
-            }
-            int 标志 = fcntl(描述符, F_GETFL, 0);
-            if (标志 < 0) {
-                close(描述符);
-                continue;
-            }
-            (void)fcntl(描述符, F_SETFL, 标志 | O_NONBLOCK);
-            struct sockaddr_in 地址;
-            memset(&地址, 0, sizeof(地址));
-            地址.sin_family = AF_INET;
-            地址.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            地址.sin_port = htons((uint16_t)端口);
-            int 连接 = connect(描述符, (struct sockaddr *)&地址,
-                               sizeof(地址));
-            if (连接 == 0) {
-                if (数量 < 候选上限) {
-                    候选[数量++] = 端口;
-                }
-                close(描述符);
-                continue;
-            }
-            if (errno != EINPROGRESS && errno != EALREADY) {
-                close(描述符);
-                continue;
-            }
-            轮询[批次].fd = 描述符;
-            轮询[批次].events = POLLOUT;
-            轮询[批次].revents = 0;
-            轮询端口[批次] = 端口;
-            批次++;
-        }
-        if (批次 <= 0) {
-            continue;
-        }
-        int 就绪 = poll(轮询, (nfds_t)批次, 30);
-        for (int 索引 = 0; 索引 < 批次; 索引++) {
-            if (就绪 > 0 && 轮询[索引].revents != 0 && 数量 < 候选上限) {
-                int 套接字错误 = 0;
-                socklen_t 长度 = sizeof(套接字错误);
-                if (getsockopt(轮询[索引].fd, SOL_SOCKET, SO_ERROR,
-                               &套接字错误, &长度) == 0 &&
-                    套接字错误 == 0) {
-                    候选[数量++] = 轮询端口[索引];
-                }
-            }
-            close(轮询[索引].fd);
-        }
-    }
-    return 数量;
-}
-
 /* 端口变化后重新落盘，同时关闭旧 TLS transport，避免继续用死连接。 */
 static bool 采用无线端口(设备状态 *状态, int 端口, const char *来源)
 {
@@ -1224,48 +1147,6 @@ static bool 采用无线端口(设备状态 *状态, int 端口, const char *来
     return true;
 }
 
-/* 扫描 + TLS/ADB 探测。只在显式后端激活/发现路径调用，并做 10 秒退避；
- * 不放在 device.input/status 这类读接口里。 */
-static bool 扫描本机ADB端口(设备状态 *状态)
-{
-    if (!状态 || !状态->ADB无线已配对 ||
-        strcmp(状态->ADB认证, "wireless") != 0) {
-        return false;
-    }
-    int64_t 现在 = 当前毫秒();
-    if (现在 < 状态->下次端口扫描毫秒) {
-        return false;
-    }
-    状态->下次端口扫描毫秒 = 现在 + 10000;
-    int 候选[4];
-    int 数量 = 探测本机监听端口(32768, 60999, 候选, 4);
-    for (int 索引 = 0; 索引 < 数量; 索引++) {
-        if (候选[索引] == 状态->ADB无线端口) {
-            continue;
-        }
-        adb客户端 临时;
-        memset(&临时, 0, sizeof(临时));
-        复制字符串(临时.主机, "127.0.0.1", sizeof(临时.主机));
-        临时.端口 = 候选[索引];
-        临时.使用TLS = true;
-        复制字符串(临时.密钥路径, 状态->ADB密钥,
-                    sizeof(临时.密钥路径));
-        ag_buf 输出;
-        初始化缓冲(&输出);
-        ag_error 探测错误;
-        清空错误(&探测错误);
-        int 退出码 = -1;
-        int 结果码 = adb执行(&临时, "echo androidagent-adb-ok", 3000,
-                              4096, &输出, &退出码, &探测错误);
-        adb客户端关闭连接(&临时);
-        释放缓冲(&输出);
-        if (结果码 == AG_OK && 退出码 == 0) {
-            return 采用无线端口(状态, 候选[索引], "scan");
-        }
-    }
-    return false;
-}
-
 static bool 刷新无线端点(设备状态 *状态)
 {
     if (strcmp(状态->ADB认证, "wireless") != 0 ||
@@ -1295,13 +1176,12 @@ static bool 刷新无线端点(设备状态 *状态)
         端口 = 属性端口;
     }
     if (端口 <= 0 && 发现码 != AG_OK) {
-        return 扫描本机ADB端口(状态);
+        return false;
     }
     if (端口 > 0 && 端口 <= 65535 && 端口 != 状态->ADB无线端口) {
         return 采用无线端口(状态, 端口, "mDNS");
     }
-    /* mDNS 返回的还是旧端口（或没有结果）时，回环扫描一次当前 adbd。 */
-    return 扫描本机ADB端口(状态);
+    return false;
 }
 
 /* 切换后端时做一次真实连通性探测，避免设置页保存一个不可用的 ADB 端点。 */
@@ -7010,13 +6890,7 @@ static int 设备ADB配置工具(void *用户, const char *参数JSON,
             端口 = 属性端口;
         }
         if (端口 <= 0 && 发现码 != AG_OK) {
-            /* mDNS 在部分 ROM（包括这台 OnePlus）会稳定超时；系统属性
-             * 又为空。回环扫描是最后兜底，成功后直接采用新端口。 */
-            if (本机 && 扫描本机ADB端口(状态)) {
-                端口 = 状态->ADB无线端口;
-            } else {
-                return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
-            }
+            return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
         }
         无线.端口 = 端口;
         if (!无线.主机[0]) {

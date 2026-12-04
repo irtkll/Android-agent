@@ -1,5 +1,12 @@
 # 变更清单（2026-11-06）
 
+## 对齐 Shizuku：连接端口只用 Nsd/mDNS（0.7.13，2026-12-04）
+
+- 版本 0.7.13（versionCode 80）。
+- 移除无线调试**连接端口**的本机扫描：连接端口只来自系统属性 `service.adb.tls.port`、`NsdManager`/`_adb-tls-connect._tcp`（App 启动/无线调试变化时）或用户显式 `set_port`。不再扫描 32768–60999。
+- 配对端口同样只走 `NsdManager`/`_adb-tls-pairing._tcp` 或手动 `IP:端口`（0.7.12 已移除配对扫描）。
+- 保留 `device_adb_config set_port` 和保存的端点作为确定性手动兜底；nsd/mDNS 成功时自动更新。
+
 ## 无线配对简化（0.7.12，2026-12-04）
 
 - 版本 0.7.12（versionCode 79）。
