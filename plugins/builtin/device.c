@@ -10185,64 +10185,6 @@ static int 设备输入请求(void *用户, const char *请求JSON, ag_buf *响�
             if (文档) yyjson_doc_free(文档);
             return AG_ERR_NOMEM;
         }
-    } else if (strcmp(操作, "focused_text") == 0) {
-        /* ADB 也能读输入框文本：uiautomator 树里的 focused/editable 节点
-         * 就是当前输入框。被动感知用它做轮询兜底，不需要无障碍。 */
-        yyjson_mut_doc *快照 = 生成界面快照JSON(状态, 100);
-        if (!快照) {
-            if (文档) yyjson_doc_free(文档);
-            return AG_ERR_NOMEM;
-        }
-        const char *选中文本 = NULL;
-        const char *选中包 = NULL;
-        const char *选中类 = NULL;
-        yyjson_mut_val *快照根 = yyjson_mut_doc_get_root(快照);
-        yyjson_mut_val *节点数组 = yyjson_mut_obj_get(快照根, "nodes");
-        if (yyjson_mut_is_arr(节点数组)) {
-            size_t 数量 = yyjson_mut_arr_size(节点数组);
-            for (size_t 索引 = 0; 索引 < 数量; 索引++) {
-                yyjson_mut_val *节点 = yyjson_mut_arr_get(节点数组, 索引);
-                if (!yyjson_mut_get_bool(
-                        yyjson_mut_obj_get(节点, "editable"))) {
-                    continue;
-                }
-                const char *文本 = yyjson_mut_get_str(
-                    yyjson_mut_obj_get(节点, "text"));
-                if (!文本 || !*文本) {
-                    continue;
-                }
-                bool 聚焦 = yyjson_mut_get_bool(
-                    yyjson_mut_obj_get(节点, "focused"));
-                if (!选中文本 || 聚焦) {
-                    选中文本 = 文本;
-                    选中包 = yyjson_mut_get_str(
-                        yyjson_mut_obj_get(节点, "package"));
-                    选中类 = yyjson_mut_get_str(
-                        yyjson_mut_obj_get(节点, "class"));
-                }
-                if (聚焦) {
-                    break;
-                }
-            }
-        }
-        回包 = 新输入回包(true);
-        if (!回包) {
-            yyjson_mut_doc_free(快照);
-            if (文档) yyjson_doc_free(文档);
-            return AG_ERR_NOMEM;
-        }
-        yyjson_mut_val *输入框 = yyjson_mut_doc_get_root(回包);
-        yyjson_mut_obj_add_bool(回包, 输入框, "found", 选中文本 != NULL);
-        yyjson_mut_obj_add_strcpy(回包, 输入框, "text",
-                                  选中文本 ? 选中文本 : "");
-        if (选中包) {
-            yyjson_mut_obj_add_strcpy(回包, 输入框, "package", 选中包);
-        }
-        if (选中类) {
-            yyjson_mut_obj_add_strcpy(回包, 输入框, "class", 选中类);
-        }
-        yyjson_mut_obj_add_str(回包, 输入框, "source", "uiautomator");
-        yyjson_mut_doc_free(快照);
     } else if (strcmp(操作, "ui") == 0) {
         int64_t 限制 = 30;
         yyjson_val *限制值 = 根 && yyjson_is_obj(根)

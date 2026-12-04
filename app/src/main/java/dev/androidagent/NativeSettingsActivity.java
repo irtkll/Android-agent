@@ -1519,11 +1519,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                     "mouse".equals(键)) {
                 /* 触摸/按键/鼠标由 tools.device 的 getevent 流提供。 */
                 依赖 = 输入可用;
-            } else if ("text".equals(键)) {
-                /* ADB 可以在模型请求时轮询聚焦输入框文本；无障碍只是更快
-                 * 的事件流，不是唯一通道。 */
-                依赖 = 输入可用 || 无障碍;
-            } else if ("interface".equals(键)) {
+            } else if ("text".equals(键) || "interface".equals(键)) {
                 依赖 = 无障碍;
             } else if ("visual".equals(键)) {
                 /* 视觉检测是 ADB screencap 哈希，不依赖无障碍。 */
@@ -1588,10 +1584,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
                 "visual".equals(键)) {
             return 输入可用 ? null : "device";
         }
-        if ("text".equals(键)) {
-            return (输入可用 || 无障碍) ? null : "accessibility";
-        }
-        if ("interface".equals(键)) {
+        if ("text".equals(键) || "interface".equals(键)) {
             return 无障碍 ? null : "accessibility";
         }
         if ("notification".equals(键)) {
@@ -1785,11 +1778,7 @@ public final class NativeSettingsActivity extends AppCompatActivity {
         文本.append('\n').append("触摸/按键采集：")
                 .append(输入可用 ? "可用（ADB getevent）"
                                 : "不可用（需要 ADB/root）");
-        文本.append('\n').append("输入法文本采集：")
-                .append(无障碍 ? "可用（无障碍）"
-                        : (输入可用 ? "可用（ADB 聚焦输入框轮询）"
-                                    : "不可用（需要 ADB 或无障碍）"));
-        文本.append('\n').append("界面窗口事件采集：")
+        文本.append('\n').append("文本/界面事件采集：")
                 .append(无障碍 ? "可用（无障碍）"
                                 : "不可用（需要无障碍服务）");
         文本.append('\n').append("通知事件采集：")
