@@ -12,6 +12,7 @@
                 "shim": "@{FILES_DIR}/execshim/libagent_execshim.so"}},
     {"id": "tools.device", "path": "libagent_plugin_tools_device.so",
      "config": {"backend": "auto"}},
+    {"id": "tools.browser", "path": "libagent_plugin_tools_browser.so"},
     {"id": "tools.pkg", "path": "libagent_plugin_tools_pkg.so",
      "config": {"root": "@{FILES_DIR}/toolchain",
                 "shim": "@{FILES_DIR}/execshim/libagent_execshim.so",
@@ -23,7 +24,29 @@
                 "shim": "@{FILES_DIR}/execshim/libagent_execshim.so"}},
     {"id": "skills", "path": "libagent_plugin_skills.so",
      "config": {"global": "@{FILES_DIR}/skills"}},
-    {"id": "mcp", "path": "libagent_plugin_mcp.so"},
+    {"id": "mcp", "path": "libagent_plugin_mcp.so",
+     "settings": {
+       "title": "MCP 服务器",
+       "description": "从当前工作区 .agent/mcp.json 加载 MCP 服务器。stdio 服务器会执行工作区里的命令，默认不信任。",
+       "config": [
+         {"key": "allowed_workspace", "type": "workspace_allow",
+          "title": "允许当前工作区 MCP 服务器", "default": "",
+          "confirm": "启用后，当前工作区的 .agent/mcp.json 可以启动任意命令（stdio），等同于执行工作区代码。只在你信任当前项目时开启。"}
+       ],
+       "file": {
+         "path": ".agent/mcp.json", "title": "服务器", "item_key": "servers",
+         "add": "添加服务器",
+         "fields": [
+           {"key": "name", "type": "text", "title": "名称", "required": true},
+           {"key": "transport", "type": "choice", "title": "传输",
+            "options": ["stdio", "http"], "default": "stdio"},
+           {"key": "command", "type": "text", "title": "stdio 命令"},
+           {"key": "args", "type": "text", "title": "stdio 参数", "array": true},
+           {"key": "url", "type": "text", "title": "HTTP URL"},
+           {"key": "timeout_ms", "type": "number", "title": "超时毫秒"}
+         ]
+       }
+     }},
     {"id": "observe", "path": "libagent_plugin_observe.so"},
     {"id": "runtime.background",
      "path": "libagent_plugin_runtime_background.so",

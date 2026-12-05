@@ -53,6 +53,7 @@ typedef enum 回调类型 {
     回调_提问,
     回调_设备,
     回调_后台,
+    回调_浏览器,
 } 回调类型;
 
 typedef struct 回调任务 {
@@ -83,6 +84,8 @@ typedef struct 原生状态 {
     jmethodID 设备控制方法;
     jclass 后台控制类;
     jmethodID 后台控制方法;
+    jclass 浏览器控制类;
+    jmethodID 浏览器控制方法;
     jclass 字符串类;
     jmethodID 字符串构造;
     jstring UTF8字符集;
@@ -130,6 +133,8 @@ static void 重置状态字段(void)
     状态.设备控制方法 = NULL;
     状态.后台控制类 = NULL;
     状态.后台控制方法 = NULL;
+    状态.浏览器控制类 = NULL;
+    状态.浏览器控制方法 = NULL;
     状态.字符串类 = NULL;
     状态.字符串构造 = NULL;
     状态.UTF8字符集 = NULL;
@@ -564,13 +569,17 @@ static void *读线程入口(void *用户)
                 continue;
             }
             if (strcmp(事件, "device") == 0 ||
-                strcmp(事件, "background") == 0) {
+                strcmp(事件, "background") == 0 ||
+                strcmp(事件, "browser") == 0) {
                 yyjson_val *标识值 = yyjson_obj_get(根, "id");
                 回调任务 *任务 = calloc(1, sizeof(*任务));
                 if (任务 && (yyjson_is_uint(标识值) ||
                              yyjson_is_int(标识值))) {
                     任务->类型 = strcmp(事件, "device") == 0
-                                     ? 回调_设备 : 回调_后台;
+                                     ? 回调_设备
+                                     : (strcmp(事件, "browser") == 0
+                                            ? 回调_浏览器
+                                            : 回调_后台);
                     任务->标识 = yyjson_get_uint(标识值);
                     yyjson_val *参数 = yyjson_obj_get(根, "params");
                     if (yyjson_is_str(参数)) {
@@ -713,15 +722,21 @@ static void *回调线程入口(void *用户)
                 if (占位) (*环境)->DeleteLocalRef(环境, 占位);
                 if (选项) (*环境)->DeleteLocalRef(环境, 选项);
             } else if (任务->类型 == 回调_设备 ||
-                       任务->类型 == 回调_后台) {
+                       任务->类型 == 回调_后台 ||
+                       任务->类型 == 回调_浏览器) {
                 jstring 请求 = 新建Java字符串(
                     环境, 任务->甲 ? 任务->甲 : "{}");
                 jstring 结果 = NULL;
                 jclass 目标类 = 任务->类型 == 回调_设备
-                                    ? 状态.设备控制类 : 状态.后台控制类;
+                                    ? 状态.设备控制类
+                                    : (任务->类型 == 回调_浏览器
+                                           ? 状态.浏览器控制类
+                                           : 状态.后台控制类);
                 jmethodID 目标方法 = 任务->类型 == 回调_设备
                                         ? 状态.设备控制方法
-                                        : 状态.后台控制方法;
+                                        : (任务->类型 == 回调_浏览器
+                                               ? 状态.浏览器控制方法
+                                               : 状态.后台控制方法);
                 if (请求 && 目标类 && 目标方法) {
                     结果 = (jstring)(*环境)->CallStaticObjectMethod(
                         环境, 目标类, 目标方法, 请求);
@@ -737,9 +752,13 @@ static void *回调线程入口(void *用户)
                     } else {
                         yyjson_mut_obj_add_str(
                             文档, 根, "result",
-                            "{\"ok\":false,\"code\":\"unsupported\","
-                            "\"error\":\"device accessibility bridge is "
-                            "unavailable\"}");
+                            任务->类型 == 回调_浏览器
+                                ? "{\"ok\":false,\"code\":\"unsupported\","
+                                  "\"error\":\"browser control bridge is "
+                                  "unavailable\"}"
+                                : "{\"ok\":false,\"code\":\"unsupported\","
+                                  "\"error\":\"device accessibility bridge is "
+                                  "unavailable\"}");
                     }
                     size_t 长度 = 0;
                     char *JSON = yyjson_mut_write(
@@ -848,6 +867,85 @@ static bool 插件列表一致(yyjson_val *旧列表, yyjson_val *新列表)
     return true;
 }
 
+/* 冷启动时 host.json 会被按 plugins.json 重建。宿主 reload 写回在
+ * plugins[].config 里的值不能因此丢失：manifest 没有显式给出的键，
+ * 从旧 host.json 的同名插件配置合并回来。 */
+static bool 是进程生成配置键(const char *标识, const char *名称)
+{
+    if (strcmp(标识, "frontend.android") != 0 &&
+        strcmp(标识, "runtime.background") != 0) {
+        return false;
+    }
+    static const char *生成键[] = {
+        "listen", "lock_file", "socket", "pid_file",
+        "workspace", "app_uid", "app_gid", "root_host",
+    };
+    for (size_t 索引 = 0;
+         索引 < sizeof(生成键) / sizeof(生成键[0]); 索引++) {
+        if (strcmp(生成键[索引], 名称) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool 合并旧插件配置(yyjson_mut_doc *文档, yyjson_mut_val *新项,
+                          yyjson_doc *旧, const char *标识)
+{
+    if (!旧 || !标识 || !*标识) {
+        return true;
+    }
+    yyjson_val *旧根 = yyjson_doc_get_root(旧);
+    yyjson_val *旧插件 = yyjson_obj_get(旧根, "plugins");
+    if (!yyjson_is_arr(旧插件)) {
+        return true;
+    }
+    yyjson_val *旧配置 = NULL;
+    size_t 数量 = yyjson_arr_size(旧插件);
+    for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+        yyjson_val *项 = yyjson_arr_get(旧插件, 索引);
+        const char *旧标识 = yyjson_get_str(yyjson_obj_get(项, "id"));
+        if (旧标识 && strcmp(旧标识, 标识) == 0) {
+            旧配置 = yyjson_obj_get(项, "config");
+            break;
+        }
+    }
+    if (!yyjson_is_obj(旧配置)) {
+        return true;
+    }
+    yyjson_mut_val *新配置 = yyjson_mut_obj_get(新项, "config");
+    if (!yyjson_is_obj(新配置)) {
+        新配置 = yyjson_mut_obj(文档);
+        if (!新配置 ||
+            !yyjson_mut_obj_put(新项, yyjson_mut_strcpy(文档, "config"),
+                                新配置)) {
+            return false;
+        }
+    }
+    yyjson_obj_iter 迭代;
+    yyjson_obj_iter_init(旧配置, &迭代);
+    yyjson_val *键;
+    while ((键 = yyjson_obj_iter_next(&迭代)) != NULL) {
+        const char *名称 = yyjson_get_str(键);
+        if (!名称 || yyjson_mut_obj_get(新配置, 名称) != NULL) {
+            continue;
+        }
+        /* 传输模式切换时旧配置里的 socket/listen 等键会互相矛盾，
+         * 这些键由本次启动重新生成，不能从旧 host.json 继承。 */
+        if (是进程生成配置键(标识, 名称)) {
+            continue;
+        }
+        yyjson_val *值 = yyjson_obj_iter_get_val(键);
+        yyjson_mut_val *键副本 = yyjson_mut_strcpy(文档, 名称);
+        yyjson_mut_val *值副本 = yyjson_val_mut_copy(文档, 值);
+        if (!键副本 || !值副本 ||
+            !yyjson_mut_obj_put(新配置, 键副本, 值副本)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static char *构造主机配置(const char *文件目录, const char *库目录,
                           bool 根模式)
 {
@@ -927,6 +1025,9 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
             yyjson_doc_free(源);
             return NULL;
         }
+        /* settings 是 App 的声明式设置描述，不属于宿主插件配置；宿主
+         * 配置解析器会拒绝未知 plugins[] 字段。 */
+        (void)yyjson_mut_obj_remove_key(副本, "settings");
         /* 配置文件里的插件路径按配置目录解析；Android 的 .so 在 APK
          * native 库目录，必须在这里改写成绝对路径，否则宿主找不到。 */
         yyjson_mut_val *路径值 = yyjson_mut_obj_get(副本, "path");
@@ -954,11 +1055,13 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
         if (!标识) {
             continue;
         }
-        if (strcmp(标识, "frontend.android") != 0 &&
-            strcmp(标识, "tools.device") != 0 &&
-            strcmp(标识, "runtime.background") != 0) {
-            continue;
-        }
+        /* 先写入本进程生成的键，再合入旧配置；否则旧配置里已有的
+         * socket/workspace 等键会被重复追加，宿主的 JSON 解析器拒绝
+         * 重复键。 */
+        bool 注入配置 = strcmp(标识, "frontend.android") == 0 ||
+                      strcmp(标识, "tools.device") == 0 ||
+                      strcmp(标识, "runtime.background") == 0;
+        if (注入配置) {
         yyjson_mut_val *配置 = yyjson_mut_obj_get(副本, "config");
         if (!配置 || !yyjson_mut_is_obj(配置)) {
             配置 = yyjson_mut_obj(文档);
@@ -1009,6 +1112,13 @@ static char *构造主机配置(const char *文件目录, const char *库目录,
             yyjson_mut_obj_add_uint(文档, 配置, "app_uid", getuid());
             yyjson_mut_obj_add_uint(文档, 配置, "app_gid", getgid());
             yyjson_mut_obj_add_bool(文档, 配置, "root_host", 根模式);
+        }
+        }
+        if (!合并旧插件配置(文档, 副本, 旧, 标识)) {
+            yyjson_mut_doc_free(文档);
+            yyjson_doc_free(旧);
+            yyjson_doc_free(源);
+            return NULL;
         }
     }
     yyjson_mut_obj_add_val(文档, 根, "plugins", 数组);
@@ -1904,6 +2014,20 @@ static jboolean 初始化内部(JNIEnv *环境, jclass 类,
     if ((*环境)->ExceptionCheck(环境)) {
         (*环境)->ExceptionClear(环境);
     }
+    jclass 浏览类 = (*环境)->FindClass(
+        环境, "dev/androidagent/BrowserControl");
+    if (浏览类) {
+        状态.浏览器控制方法 = (*环境)->GetStaticMethodID(
+            环境, 浏览类, "handle",
+            "(Ljava/lang/String;)Ljava/lang/String;");
+        if (状态.浏览器控制方法) {
+            状态.浏览器控制类 = (*环境)->NewGlobalRef(环境, 浏览类);
+        }
+        (*环境)->DeleteLocalRef(环境, 浏览类);
+    }
+    if ((*环境)->ExceptionCheck(环境)) {
+        (*环境)->ExceptionClear(环境);
+    }
     char *文件目录 = 取Java字符串(环境, 目录参数);
     if (!文件目录) {
         return JNI_FALSE;
@@ -2374,6 +2498,88 @@ Java_dev_androidagent_AgentBridge_nativePluginSetEnabledResult(
 }
 
 JNIEXPORT jstring JNICALL
+Java_dev_androidagent_AgentBridge_nativePluginConfig(
+    JNIEnv *环境, jclass 类, jstring 标识参数, jstring 配置参数)
+{
+    (void)类;
+    char *标识 = 取Java字符串(环境, 标识参数);
+    char *配置文本 = 取Java字符串(环境, 配置参数);
+    if (!标识) {
+        free(配置文本);
+        return NULL;
+    }
+    const char *文本 = 配置文本 && *配置文本 ? 配置文本 : "{}";
+    yyjson_doc *配置文档 = yyjson_read(文本, strlen(文本), 0);
+    yyjson_val *配置根 = 配置文档 ? yyjson_doc_get_root(配置文档) : NULL;
+    char *JSON = NULL;
+    if (配置文档 && yyjson_is_obj(配置根)) {
+        yyjson_mut_doc *文档 = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *根 = 文档 ? yyjson_mut_obj(文档) : NULL;
+        yyjson_mut_val *副本 = 文档
+            ? yyjson_val_mut_copy(文档, 配置根) : NULL;
+        if (文档 && 根 && 副本 &&
+            yyjson_mut_obj_add_strcpy(文档, 根, "id", 标识) &&
+            yyjson_mut_obj_add_val(文档, 根, "config", 副本)) {
+            yyjson_mut_doc_set_root(文档, 根);
+            size_t 长度 = 0;
+            char *参数 = yyjson_mut_write(文档, YYJSON_WRITE_NOFLAG,
+                                          &长度);
+            if (参数) {
+                JSON = 请求字符串超时("reload_plugin_result", 参数, 15);
+                free(参数);
+            }
+        }
+        if (文档) {
+            yyjson_mut_doc_free(文档);
+        }
+    }
+    if (配置文档) {
+        yyjson_doc_free(配置文档);
+    }
+    free(配置文本);
+    free(标识);
+    if (!JSON) {
+        JSON = 构造控制错误JSON("plugin config request failed");
+    }
+    jstring 结果 = 新建Java字符串(环境, JSON);
+    free(JSON);
+    return 结果;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_androidagent_AgentBridge_nativePluginConfigGet(
+    JNIEnv *环境, jclass 类, jstring 标识参数)
+{
+    (void)类;
+    char *标识 = 取Java字符串(环境, 标识参数);
+    if (!标识) {
+        return NULL;
+    }
+    yyjson_mut_doc *文档 = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *根 = 文档 ? yyjson_mut_obj(文档) : NULL;
+    char *JSON = NULL;
+    if (文档 && 根 && yyjson_mut_obj_add_strcpy(文档, 根, "id", 标识)) {
+        yyjson_mut_doc_set_root(文档, 根);
+        size_t 长度 = 0;
+        char *参数 = yyjson_mut_write(文档, YYJSON_WRITE_NOFLAG, &长度);
+        if (参数) {
+            JSON = 请求字符串超时("plugin_config_result", 参数, 10);
+            free(参数);
+        }
+    }
+    if (文档) {
+        yyjson_mut_doc_free(文档);
+    }
+    free(标识);
+    if (!JSON) {
+        JSON = 构造控制错误JSON("plugin config query failed");
+    }
+    jstring 结果 = 新建Java字符串(环境, JSON);
+    free(JSON);
+    return 结果;
+}
+
+JNIEXPORT jstring JNICALL
 Java_dev_androidagent_AgentBridge_nativeSessionModel(JNIEnv *环境, jclass 类,
                                                      jstring 标识参数)
 {
@@ -2688,6 +2894,11 @@ static void 关闭内部(JNIEnv *环境, jclass 类)
         (*环境)->DeleteGlobalRef(环境, 状态.后台控制类);
         状态.后台控制类 = NULL;
         状态.后台控制方法 = NULL;
+    }
+    if (状态.浏览器控制类) {
+        (*环境)->DeleteGlobalRef(环境, 状态.浏览器控制类);
+        状态.浏览器控制类 = NULL;
+        状态.浏览器控制方法 = NULL;
     }
     if (状态.字符串类) {
         (*环境)->DeleteGlobalRef(环境, 状态.字符串类);

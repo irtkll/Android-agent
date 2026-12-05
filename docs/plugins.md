@@ -422,7 +422,7 @@ int 重载插件(const char *插件ID,
 
 产品宿主只通过 manifest/宿主配置加载模块；测试同样只通过 `.so` 进程插件验证，不存在“内置插件”或进程内插件执行路径。业务逻辑仍只能放在插件里，不能写进 `core/`。
 
-插件模块不是不可卸载能力：Android 设置页“插件”分组只列出 15 个宿主插件（`agent.core` 聚合插件 + 各能力/协议插件），显示名称、标识、版本、描述、状态、`依赖` / `提供` / `平替` 和开关；冲突对在面板顶部列出。`调用插件管理` 与 CLI 使用同一张方法表；宿主把管理方法提交到独立管理协程执行，因此 enable/disable/reload/load 可以等待 runner 启停。Android App 通过 `frontend.android` → `调用插件管理` 执行变更，不直接 include 宿主内部头，也不复制控制协议。开关在后台线程执行，宿主返回的错误原因直接显示在面板；成功后重新拉取列表，避免统计和依赖停留在旧快照。UI 不硬编码“核心插件”或依赖规则；能否停用完全由宿主的依赖图、使用租约和配置检查决定，失败原因原样回显。运行中立即生效，状态原子写回宿主 `--config` 文件；下次启动按 `plugins[]` / `disabled_plugins[]` 重建。`ui.android.*` 是 `frontend.android` 内部的 UI 组件，不是插件，不进入面板。
+插件模块不是不可卸载能力：Android 设置页“插件”分组只列出 16 个宿主插件（`agent.core` 聚合插件 + 各能力/协议插件），显示名称、标识、版本、描述、状态、`依赖` / `提供` / `平替` 和开关；冲突对在面板顶部列出。`调用插件管理` 与 CLI 使用同一张方法表；宿主把管理方法提交到独立管理协程执行，因此 enable/disable/reload/load 可以等待 runner 启停。Android App 通过 `frontend.android` → `调用插件管理` 执行变更，不直接 include 宿主内部头，也不复制控制协议。开关在后台线程执行，宿主返回的错误原因直接显示在面板；成功后重新拉取列表，避免统计和依赖停留在旧快照。UI 不硬编码“核心插件”或依赖规则；能否停用完全由宿主的依赖图、使用租约和配置检查决定，失败原因原样回显。运行中立即生效，状态原子写回宿主 `--config` 文件；下次启动按 `plugins[]` / `disabled_plugins[]` 重建。`ui.android.*` 是 `frontend.android` 内部的 UI 组件，不是插件，不进入面板。
 
 UI slot 插件使用同一原则：加入 `plugins/ui/catalog.c` 的静态插件清单和 `ui/CMakeLists.txt`，标识写入 `disabled_ui_plugins` 后即被跳过。
 
@@ -449,6 +449,26 @@ Android 原生 UI 的 17 个 `ui.android.*` 组件条目由宿主侧 `frontend.a
 | `ui.android.settings.plugins` | 插件管理分组 |
 | `ui.android.settings.workspace` | 工作区/环境分组 |
 | `ui.android.settings.device` | 设置页“设备感知”总开关和状态；总开关只启停采集，不改变 `device.sense` 插件生命周期。子类别依赖 ADB/root 的 `device.input`（触摸/按键/鼠标/文本/界面）；无障碍只是可选增强。通知需要通知使用权，传感器/摄像头/声音不依赖这些。权限管理插件 `device.access` 无 UI，只提供统一状态/请求接口 |
+
+### 声明式插件设置
+
+插件可以在 Android 插件清单条目里写 `settings`，由 `NativeSettingsActivity`
+通用渲染器绘制，不需要为每个插件新增 Java 类。本次 MCP 使用：
+
+```json
+"settings": {
+  "title": "MCP 服务器",
+  "config": [{"key":"allowed_workspace","type":"workspace_allow",...}],
+  "file": {"path":".agent/mcp.json","item_key":"servers",
+           "fields":[{"key":"name","type":"text","required":true}, ...]}
+}
+```
+
+渲染器支持 `config` 开关（通过 `nativePluginConfig` 走宿主 `reload` 语义）
+和 `file` 列表（通用字段表单增删改，原子写回工作区文件）。插件清单里的
+`settings` 只给 App 用，JNI 生成宿主配置时会剔除，避免宿主拒绝未知
+`plugins[]` 字段。Android 的 `ui.android.*` 仍是 `frontend.android` 内部
+目录，不是独立宿主插件；通用渲染器是唯一新增的 Java 设置逻辑。
 
 约束：
 
@@ -507,7 +527,7 @@ cmake --build build --target agent_plugin_echo
 {"servers":[{"name":"demo","command":"/usr/bin/python3","args":["server.py"]}]}
 ```
 
-MCP 默认**不执行**工作区里的 `.agent/mcp.json`（其中的 command 等于任意代码执行）；需要在 `mcp` 插件配置里显式设置 `{"allow_workspace_servers":true}`。MCP 支持 stdio/HTTP/SSE、分页和 server 级 timeout/env/cwd（详细配置见 `.agent/mcp.json`）。同一工作区的不同会话也各自拥有服务器进程和工具表；服务器进程登记到 `session-runtime` 的进程归属表，Linux fanotify 可把这些进程造成的文件改动归到对应会话。检查点/分支目录：
+MCP 默认**不执行**工作区里的 `.agent/mcp.json`（其中的 command 等于任意代码执行）；需要在 `mcp` 插件配置里写入当前工作区路径 `{"allowed_workspace":"/abs/workspace"}`；设置页的“允许当前工作区 MCP 服务器”开关会写入该路径，切换工作区后需重新授权。Android 设置页的“插件设置”现在根据插件清单的声明式 `settings` 渲染 MCP 分组：允许工作区服务器开关、服务器列表增删改，以及写回 `.agent/mcp.json`；开关通过宿主 `reload` 语义持久化插件配置。MCP 支持 stdio/HTTP/SSE、分页和 server 级 timeout/env/cwd（详细配置见 `.agent/mcp.json`）。同一工作区的不同会话也各自拥有服务器进程和工具表；服务器进程登记到 `session-runtime` 的进程归属表，Linux fanotify 可把这些进程造成的文件改动归到对应会话。检查点/分支目录：
 
 ```text
 .agent/checkpoints/<id>/files/       工作区快照
@@ -924,7 +944,67 @@ ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
 - **白屏诊断**：无障碍 `device_info` 新增 `window_class`/`activity`（来自最近一次 `TYPE_WINDOW_STATE_CHANGED`），adb 的 `device_info` 新增 `activity=`（`dumpsys activity activities` 的 resumed activity）。没有 shell 的无障碍模式也能区分“停在某个 Activity”与“页面还没加载”。
 - **shell 输入提示**：`device_shell` 检测到 `input text` 且命令含非 ASCII 时，在回执里提示改用 `device_type`；检测到 `cmd clipboard` 时提示该命令在多数 ROM 上是空实现。
 
+## tools.browser（系统 WebView DOM 控制）
+
+`tools.browser` 控制 AndroidAgent 聊天页里的悬浮浏览器面板
+`BrowserPanel`，底层是 Android 系统 WebView（`com.google.android.webview`
+/ OEM WebView 实现）。它不依赖 Chrome、桌面 Playwright 或 CDP，也不要求
+目标网页属于某个外部浏览器进程：
+
+- `browser_open`：http(s)/`about:blank`，在聊天浮层里打开面板（约占下半屏，
+  聊天仍可见），等待主文档加载或超时返回；`new_tab=true` 在新标签打开；
+  省略 `url` 只重新显示收起的浏览器，保留当前标签和页面。
+- `browser_tabs`：`list` / `new` / `select` / `close`，每个标签一个独立
+  WebView；页面里的 `target=_blank` / `window.open` 也会自动新建标签。
+- `browser_state`：URL、标题、loading、progress、后退/前进、当前标签
+  索引/数量和标签列表、WebView 视图尺寸与 scale。
+- `browser_snapshot`：返回可见交互元素的稳定 `[ref]`（role/name/输入值/
+  placeholder/href/disabled/center 坐标）和页面可见正文；iframe 内跨域
+  内容不展开。
+- `browser_click`：按 snapshot 的 `[ref]` 计算元素中心，再用
+  `WebView.dispatchTouchEvent` 注入原生 `ACTION_DOWN/ACTION_UP`。事件走
+  Chromium 输入管线，页面看到 `isTrusted=true` 的
+  mousedown/mouseup/click，不是 JS `element.click()`/`dispatchEvent`
+  合成的假事件；PGZ110 实测日志为 `mousedown:true:BUTTON`、
+  `mouseup:true:BUTTON`、`click:true:BUTTON`。
+- `browser_type`：按 `[ref]` 先原生触摸聚焦。ASCII 文本用
+  `KeyCharacterMap` 生成 `KeyEvent` 逐字符输入，页面看到
+  `keydown:true` / `input:true`；非 ASCII 退回 `InputConnection.commitText`
+  （WebView 可能把应用侧 commitText 标成 `input:false`，需要严格 trusted
+  的站点请拆成 ASCII 或用 `device_type`）。
+- `browser_key`：`enter` / `tab` / `escape` / `backspace` / `delete` /
+  `space` / 方向键 / `home` / `end` / `pageup` / `pagedown`，用
+  `WebView.dispatchKeyEvent`，keydown/keyup 是 trusted。
+- `browser_mouse`：`move`（hover）、`click`、`wheel`（dy），按 CSS 坐标；
+  hover/wheel 走 `dispatchGenericMotionEvent` 的鼠标管线，click 用已验证
+  的原生触摸管线（部分 WebView 对 SOURCE_MOUSE 的 ACTION_DOWN 不配对 click）。
+- `browser_eval`：在页面执行 JS 表达式并返回 JSON 结果；页面内容不可信，
+  只能用于 snapshot/click/type 无法表达的逻辑。
+- `browser_screenshot`：直接把当前 WebView 可见区域画成 PNG 保存到工作区，
+  不经过 ADB/root；`attach=true` 可作为视觉上下文附到下一次模型请求。
+- `browser_navigate`：`back` / `forward` / `reload` / `close`。
+
+面板由 `NativeAgentActivity` 的浮层槽托管，位于状态栏下方；工具栏地址栏
+可以直接改网址，`+` 新建标签，标签条可切换/关闭。`收起`（或关闭最后一个标签）只把面板从浮层
+移除，标签和 WebView 保留，聊天浮层上会出现“继续浏览”入口；点它或再次
+`browser_open`（可省略 url）恢复。普通
+`href` 在当前标签导航，`target=_blank` / `window.open` 会走
+`onCreateWindow` 新建标签。返回键优先网页后退，再收起浏览器。Android
+系统 WebView 不自带 Chrome DevTools 前端，只有 CDP 调试 socket；需要
+完整 F12 时用桌面 `chrome://inspect` 连接，或另行打包 DevTools 前端和
+本地 WebSocket 桥。本项目不内置这个前端，因此面板不提供“调试”按钮。
+
+实现边界：App 进程的 `BrowserPanel` 提供可见 WebView，宿主插件只通过
+`frontend.android` 的 `browser.control` 接口发 JSON 请求；JNI 用
+`event:"browser"` 回调 `BrowserControl.handle`，不把 WebView 类型带进
+宿主。浏览器未打开时，除 `browser_open` 外的操作会提示先打开；宿主在
+后台或聊天 Activity 已销毁时无法创建面板，需要先把 App 切到前台。点击/
+输入/按键/鼠标/求值标记为破坏性工具（自主模式会确认），但普通对话里
+不再逐次弹授权框，否则浏览器面板和授权对话框会互相遮挡；页面里的购买、
+提交等副作用仍由用户当场观察和停止。
+
 ## device.access（设备权限/访问代理）
+
 
 `device.access` 是设备权限的唯一事实源，不实现设备控制或事件采集：
 

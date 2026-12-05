@@ -337,6 +337,9 @@ static int 运行Shell(shell_state *外壳状态, const char *参数, ag_tool_ou
                         .数据长度 = (size_t)数量,
                         .字节数 = (size_t)数量,
                         .成功 = true,
+                        /* Agent 侧据此把中途输出归到正确的工具调用。 */
+                        .说明 = 执行 && 执行->工具调用标识
+                                    ? 执行->工具调用标识 : NULL,
                     };
                     记录跟踪(&输出事件);
                     continue;

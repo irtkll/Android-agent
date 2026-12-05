@@ -13,7 +13,6 @@ import android.widget.TextView;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
-import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.color.MaterialColors;
 
@@ -124,31 +123,7 @@ public final class TraceSheet {
         }
         dialog = new BottomSheetDialog(context);
         dialog.setContentView(root);
-        dialog.setOnShowListener(v -> {
-            FrameLayout sheet = dialog.findViewById(
-                    com.google.android.material.R.id.design_bottom_sheet);
-            if (sheet == null) {
-                return;
-            }
-            float density = context.getResources()
-                    .getDisplayMetrics().density;
-            ViewGroup.LayoutParams params = sheet.getLayoutParams();
-            params.height = (int) (context.getResources()
-                    .getDisplayMetrics().heightPixels * 0.9f);
-            sheet.setLayoutParams(params);
-            BottomSheetBehavior<FrameLayout> behavior =
-                    BottomSheetBehavior.from(sheet);
-            behavior.setHideable(true);
-            behavior.setDraggable(false);
-            behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
-            behavior.setSkipCollapsed(true);
-            View parent = (View) sheet.getParent();
-            if (parent != null) {
-                parent.setBackgroundColor(sheet.getContext().getResources()
-                        .getColor(android.R.color.transparent));
-            }
-            UiStyle.样式面板(sheet, context);
-        });
+        UiStyle.配置整页面板(dialog, context, 0.9f, false);
         dialog.show();
         面板返回.绑定(dialog);
     }

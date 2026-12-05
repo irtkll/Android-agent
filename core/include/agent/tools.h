@@ -50,6 +50,10 @@ typedef struct ag_tool_exec {
     void *取消用户;
     /* 工具所属插件上下文；工具函数用它发起定向接口调用。 */
     ag_context 插件上下文;
+    /* 本次调用的唯一标识（形如 "会话标识/call_id"）。工具把它写进 trace
+     * 事件的“说明”字段，Agent 侧据此把中途输出归到正确的工具调用。跨进程
+     * 时由调用方序列化传递；为空表示不追踪增量输出。 */
+    const char *工具调用标识;
 } ag_tool_exec;
 
 typedef int (*ag_tool_execute_fn)(void *用户, const char *参数JSON,

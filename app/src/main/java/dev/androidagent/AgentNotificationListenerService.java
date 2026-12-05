@@ -25,10 +25,15 @@ public final class AgentNotificationListenerService
         super.onListenerDisconnected();
     }
 
+    private boolean 应接收(String 包名) {
+        return !getPackageName().equals(包名) ||
+                AgentRuntimeHost.senseCategory(this, "self", false);
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification 通知) {
         if (通知 == null || 通知.getNotification() == null ||
-                getPackageName().equals(通知.getPackageName())) {
+                !应接收(通知.getPackageName())) {
             return;
         }
         Notification 内容 = 通知.getNotification();
@@ -61,7 +66,7 @@ public final class AgentNotificationListenerService
 
     @Override
     public void onNotificationRemoved(StatusBarNotification 通知) {
-        if (通知 == null || getPackageName().equals(通知.getPackageName())) {
+        if (通知 == null || !应接收(通知.getPackageName())) {
             return;
         }
         DeviceSense.记录通知(通知.getPackageName(), "", "notification removed",

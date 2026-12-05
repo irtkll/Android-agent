@@ -2,6 +2,7 @@
 
 #include "remote_codec.h"
 
+#include "agent/browser_control.h"
 #include "agent/command.h"
 #include "agent/checkpoint.h"
 #include "agent/device_control.h"
@@ -765,6 +766,9 @@ static int 代理工具执行(void *用户, const char *参数JSON,
     if (取消令牌) {
         yyjson_mut_obj_add_uint(文档, 根, "cancel_token", 取消令牌);
     }
+    if (执行 && 执行->工具调用标识 && *执行->工具调用标识) {
+        添加串(文档, 根, "call_id", 执行->工具调用标识);
+    }
     ag_buf 编码;
     初始化缓冲(&编码);
     size_t 长度 = 0;
@@ -1228,6 +1232,34 @@ static int 服务设备控制(远端服务环境 *环境, const char *方法,
                                                    "device.control");
     if (!绑定 || !绑定->操作 || !绑定->操作->请求) {
         设置错误(错误, AG_ERR_UNSUPPORTED, "device control unavailable");
+        return AG_ERR_UNSUPPORTED;
+    }
+    if (strcmp(方法, "request") != 0) {
+        return AG_ERR_UNSUPPORTED;
+    }
+    char *请求 = malloc(长度 + 1);
+    if (!请求) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    if (长度 > 0 && 主体) {
+        memcpy(请求, 主体, 长度);
+    }
+    请求[长度] = '\0';
+    int 结果码 = 绑定->操作->请求(绑定->状态, 请求, 响应, 错误);
+    free(请求);
+    return 结果码;
+}
+
+static int 服务浏览器控制(远端服务环境 *环境, const char *方法,
+                      const void *主体, size_t 长度, ag_buf *响应,
+                      ag_error *错误)
+{
+    const ag_browser_control_binding *绑定 =
+        (const ag_browser_control_binding *)环境->取接口(
+            环境->用户, "browser.control");
+    if (!绑定 || !绑定->操作 || !绑定->操作->请求) {
+        设置错误(错误, AG_ERR_UNSUPPORTED, "browser control unavailable");
         return AG_ERR_UNSUPPORTED;
     }
     if (strcmp(方法, "request") != 0) {
@@ -2490,6 +2522,14 @@ static int 服务设备控制入口(远端服务环境 *环境, const char *调�
     return 服务设备控制(环境, 方法, 主体, 长度, 响应, 错误);
 }
 
+static int 服务浏览器控制入口(远端服务环境 *环境, const char *调用者,
+                          const char *方法, const void *主体, size_t 长度,
+                          ag_buf *响应, ag_error *错误)
+{
+    (void)调用者;
+    return 服务浏览器控制(环境, 方法, 主体, 长度, 响应, 错误);
+}
+
 static int 服务设备输入入口(远端服务环境 *环境, const char *调用者,
                           const char *方法, const void *主体, size_t 长度,
                           ag_buf *响应, ag_error *错误)
@@ -2579,6 +2619,7 @@ static const 远端服务表项 远端服务表[] = {
     {"jobs", 服务任务入口},
     {"runtime-tools", 服务运行时工具入口},
     {"device.control", 服务设备控制入口},
+    {"browser.control", 服务浏览器控制入口},
     {"device.input", 服务设备输入入口},
     {"perception.media", 服务感知媒体入口},
     {"device.access", 服务设备访问入口},
@@ -3973,6 +4014,30 @@ static const ag_device_control_ops 远端设备控制操作 = {
     .请求 = 远端设备控制请求,
 };
 
+/* ---- 浏览器控制 ---- */
+
+static int 远端浏览器控制请求(void *状态, const char *请求JSON,
+                              ag_buf *响应, ag_error *错误)
+{
+    远端接口状态 *接口状态 = (远端接口状态 *)状态;
+    const char *请求 = 请求JSON && *请求JSON ? 请求JSON : "{}";
+    ag_buf 临时;
+    初始化缓冲(&临时);
+    bool 成功 = 调用远端(接口状态->调用者, 接口状态->需求,
+                         "browser.control", "request", 请求,
+                         strlen(请求), &临时, 错误);
+    if (成功 && 响应) {
+        缓冲追加(响应, 临时.数据, 临时.长度);
+    }
+    释放缓冲(&临时);
+    return 成功 ? AG_OK
+                : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
+}
+
+static const ag_browser_control_ops 远端浏览器控制操作 = {
+    .请求 = 远端浏览器控制请求,
+};
+
 /* ---- 原始输入 ---- */
 
 static int 远端设备输入请求(void *状态, const char *请求JSON, ag_buf *响应,
@@ -4707,6 +4772,13 @@ int 远端接口_调用(远端调用者 *调用者, const char *需求ID,
     if (strcmp(接口标识, "device.control") == 0) {
         ag_device_control_binding 绑定 = {
             .操作 = &远端设备控制操作,
+            .状态 = &状态,
+        };
+        return 调用(&绑定, 用户, 错误);
+    }
+    if (strcmp(接口标识, "browser.control") == 0) {
+        ag_browser_control_binding 绑定 = {
+            .操作 = &远端浏览器控制操作,
             .状态 = &状态,
         };
         return 调用(&绑定, 用户, 错误);

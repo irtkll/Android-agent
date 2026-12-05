@@ -180,6 +180,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     private FrameLayout 内容槽;
     private FrameLayout 底部槽;
     private FrameLayout 浮层槽;
+    private View 浏览器恢复入口;
     LinearLayout 用量槽;
     private AndroidUiHost.Host 界面宿主;
     private volatile JSONObject config;
@@ -306,6 +307,28 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                     runOnUiThread(this::finish);
                 }
             }, "export-diagnostics").start();
+            return true;
+        }
+        String 浏览器测试 = intent.getStringExtra("browser_probe");
+        if (浏览器测试 != null && !浏览器测试.isEmpty()) {
+            final String 请求 = 浏览器测试.startsWith("{")
+                    ? 浏览器测试
+                    : ("shot".equals(浏览器测试)
+                       ? "{\"op\":\"screenshot\"}"
+                       : "{\"op\":\"open\",\"url\":"
+                         + org.json.JSONObject.quote(浏览器测试)
+                         + ",\"timeout_ms\":15000}");
+            android.util.Log.i("AndroidAgentBrowserProbe",
+                    "request=" + 请求);
+            new Thread(() -> {
+                try {
+                    Thread.sleep(800);
+                } catch (InterruptedException ignored) {
+                }
+                String 结果 = BrowserControl.handle(请求);
+                android.util.Log.i("AndroidAgentBrowserProbe",
+                        结果 == null ? "null" : 结果);
+            }, "browser-probe").start();
             return true;
         }
         String 设备工具 = intent.getStringExtra("device_tool_probe");
@@ -1146,7 +1169,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     }
 
     int dp(float value) {
-        return (int) (value * getResources().getDisplayMetrics().density);
+        return UiStyle.dp(this, value);
     }
 
     private void 隐藏输入法() {
@@ -1396,6 +1419,70 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         updateChips();
     }
 
+    @Override
+    public void onBackPressed() {
+        if (BrowserControl.处理返回键()) {
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    /** tools.browser 的 WebView 面板挂在聊天浮层上，不再启动全屏 Activity。 */
+    public void 显示浏览器面板(View 面板) {
+        if (浮层槽 == null || 面板 == null) {
+            return;
+        }
+        int 上限 = (int)(getResources().getDisplayMetrics().heightPixels * 0.72f);
+        int 高度 = 浮层槽.getHeight() > 0
+                ? (int)(浮层槽.getHeight() * 0.62f)
+                : (int)(getResources().getDisplayMetrics().heightPixels * 0.56f);
+        if (浮层槽.getHeight() > 0) {
+            上限 = Math.max(dp(280), 浮层槽.getHeight() - dp(72));
+        }
+        高度 = Math.max(dp(300), Math.min(高度, 上限));
+        FrameLayout.LayoutParams 参数 = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 高度, Gravity.BOTTOM);
+        参数.setMargins(dp(6), dp(6), dp(6), dp(6));
+        浮层槽.addView(面板, 参数);
+    }
+
+    /** 浏览器收起后，在聊天浮层上留一个“继续浏览”入口。 */
+    public void 显示浏览器恢复入口(View.OnClickListener 点击) {
+        if (浮层槽 == null) {
+            return;
+        }
+        隐藏浏览器恢复入口();
+        TextView 入口 = new TextView(this);
+        入口.setText("继续浏览");
+        入口.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        入口.setTextColor(Color.rgb(24, 24, 27));
+        入口.setGravity(Gravity.CENTER);
+        入口.setPadding(dp(14), 0, dp(14), 0);
+        android.graphics.drawable.GradientDrawable 背景 =
+                new android.graphics.drawable.GradientDrawable();
+        背景.setColor(Color.rgb(134, 239, 172));
+        背景.setCornerRadius(dp(18));
+        入口.setBackground(背景);
+        入口.setElevation(dp(4));
+        入口.setOnClickListener(点击);
+        FrameLayout.LayoutParams 参数 = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36),
+                Gravity.BOTTOM | Gravity.END);
+        参数.setMargins(0, 0, dp(16), dp(92));
+        浮层槽.addView(入口, 参数);
+        浏览器恢复入口 = 入口;
+    }
+
+    public void 隐藏浏览器恢复入口() {
+        if (浏览器恢复入口 == null) {
+            return;
+        }
+        if (浮层槽 != null) {
+            浮层槽.removeView(浏览器恢复入口);
+        }
+        浏览器恢复入口 = null;
+    }
+
     private void 创建界面槽() {
         顶部槽 = new FrameLayout(this);
         内容槽 = new FrameLayout(this);
@@ -1434,6 +1521,9 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             view.post(() -> {
                 if (adapter != null && recycler != null) {
                     scrollToBottom();
+                }
+                if (浮层槽 != null) {
+                    BrowserControl.适配面板(浮层槽.getHeight());
                 }
             });
             return insets;
@@ -4986,6 +5076,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     protected void onDestroy() {
         running = false;
         stopping = true;
+        BrowserControl.释放();
         main.removeCallbacks(等待模型提示);
         main.removeCallbacks(停止超时任务);
         main.removeCallbacks(内核泵);

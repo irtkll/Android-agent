@@ -116,6 +116,10 @@ void 处理方法(uint64_t 标识, const char *方法,
         处理设备工具(标识, 参数);
     } else if (strcmp(方法, "set_plugin_enabled_result") == 0) {
         处理插件开关结果(标识, 参数);
+    } else if (strcmp(方法, "reload_plugin_result") == 0) {
+        处理插件配置结果(标识, 参数);
+    } else if (strcmp(方法, "plugin_config_result") == 0) {
+        处理插件配置查询(标识, 参数);
     } else if (strcmp(方法, "session_model") == 0) {
         处理模型(标识, 参数);
     } else if (strcmp(方法, "set_session_model") == 0) {

@@ -48,7 +48,7 @@ public final class UsageChartView extends View {
     }
 
     private int dp(float 值) {
-        return (int) (值 * getResources().getDisplayMetrics().density);
+        return UiStyle.dp(getContext(), 值);
     }
 
     @Override

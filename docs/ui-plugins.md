@@ -15,6 +15,7 @@ Android 安装包默认启动 `dev.androidagent.NativeAgentActivity`，不再经
 - `nativeCommand` 把斜杠命令、请求级检查点和对话入口转发给宿主内的 command 插件；`nativeList` 返回检查点/分支元数据。回滚或切换分支后宿主重建 Agent 并重新加载 JSONL 会话。
 - 检查点采用 VS Code Chat 的请求级交互：每条用户请求左侧有检查点按钮，打开后提供“恢复检查点”和“Fork Conversation”；恢复会回滚工作区并移除该请求之后的会话。顶栏下方是会话条（当前对话/分支/保存对话），而不是单独的检查点列表页面。
 - 流式运行状态显示在聊天区底部（转圈 + `正在思考/输出/运行工具`），完成即移除；顶栏不再显示运行状态。
+- 横屏/平板：Activity 不再锁定竖屏，`configChanges` 处理旋转；聊天和设置按 `screenWidthDp` 限制最大内容宽度（聊天 840dp、设置 720dp）并居中，横屏可用。
 - C core 不依赖 Java；SDL 后端和 `ui_plugin_v1` slot 仍保留，供 Linux 桌面和回退使用。
 
 **边界说明**：原生前端是 Android 专属 UI 适配层，不走 `ui_draw_ops`；SDL/UI slot 插件仍是可替换的自绘后端。新增 Android 原生页面时在 Java 侧实现，Agent 逻辑只能放在宿主插件里；App 通过 `AgentBridge` 的 IPC 调用，不要把 Agent/Provider/Tool/Session 逻辑放进 Java。

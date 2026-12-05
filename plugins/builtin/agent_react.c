@@ -13,12 +13,14 @@
 #include "yyjson.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 /* 截图作为多模态视觉上下文注入；Android 历史加载会跳过这条内部消息。 */
@@ -40,7 +42,39 @@ typedef struct 注入消息 {
     struct 注入消息 *下一个;
 } 注入消息;
 
+/* 后台工具执行：一次 tool_calls 里的多个调用并行跑在独立工作线程上。
+ * 线程只负责执行工具本体，产出的结果入完成队列；写会话/发事件/记录耗时
+ * 一律回到 Worker 线程做，因此消息列表仍只有单线程写，不需要加锁。 */
+#define 后台工具线程上限 16
+/* 工具投递后先给一个同步窗口：窗口内跑完的当同步结果处理，用户和模型都
+ * 感觉不到异步；只有超过这个时长才真正留在后台，让模型先干别的。 */
+#define 后台同步窗口毫秒 2000
+
+typedef struct 后台工具结果 {
+    struct 后台工具结果 *下一个;
+    ag_tool_call 调用;              /* 深拷贝，生命周期由结果项持有 */
+    char *文本;
+    bool 是错误;
+    int64_t 耗时毫秒;
+    int 步数;
+    uint64_t 运行代数;              /* 回合切换时丢弃过期结果 */
+    bool 可附加媒体;
+} 后台工具结果;
+
+typedef struct 后台任务 {
+    struct 后台任务 *下一个;
+    ag_tool_call 调用;              /* 深拷贝 */
+    const ag_tool_spec *规格;       /* 指向状态->工具列表，回合内稳定 */
+    ag_config *配置;                /* 本轮配置快照，线程私有释放 */
+    ag_runtime_context 运行时;      /* 线程运行时上下文副本 */
+    uint64_t 运行代数;
+    int64_t 开始毫秒;
+    int 步数;
+    char 输出标识[512];             /* 会话标识/call_id，用于路由中途输出 */
+} 后台任务;
+
 typedef struct react_state {
+    ag_agent *代理; /* 反向指针：后台结果到达时若空闲，自己发起续写一轮 */
     const ag_config *配置;
     /* 会话创建时的模型档案/思考强度；每回合用它覆盖全局配置，避免
      * 刷新运行配置时把会话级模型设置冲掉。 */
@@ -92,10 +126,221 @@ typedef struct react_state {
     注入消息 *注入尾;
     size_t 注入数量;
     atomic_bool 有注入;
+    /* 后台工具执行器 */
+    pthread_mutex_t 队列锁;
+    pthread_cond_t 任务条件;
+    pthread_t 工作线程[后台工具线程上限];
+    size_t 工作线程数量;
+    后台任务 *任务头;
+    后台任务 *任务尾;
+    后台工具结果 *结果头;
+    后台工具结果 *结果尾;
+    size_t 待处理任务数;            /* 队列里 + 正在执行 */
+    atomic_bool 后台停止;
+    /* 工具中途输出：观察器把 trace 增量按 call_id 归到这里，模型请求前
+     * 作为一条消息附进上下文。 */
+    pthread_mutex_t 增量锁;
+    char *增量数据;
+    size_t 增量长度;
+    size_t 增量容量;
+    int64_t 上次增量推送毫秒;
 } react_state;
 
 static ag_context React插件上下文 = 0;
 static ag_agent_domain *React域 = NULL;
+
+/* call_id（会话标识/call_id）→ 所属 react_state + 可查询的执行记录。
+ * 观察器回调可能来自任意线程，用它把增量输出路由回正确的 Agent；模型也能
+ * 通过 tool_output 主动查询状态和已累积输出。 */
+typedef enum {
+    输出记录_运行中 = 0,
+    输出记录_完成,
+    输出记录_错误,
+} 输出记录状态;
+
+typedef struct 输出目标 {
+    struct 输出目标 *下一个;
+    char 标识[512];
+    char 工具名[128];
+    react_state *状态;
+    char *输出;
+    size_t 输出长度;
+    size_t 输出容量;
+    输出记录状态 记录状态;
+    int64_t 开始毫秒;
+    int64_t 结束毫秒;
+} 输出目标;
+static pthread_mutex_t 输出目标锁 = PTHREAD_MUTEX_INITIALIZER;
+static 输出目标 *输出目标表 = NULL;
+#define 输出目标上限 64
+
+static void 释放输出目标(输出目标 *目标)
+{
+    if (!目标) {
+        return;
+    }
+    free(目标->输出);
+    free(目标);
+}
+
+/* 淘汰最旧的一条（调用方须持锁）。 */
+static void 淘汰最旧输出目标锁定(void)
+{
+    size_t 数量 = 0;
+    输出目标 *最旧 = NULL;
+    输出目标 *最旧前 = NULL;
+    输出目标 *前 = NULL;
+    for (输出目标 *目标 = 输出目标表; 目标; 目标 = 目标->下一个) {
+        数量++;
+        if (!最旧 || 目标->开始毫秒 < 最旧->开始毫秒) {
+            最旧 = 目标;
+            最旧前 = 前;
+        }
+        前 = 目标;
+    }
+    if (数量 <= 输出目标上限 || !最旧) {
+        return;
+    }
+    if (最旧前) {
+        最旧前->下一个 = 最旧->下一个;
+    } else {
+        输出目标表 = 最旧->下一个;
+    }
+    释放输出目标(最旧);
+}
+
+static void 注册输出目标(react_state *状态, const char *标识,
+                         const char *工具名)
+{
+    if (!状态 || !标识 || !*标识) {
+        return;
+    }
+    输出目标 *目标 = 分配清零内存(1, sizeof(*目标));
+    if (!目标) {
+        return;
+    }
+    复制字符串(目标->标识, 标识, sizeof(目标->标识));
+    复制字符串(目标->工具名, 工具名 ? 工具名 : "",
+               sizeof(目标->工具名));
+    目标->状态 = 状态;
+    目标->记录状态 = 输出记录_运行中;
+    目标->开始毫秒 = 当前毫秒();
+    pthread_mutex_lock(&输出目标锁);
+    目标->下一个 = 输出目标表;
+    输出目标表 = 目标;
+    淘汰最旧输出目标锁定();
+    pthread_mutex_unlock(&输出目标锁);
+}
+
+/* 任务完成：保留记录供查询，只更新状态；不删节点。 */
+static void 标记输出目标完成(const char *标识, bool 错误, int64_t 结束毫秒)
+{
+    if (!标识 || !*标识) {
+        return;
+    }
+    pthread_mutex_lock(&输出目标锁);
+    for (输出目标 *目标 = 输出目标表; 目标; 目标 = 目标->下一个) {
+        if (strcmp(目标->标识, 标识) == 0) {
+            目标->记录状态 = 错误 ? 输出记录_错误 : 输出记录_完成;
+            目标->结束毫秒 = 结束毫秒;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&输出目标锁);
+}
+
+/* 删除单条（投递失败等场景）。 */
+static void 注销输出目标(const char *标识)
+{
+    if (!标识 || !*标识) {
+        return;
+    }
+    pthread_mutex_lock(&输出目标锁);
+    输出目标 **游标 = &输出目标表;
+    while (*游标 && strcmp((*游标)->标识, 标识) != 0) {
+        游标 = &(*游标)->下一个;
+    }
+    输出目标 *命中 = *游标;
+    if (命中) {
+        *游标 = 命中->下一个;
+    }
+    pthread_mutex_unlock(&输出目标锁);
+    释放输出目标(命中);
+}
+
+/* Agent 销毁：删掉它名下的所有记录，避免悬垂状态指针。 */
+static void 清理输出目标(react_state *状态)
+{
+    if (!状态) {
+        return;
+    }
+    pthread_mutex_lock(&输出目标锁);
+    输出目标 **游标 = &输出目标表;
+    while (*游标) {
+        输出目标 *目标 = *游标;
+        if (目标->状态 == 状态) {
+            *游标 = 目标->下一个;
+            释放输出目标(目标);
+            continue;
+        }
+        游标 = &目标->下一个;
+    }
+    pthread_mutex_unlock(&输出目标锁);
+}
+
+static react_state *查找输出目标(const char *标识)
+{
+    if (!标识 || !*标识) {
+        return NULL;
+    }
+    react_state *结果 = NULL;
+    pthread_mutex_lock(&输出目标锁);
+    for (输出目标 *目标 = 输出目标表; 目标; 目标 = 目标->下一个) {
+        if (strcmp(目标->标识, 标识) == 0) {
+            结果 = 目标->状态;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&输出目标锁);
+    return 结果;
+}
+
+/* 把一段输出追加到该调用的可查询记录（调用方不要持锁）。 */
+static void 追加输出记录(const char *标识, const char *数据, size_t 长度)
+{
+    if (!标识 || !*标识 || !数据 || 长度 == 0) {
+        return;
+    }
+    pthread_mutex_lock(&输出目标锁);
+    for (输出目标 *目标 = 输出目标表; 目标; 目标 = 目标->下一个) {
+        if (strcmp(目标->标识, 标识) != 0) {
+            continue;
+        }
+        if (目标->输出长度 + 长度 > 256 * 1024) {
+            break;
+        }
+        if (目标->输出长度 + 长度 > 目标->输出容量) {
+            size_t 新容量 = 目标->输出容量 ? 目标->输出容量 * 2 : 8192;
+            while (新容量 < 目标->输出长度 + 长度) {
+                新容量 *= 2;
+            }
+            char *新数据 = realloc(目标->输出, 新容量);
+            if (!新数据) {
+                break;
+            }
+            目标->输出 = 新数据;
+            目标->输出容量 = 新容量;
+        }
+        memcpy(目标->输出 + 目标->输出长度, 数据, 长度);
+        目标->输出长度 += 长度;
+        break;
+    }
+    pthread_mutex_unlock(&输出目标锁);
+}
+
+static int 运行ReAct内部(ag_agent *代理, const char *用户文本,
+                          const ag_attachment *附件, size_t 附件数量,
+                          ag_error *错误);
 
 static void 释放本轮配置(react_state *状态)
 {
@@ -745,21 +990,27 @@ static int64_t 计算工具耗时(int64_t 开始时间)
     return 耗时 > 0 ? 耗时 : 0;
 }
 
-static void 记录工具结果(react_state *状态, int64_t 耗时毫秒, bool 错误)
+/* 把后台执行结果回填到提交阶段写下的占位 tool 消息，UI 据此显示耗时与
+ * 错误标记。按 call_id 查找：中途可能有其它消息追加，不能用下标。 */
+static void 记录工具结果(react_state *状态, const char *调用标识,
+                       int64_t 耗时毫秒, bool 错误)
 {
-    if (!状态) {
+    if (!状态 || !调用标识) {
         return;
     }
     ag_message_list *列表 = 取会话消息(状态->会话);
-    if (!列表 || 列表->长度 == 0) {
+    if (!列表) {
         return;
     }
-    ag_message *消息 = &列表->项目[列表->长度 - 1];
-    if (消息->角色 != AG_ROLE_TOOL) {
-        return;
+    for (size_t 位置 = 列表->长度; 位置 > 0; 位置--) {
+        ag_message *消息 = &列表->项目[位置 - 1];
+        if (消息->角色 == AG_ROLE_TOOL && 消息->工具调用标识 &&
+            strcmp(消息->工具调用标识, 调用标识) == 0) {
+            消息->工具耗时毫秒 = 耗时毫秒;
+            消息->工具错误 = 错误;
+            return;
+        }
     }
-    消息->工具耗时毫秒 = 耗时毫秒;
-    消息->工具错误 = 错误;
 }
 
 static void 发送用量事件(react_state *状态, int 步数,
@@ -1267,6 +1518,53 @@ static int 提供者重试退避毫秒(int 尝试)
     return 半程 + (int)(当前毫秒() % (int64_t)(半程 + 1));
 }
 
+/* Provider/传输错误是给用户看的基础设施状态，不是模型可用的工具结果。
+ * 原始 HTTP 正文可能带供应商字段，只写 stderr/运行日志；UI 和回合状态
+ * 只保留用户能处理的摘要。模型上下文里绝不允许出现这类错误。 */
+static const char *用户可见提供者错误(const ag_error *错误,
+                                       char *缓冲, size_t 容量)
+{
+    const char *原文 = 错误 && 错误->消息[0] ? 错误->消息 : "";
+    int 状态 = 0;
+    if (sscanf(原文, "HTTP %d", &状态) == 1) {
+        switch (状态) {
+            case 401: return "API Key 无效或已过期，请在设置中更新";
+            case 402: return "模型账户余额不足，请充值后重试";
+            case 403: return "API Key 无权使用当前模型";
+            case 404: return "模型接口地址不存在，请检查设置";
+            case 408: return "模型请求超时，请稍后重试";
+            case 429: return "请求过于频繁，请稍后重试";
+            default:
+                if (状态 >= 500 && 状态 <= 599) {
+                    return "模型服务暂时不可用，请稍后重试";
+                }
+                snprintf(缓冲, 容量, "模型请求失败（HTTP %d）", 状态);
+                return 缓冲;
+        }
+    }
+    if (strstr(原文, "insufficient_quota") ||
+        strstr(原文, "insufficient balance") ||
+        strstr(原文, "Insufficient Balance") ||
+        strstr(原文, "余额不足")) {
+        return "模型账户余额不足，请充值后重试";
+    }
+    if (strstr(原文, "invalid_api_key") ||
+        strstr(原文, "Invalid API Key") ||
+        strstr(原文, "invalid api key")) {
+        return "API Key 无效或已过期，请在设置中更新";
+    }
+    if (错误 && 错误->代码 == AGENT_ERR_TLS) {
+        return "TLS 连接失败，请检查网络或证书设置";
+    }
+    if (错误 && 错误->代码 == AG_ERR_IO) {
+        return "网络连接失败，请检查网络";
+    }
+    if (!原文[0]) {
+        return "模型请求失败";
+    }
+    return 原文;
+}
+
 static ag_message *压入助手消息(react_state *状态, ag_message *助手)
 {
     ag_message_list *消息列表 = 取会话消息(状态->会话);
@@ -1382,6 +1680,28 @@ static bool 自主模式需要确认(const ag_tool_spec *规格, const char *参
     /* 破坏性由工具通过 ag_tool_spec.破坏性 声明；循环不再按工具名或
      * JSON 参数形状硬编码判断。需要授权 仍只用于 confirm 模式。 */
     return 规格->破坏性;
+}
+
+/* 授权判定：在 Worker 线程串行调用，确保权限弹窗一次只出现一个。 */
+static bool 授权工具(react_state *状态, const ag_tool_spec *规格,
+                     const ag_tool_call *调用, char *用户反馈, size_t 反馈容量)
+{
+    用户反馈[0] = '\0';
+    const ag_config *配置 = 状态->配置;
+    const char *模式 = 配置 && 配置->工作模式 ? 配置->工作模式 : "auto";
+    if (strcmp(模式, "full") == 0) {
+        return true;
+    }
+    bool 需确认 = strcmp(模式, "confirm") == 0 ||
+                  自主模式需要确认(规格, 调用->参数);
+    if (!需确认) {
+        return true;
+    }
+    return 状态->权限回调
+               ? 状态->权限回调(状态->权限用户, 规格,
+                                      调用->参数 ? 调用->参数 : "{}",
+                                      用户反馈, 反馈容量)
+               : false;
 }
 
 static void 释放工具调用数组(ag_tool_call *调用, size_t 数量)
@@ -1516,137 +1836,520 @@ static void 提交截图消息(react_state *状态)
     同步会话(状态->会话);
 }
 
-static int 执行工具(react_state *状态, int 步数, const ag_tool_call *调用,
-                        ag_error *错误)
+/* ---------- 后台工具执行器 ----------
+ * 模型一次给出 N 个 tool_calls 时，授权仍在 Worker 线程串行完成（一次一个
+ * 授权窗），随后把通过的工具全部投递到固定大小的工作线程并行执行。工作线程
+ * 只跑工具本体并把输出入完成队列；写会话、发事件、记录耗时、追加截图都回到
+ * Worker 线程做，因此会话消息列表仍然只有单线程写。 */
+
+static void 释放后台任务(后台任务 *任务)
 {
-    int64_t 开始时间 = 当前毫秒();
-    const ag_tool_spec *规格 = NULL;
-    for (size_t 索引 = 0; 索引 < 状态->工具数量; 索引++) {
-        if (状态->工具列表[索引].名称 &&
-            strcmp(状态->工具列表[索引].名称, 调用->名称 ? 调用->名称 : "") == 0) {
-            规格 = &状态->工具列表[索引];
-            break;
-        }
+    if (!任务) {
+        return;
     }
-    if (!规格) {
-        char 文本[512];
-        snprintf(文本, sizeof(文本), "Error: unknown tool '%s'",
-                 调用->名称 ? 调用->名称 : "");
-        发送工具事件(状态, AG_EV_TOOL_START, 步数, 调用, NULL, false, 0);
-        int 结果码 = 追加工具消息(状态, 调用, 文本);
-        int64_t 耗时 = 计算工具耗时(开始时间);
-        记录工具结果(状态, 耗时, true);
-        同步会话(状态->会话);
-        发送工具事件(状态, AG_EV_TOOL_END, 步数, 调用, 文本, true, 耗时);
-        return 结果码;
+    free(任务->调用.标识);
+    free(任务->调用.名称);
+    free(任务->调用.参数);
+    if (任务->配置) {
+        释放配置(任务->配置);
+        free(任务->配置);
     }
+    free(任务);
+}
 
-    发送工具事件(状态, AG_EV_TOOL_START, 步数, 调用, NULL, false, 0);
+static void 释放后台结果(后台工具结果 *结果)
+{
+    if (!结果) {
+        return;
+    }
+    free(结果->调用.标识);
+    free(结果->调用.名称);
+    free(结果->调用.参数);
+    free(结果->文本);
+    free(结果);
+}
 
-    const ag_config *配置 = 状态->配置;
-    const char *模式 = 配置 && 配置->工作模式 ? 配置->工作模式 : "auto";
-    char 用户反馈[4096];
-    用户反馈[0] = '\0';
-    bool 已允许 = false;
-    if (strcmp(模式, "full") == 0) {
-        已允许 = true;
-    } else if (strcmp(模式, "confirm") == 0) {
-        /* confirm 模式的契约是每个工具调用都确认，不只限于需要授权的
-         * 工具；提示词与行为必须一致。 */
-        已允许 = 状态->权限回调
-                     ? 状态->权限回调(状态->权限用户, 规格,
-                                            调用->参数 ? 调用->参数 : "{}",
-                                            用户反馈, sizeof(用户反馈))
-                     : false;
-    } else {
-        bool 需确认 = 自主模式需要确认(规格, 调用->参数);
-        if (!需确认) {
-            已允许 = true;
-        } else {
-            已允许 = 状态->权限回调
-                          ? 状态->权限回调(状态->权限用户, 规格,
-                                                 调用->参数 ? 调用->参数
-                                                                 : "{}",
-                                                 用户反馈, sizeof(用户反馈))
-                          : false;
-        }
+static void 清空结果队列(react_state *状态)
+{
+    后台工具结果 *结果 = NULL;
+    pthread_mutex_lock(&状态->队列锁);
+    结果 = 状态->结果头;
+    状态->结果头 = NULL;
+    状态->结果尾 = NULL;
+    pthread_mutex_unlock(&状态->队列锁);
+    while (结果) {
+        后台工具结果 *下一个 = 结果->下一个;
+        释放后台结果(结果);
+        结果 = 下一个;
     }
-    if (!已允许) {
-        char 合并文本[4352];
-        const char *文本 = "Permission denied by the user.";
-        if (用户反馈[0]) {
-            snprintf(合并文本, sizeof(合并文本),
-                     "Permission denied by the user.\n\nUser message: %s",
-                     用户反馈);
-            文本 = 合并文本;
-        }
-        int 结果码 = 追加工具消息(状态, 调用, 文本);
-        int64_t 耗时 = 计算工具耗时(开始时间);
-        记录工具结果(状态, 耗时, true);
-        同步会话(状态->会话);
-        发送工具事件(状态, AG_EV_TOOL_END, 步数, 调用, 文本, true, 耗时);
-        return 结果码;
+}
+
+static void 清空任务队列(react_state *状态)
+{
+    后台任务 *任务 = NULL;
+    pthread_mutex_lock(&状态->队列锁);
+    任务 = 状态->任务头;
+    状态->任务头 = NULL;
+    状态->任务尾 = NULL;
+    pthread_mutex_unlock(&状态->队列锁);
+    while (任务) {
+        后台任务 *下一个 = 任务->下一个;
+        释放后台任务(任务);
+        任务 = 下一个;
     }
+}
+
+/* 后台线程本体：设置该线程自己的运行时上下文（fs/shell/checkpoint 靠它拿
+ * 工作区），执行工具，把输出与元数据入完成队列。取消检查仍指向状态，长任务
+ * 会像前台一样轮询取消。 */
+static void 执行后台工具任务(react_state *状态, 后台任务 *任务)
+{
+    ag_error 运行时错误;
+    清空错误(&运行时错误);
+    (void)设置线程运行时(&任务->运行时, &运行时错误);
 
     ag_tool_output 输出 = {0};
     ag_error 工具错误;
     清空错误(&工具错误);
+    /* 用任务快照的配置，避免后台执行期间主线程刷新配置导致悬垂读取。 */
     ag_tool_exec 执行 = {
-        .配置 = 状态->配置,
+        .配置 = 任务->配置 ? 任务->配置 : 状态->配置,
         .取消检查 = 工具已取消,
         .取消用户 = 状态,
+        .工具调用标识 = 任务->输出标识[0] ? 任务->输出标识 : NULL,
     };
-    int 结果码 = AG_ERR_INVALID;
-    const char *工作区 = 运行时工作区或插件(React插件上下文);
-    const char *会话标识 = 运行时会话标识();
-    运行时工具调用请求 运行时请求 = {
-        .工作区 = 工作区,
-        .会话标识 = 会话标识,
-        .名称 = 调用->名称,
-        .参数JSON = 调用->参数 ? 调用->参数 : "{}",
-        .输出 = &输出,
-        .执行 = &执行,
-    };
-    int 运行时结果 = AG_ERR_UNSUPPORTED;
+
+    int 结果码 = AG_ERR_UNSUPPORTED;
+    bool 已处理 = false;
     if (React插件上下文) {
-        运行时结果 = 调用插件接口(
+        const char *工作区 = 任务->运行时.工作区[0]
+                                 ? 任务->运行时.工作区
+                                 : 运行时工作区或插件(React插件上下文);
+        运行时工具调用请求 运行时请求 = {
+            .工作区 = 工作区,
+            .会话标识 = 任务->运行时.会话标识,
+            .名称 = 任务->调用.名称,
+            .参数JSON = 任务->调用.参数 ? 任务->调用.参数 : "{}",
+            .输出 = &输出,
+            .执行 = &执行,
+        };
+        int 运行时结果 = 调用插件接口(
             React插件上下文, "mcp", "runtime-tools",
             调用运行时工具回调, &运行时请求, &工具错误);
+        if (运行时请求.已处理 && 运行时请求.拥有) {
+            结果码 = 运行时结果;
+            已处理 = true;
+        }
     }
-    if (运行时请求.已处理 && 运行时请求.拥有) {
-        结果码 = 运行时结果;
-    } else {
-        结果码 = 调用工具(React域, 调用->名称,
-                          调用->参数 ? 调用->参数 : "{}",
+    if (!已处理) {
+        结果码 = 调用工具(React域, 任务->调用.名称,
+                          任务->调用.参数 ? 任务->调用.参数 : "{}",
                           &执行, &输出, &工具错误);
     }
-    if (结果码 != AG_OK) {
-        const char *文本 = 工具错误.消息[0] ? 工具错误.消息 : "tool failed";
-        int 追加结果 = 追加工具消息(状态, 调用, 文本);
-        int64_t 耗时 = 计算工具耗时(开始时间);
-        记录工具结果(状态, 耗时, true);
-        同步会话(状态->会话);
-        发送工具事件(状态, AG_EV_TOOL_END, 步数, 调用, 文本, true, 耗时);
-        释放工具输出(&输出);
-        if (追加结果 != AG_OK) {
-            return 追加结果;
+
+    后台工具结果 *结果 = 分配清零内存(1, sizeof(*结果));
+    if (结果) {
+        结果->调用 = 任务->调用; /* 转移所有权 */
+        memset(&任务->调用, 0, sizeof(任务->调用));
+        结果->文本 = 输出.文本 ? 输出.文本 : 复制文本("");
+        输出.文本 = NULL;
+        结果->是错误 = 结果码 != AG_OK || (输出.是错误);
+        结果->耗时毫秒 = 计算工具耗时(任务->开始毫秒);
+        结果->运行代数 = 任务->运行代数;
+        结果->步数 = 任务->步数;
+        结果->可附加媒体 = 任务->规格 && 任务->规格->可附加媒体;
+        if (!结果->文本) {
+            free(结果);
+            结果 = NULL;
         }
-        return 结果码 == AG_ERR_CANCELLED ? AG_ERR_CANCELLED : AG_OK;
+    }
+    if (结果) {
+        pthread_mutex_lock(&状态->队列锁);
+        结果->下一个 = NULL;
+        if (状态->结果尾) {
+            状态->结果尾->下一个 = 结果;
+        } else {
+            状态->结果头 = 结果;
+        }
+        状态->结果尾 = 结果;
+        pthread_mutex_unlock(&状态->队列锁);
     }
 
-    const char *文本 = 输出.文本 ? 输出.文本 : "";
-    结果码 = 追加工具消息(状态, 调用, 文本);
-    if (结果码 == AG_OK) {
-        可能附加截图(状态, 规格, 文本);
+    /* 任务无论成败都结束：递减在途计数并唤醒等待收尾的 Worker。 */
+    pthread_mutex_lock(&状态->队列锁);
+    if (状态->待处理任务数 > 0) {
+        状态->待处理任务数--;
     }
-    int64_t 耗时 = 计算工具耗时(开始时间);
-    记录工具结果(状态, 耗时, 输出.是错误);
-    同步会话(状态->会话);
-    发送工具事件(状态, AG_EV_TOOL_END, 步数, 调用, 文本, 输出.是错误,
-                 耗时);
+    pthread_cond_broadcast(&状态->任务条件);
+    pthread_mutex_unlock(&状态->队列锁);
+
+    /* 保留记录供 tool_output 查询：标记完成而不是删除。 */
+    标记输出目标完成(任务->输出标识, 结果码 != AG_OK, 当前毫秒());
+    /* 最终结果已经包含完整输出，先丢掉还没推送的中途增量，避免同内容重复
+     * 进上下文。必须在触发续跑之前清，否则续跑开头会把它当增量推一次。 */
+    pthread_mutex_lock(&状态->增量锁);
+    free(状态->增量数据);
+    状态->增量数据 = NULL;
+    状态->增量长度 = 0;
+    状态->增量容量 = 0;
+    pthread_mutex_unlock(&状态->增量锁);
+
+    /* 结果到了就是一次新请求：如果此刻 agent 已空闲（回合已结束），直接
+     * 用续写哨兵发起一轮，让模型看到后台工具结果。agent 仍在运行时不做，
+     * 当前回合的下一步会自然消费结果。 */
+    if (状态->代理 && !atomic_load(&状态->取消检查) &&
+        !atomic_load(&状态->运行中)) {
+        ag_error 续跑错误;
+        清空错误(&续跑错误);
+        (void)运行ReAct内部(状态->代理, AGENT_CONTINUE_TEXT, NULL, 0,
+                            &续跑错误);
+    }
     释放工具输出(&输出);
-    (void)错误;
-    return 结果码;
+    清除线程运行时();
+}
+
+static void *后台工作线程(void *用户)
+{
+    react_state *状态 = (react_state *)用户;
+    for (;;) {
+        pthread_mutex_lock(&状态->队列锁);
+        while (!状态->任务头 && !atomic_load(&状态->后台停止)) {
+            pthread_cond_wait(&状态->任务条件, &状态->队列锁);
+        }
+        if (atomic_load(&状态->后台停止) && !状态->任务头) {
+            pthread_mutex_unlock(&状态->队列锁);
+            break;
+        }
+        后台任务 *任务 = 状态->任务头;
+        状态->任务头 = 任务->下一个;
+        if (!状态->任务头) {
+            状态->任务尾 = NULL;
+        }
+        pthread_mutex_unlock(&状态->队列锁);
+
+        执行后台工具任务(状态, 任务);
+        释放后台任务(任务);
+    }
+    return NULL;
+}
+
+static void 停止后台工作线程(react_state *状态);
+
+static bool 启动后台工作线程(react_state *状态, size_t 数量, ag_error *错误)
+{
+    if (数量 > 后台工具线程上限) {
+        数量 = 后台工具线程上限;
+    }
+    atomic_store(&状态->后台停止, false);
+    for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+        if (pthread_create(&状态->工作线程[索引], NULL, 后台工作线程,
+                           状态) != 0) {
+            设置错误(错误, AG_ERR_IO, "cannot start background tool worker");
+            停止后台工作线程(状态);
+            return false;
+        }
+        状态->工作线程数量++;
+    }
+    return true;
+}
+
+static void 停止后台工作线程(react_state *状态)
+{
+    if (!状态) {
+        return;
+    }
+    if (!atomic_exchange(&状态->后台停止, true) && 状态->工作线程数量 > 0) {
+        pthread_mutex_lock(&状态->队列锁);
+        pthread_cond_broadcast(&状态->任务条件);
+        pthread_mutex_unlock(&状态->队列锁);
+    }
+    for (size_t 索引 = 0; 索引 < 状态->工作线程数量; 索引++) {
+        pthread_join(状态->工作线程[索引], NULL);
+    }
+    状态->工作线程数量 = 0;
+}
+
+/* 把一个工具调用投递到后台队列；调用的所有权转移给任务。 */
+static bool 投递后台工具(react_state *状态, const ag_tool_call *调用,
+                         const ag_tool_spec *规格, uint64_t 代数, int 步数)
+{
+    后台任务 *任务 = 分配清零内存(1, sizeof(*任务));
+    if (!任务) {
+        return false;
+    }
+    任务->调用.标识 = 复制文本(调用->标识 ? 调用->标识 : "");
+    任务->调用.名称 = 复制文本(调用->名称 ? 调用->名称 : "");
+    任务->调用.参数 = 复制文本(调用->参数 ? 调用->参数 : "{}");
+    if (!任务->调用.标识 || !任务->调用.名称 || !任务->调用.参数) {
+        释放后台任务(任务);
+        return false;
+    }
+    任务->规格 = 规格;
+    任务->配置 = NULL;
+    if (状态->配置) {
+        任务->配置 = 复制配置(状态->配置);
+        if (!任务->配置) {
+            释放后台任务(任务);
+            return false;
+        }
+    }
+    const ag_runtime_context *运行时 = 取线程运行时();
+    if (运行时) {
+        任务->运行时 = *运行时;
+    } else {
+        复制字符串(任务->运行时.工作区, 运行时工作区(),
+                    sizeof(任务->运行时.工作区));
+        复制字符串(任务->运行时.会话标识, 运行时会话标识(),
+                    sizeof(任务->运行时.会话标识));
+        复制字符串(任务->运行时.会话路径, 运行时会话路径(),
+                    sizeof(任务->运行时.会话路径));
+    }
+    任务->运行代数 = 代数;
+    任务->步数 = 步数;
+    任务->开始毫秒 = 当前毫秒();
+    snprintf(任务->输出标识, sizeof(任务->输出标识), "%s/%s",
+             任务->运行时.会话标识, 任务->调用.标识);
+    注册输出目标(状态, 任务->输出标识, 任务->调用.名称);
+
+    pthread_mutex_lock(&状态->队列锁);
+    if (atomic_load(&状态->后台停止)) {
+        pthread_mutex_unlock(&状态->队列锁);
+        注销输出目标(任务->输出标识);
+        释放后台任务(任务);
+        return false;
+    }
+    任务->下一个 = NULL;
+    if (状态->任务尾) {
+        状态->任务尾->下一个 = 任务;
+    } else {
+        状态->任务头 = 任务;
+    }
+    状态->任务尾 = 任务;
+    状态->待处理任务数++;
+    pthread_cond_signal(&状态->任务条件);
+    pthread_mutex_unlock(&状态->队列锁);
+    return true;
+}
+
+/* 追加一段工具中途输出到指定 call_id 的 Agent 缓冲。由外部观察器转发调用
+ * （core 子插件不能直接注册 trace 观察器）。累积够量且 Agent 空闲时发起一次
+ * 续写请求，让模型看到日志；运行中的回合会在下次请求前自然消费增量。 */
+void ReAct追加工具输出(const char *调用标识, const char *数据, size_t 长度)
+{
+    if (!调用标识 || !*调用标识 || !数据 || 长度 == 0) {
+        return;
+    }
+    react_state *状态 = 查找输出目标(调用标识);
+    if (!状态) {
+        return;
+    }
+    /* 同步进可查询记录，模型可随时用 tool_output 查看完整累积输出。 */
+    追加输出记录(调用标识, 数据, 长度);
+
+    bool 该推送 = false;
+    pthread_mutex_lock(&状态->增量锁);
+    if (状态->增量长度 + 长度 <= 64 * 1024) {
+        if (状态->增量长度 + 长度 > 状态->增量容量) {
+            size_t 新容量 = 状态->增量容量 ? 状态->增量容量 * 2 : 8192;
+            while (新容量 < 状态->增量长度 + 长度) {
+                新容量 *= 2;
+            }
+            char *新数据 = realloc(状态->增量数据, 新容量);
+            if (新数据) {
+                状态->增量数据 = 新数据;
+                状态->增量容量 = 新容量;
+            }
+        }
+        if (状态->增量容量 >= 状态->增量长度 + 长度) {
+            memcpy(状态->增量数据 + 状态->增量长度, 数据, 长度);
+            状态->增量长度 += 长度;
+        }
+        int64_t 现在 = 当前毫秒();
+        if (状态->增量长度 >= 4096 &&
+            现在 - 状态->上次增量推送毫秒 >= 2000) {
+            状态->上次增量推送毫秒 = 现在;
+            该推送 = true;
+        }
+    }
+    pthread_mutex_unlock(&状态->增量锁);
+
+    if (该推送 && 状态->代理 && !atomic_load(&状态->运行中) &&
+        !atomic_load(&状态->取消检查)) {
+        ag_error 错误;
+        清空错误(&错误);
+        (void)运行ReAct内部(状态->代理, AGENT_CONTINUE_TEXT, NULL, 0, &错误);
+    }
+}
+
+/* 把累积的中途输出作为一条 user 消息附进上下文。模型请求前调用。 */
+static void 消费增量输出(react_state *状态)
+{
+    pthread_mutex_lock(&状态->增量锁);
+    if (状态->增量长度 == 0) {
+        pthread_mutex_unlock(&状态->增量锁);
+        return;
+    }
+    char *数据 = 状态->增量数据;
+    size_t 长度 = 状态->增量长度;
+    状态->增量数据 = NULL;
+    状态->增量长度 = 0;
+    状态->增量容量 = 0;
+    pthread_mutex_unlock(&状态->增量锁);
+
+    static const char 前缀[] =
+        "[Tool output while running in the background]\n";
+    size_t 前缀长度 = sizeof(前缀) - 1;
+    size_t 容量 = 前缀长度 + 长度 + 1;
+    char *文本 = 分配内存(容量);
+    if (!文本) {
+        free(数据);
+        return;
+    }
+    memcpy(文本, 前缀, 前缀长度);
+    memcpy(文本 + 前缀长度, 数据, 长度);
+    文本[前缀长度 + 长度] = '\0';
+    消息列表追加(取会话消息(状态->会话), AG_ROLE_USER, 文本);
+    free(文本);
+    free(数据);
+}
+
+/* 后台工具的真实结果以带标记的消息进入会话。对应 call_id 在提交阶段已经有
+ * 一条占位 tool 消息完成协议配对，这里不能再写同 id 的 tool 消息（会重复），
+ * 所以用 user 消息承载真实输出；模型下一轮请求即可看到，不需要主动查询。 */
+static void 追加后台结果消息(react_state *状态, const 后台工具结果 *结果)
+{
+    size_t 容量 = strlen(结果->文本) + 512;
+    char *文本 = 分配内存(容量);
+    if (!文本) {
+        return;
+    }
+    snprintf(文本, 容量,
+             "[Background tool finished]\n"
+             "tool: %s\n"
+             "call: %s\n"
+             "status: %s\n"
+             "result:\n%s",
+             结果->调用.名称 ? 结果->调用.名称 : "",
+             结果->调用.标识 ? 结果->调用.标识 : "",
+             结果->是错误 ? "error" : "ok",
+             结果->文本);
+    ag_message *消息 = 消息列表追加(取会话消息(状态->会话), AG_ROLE_USER,
+                                    文本);
+    free(文本);
+    (void)消息;
+}
+
+/* 从结果队列摘出指定 call_id 的结果。完成顺序不定，批次收尾按调用顺序取。 */
+static 后台工具结果 *摘取结果(react_state *状态, const char *调用标识)
+{
+    pthread_mutex_lock(&状态->队列锁);
+    后台工具结果 **游标 = &状态->结果头;
+    while (*游标) {
+        后台工具结果 *项 = *游标;
+        bool 匹配 = 项->运行代数 == 状态->运行代数 && 项->调用.标识 &&
+                     调用标识 && strcmp(项->调用.标识, 调用标识) == 0;
+        if (匹配) {
+            *游标 = 项->下一个;
+            if (项 == 状态->结果尾) {
+                状态->结果尾 = NULL;
+                for (后台工具结果 *扫描 = 状态->结果头; 扫描;
+                     扫描 = 扫描->下一个) {
+                    状态->结果尾 = 扫描;
+                }
+            }
+            pthread_mutex_unlock(&状态->队列锁);
+            项->下一个 = NULL;
+            return 项;
+        }
+        游标 = &项->下一个;
+    }
+    pthread_mutex_unlock(&状态->队列锁);
+    return NULL;
+}
+
+/* 本批已投递的调用是否都已有结果。调用前必须持有队列锁。 */
+static bool 本批全部完成锁定(react_state *状态, const bool *已投递,
+                             const ag_tool_call *调用, size_t 数量)
+{
+    for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+        if (!已投递[索引]) {
+            continue;
+        }
+        bool 找到 = false;
+        for (后台工具结果 *项 = 状态->结果头; 项; 项 = 项->下一个) {
+            if (项->调用.标识 && 调用[索引].标识 &&
+                strcmp(项->调用.标识, 调用[索引].标识) == 0) {
+                找到 = true;
+                break;
+            }
+        }
+        if (!找到) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 把完成队列里的结果串行写回会话并发事件。只有 Worker 线程调用。
+ * 返回本次是否写回过结果（有结果则模型需要再推理一轮看最终结果）。 */
+static bool 消费后台结果(react_state *状态, int *最后步数)
+{
+    bool 有结果 = false;
+    for (;;) {
+        pthread_mutex_lock(&状态->队列锁);
+        后台工具结果 *结果 = 状态->结果头;
+        if (结果) {
+            状态->结果头 = 结果->下一个;
+            if (!状态->结果头) {
+                状态->结果尾 = NULL;
+            }
+        }
+        pthread_mutex_unlock(&状态->队列锁);
+        if (!结果) {
+            break;
+        }
+        if (结果->运行代数 != 状态->运行代数) {
+            释放后台结果(结果);
+            continue;
+        }
+
+        追加后台结果消息(状态, 结果);
+        记录工具结果(状态, 结果->调用.标识, 结果->耗时毫秒,
+                     结果->是错误);
+        发送工具事件(状态, AG_EV_TOOL_END, 结果->步数, &结果->调用,
+                     结果->文本, 结果->是错误, 结果->耗时毫秒);
+        if (!结果->是错误 && 结果->可附加媒体) {
+            ag_tool_spec 规格 = {.可附加媒体 = true};
+            可能附加截图(状态, &规格, 结果->文本);
+        }
+        if (最后步数) {
+            *最后步数 = 结果->步数;
+        }
+        有结果 = true;
+        释放后台结果(结果);
+    }
+    if (有结果) {
+        同步会话(状态->会话);
+    }
+    return 有结果;
+}
+
+/* 等待在途后台任务收尾并把结果落盘。返回本次是否有结果进入会话：
+ * 回合收尾据此决定要不要让模型再多推理一轮，看工具最终结果。
+ * 带取消检查，长任务被取消后能较快退出；销毁时也用它避免 use-after-free。 */
+static bool 等待后台任务收尾(react_state *状态)
+{
+    pthread_mutex_lock(&状态->队列锁);
+    while (状态->待处理任务数 > 0 &&
+           !atomic_load(&状态->取消检查)) {
+        struct timespec 截止;
+        clock_gettime(CLOCK_REALTIME, &截止);
+        截止.tv_sec += 1;
+        pthread_cond_timedwait(&状态->任务条件, &状态->队列锁, &截止);
+    }
+    pthread_mutex_unlock(&状态->队列锁);
+    /* 即使被取消也把已完成的结果落盘。 */
+    return 消费后台结果(状态, NULL);
 }
 
 static bool 空白字符(char 字符)
@@ -1777,37 +2480,144 @@ static char *构建附加上下文(const char *工作区, const char *用户文�
     return 取出缓冲(&结果);
 }
 
-/* 执行一步里的全部工具调用；取消和错误事件在这里统一发射，调用方只负责
- * 结束回合。失败时返回错误码，调用方不得再追加工具结果。 */
+/* 提交一步里的全部工具调用。授权仍在 Worker 线程串行完成（一次一个授权
+ * 窗），通过的工具投递到后台线程池并行执行，主循环立即继续请求模型，不再
+ * 逐个等待。每个 call_id 先写一条占位 tool 消息满足 assistant/tool_calls
+ * 配对；真实结果稍后以 user 消息回流。 */
 static int 执行工具批次(react_state *状态, int 步数,
                       ag_tool_call *调用, size_t 数量, ag_error *错误)
 {
+    bool *已投递 = 数量 ? calloc(数量, sizeof(bool)) : NULL;
+    if (数量 && !已投递) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    size_t 投递数 = 0;
+
+    /* 阶段一：串行授权并投递。拒绝/未知工具同步写结果，不占后台。 */
     for (size_t 索引 = 0; 索引 < 数量; 索引++) {
         if (atomic_load(&状态->取消检查)) {
+            free(已投递);
             设置错误(错误, AG_ERR_CANCELLED, "cancelled");
             发送代理事件(状态, AG_EV_CANCELLED, 步数, "Cancelled",
                          NULL, NULL, NULL, false);
             return AG_ERR_CANCELLED;
         }
-        ag_error 工具错误;
-        清空错误(&工具错误);
-        int 结果码 = 执行工具(状态, 步数, &调用[索引], &工具错误);
-        if (结果码 == AG_OK) {
+        const ag_tool_call *本调用 = &调用[索引];
+        const ag_tool_spec *规格 = NULL;
+        for (size_t 序号 = 0; 序号 < 状态->工具数量; 序号++) {
+            if (状态->工具列表[序号].名称 &&
+                strcmp(状态->工具列表[序号].名称,
+                       本调用->名称 ? 本调用->名称 : "") == 0) {
+                规格 = &状态->工具列表[序号];
+                break;
+            }
+        }
+
+        发送工具事件(状态, AG_EV_TOOL_START, 步数, 本调用, NULL, false, 0);
+
+        char 用户反馈[4096];
+        bool 投递成功 = false;
+        const char *拒绝文本 = NULL;
+        char 拒绝缓冲[4352];
+        if (!规格) {
+            snprintf(拒绝缓冲, sizeof(拒绝缓冲),
+                     "Error: unknown tool '%s'",
+                     本调用->名称 ? 本调用->名称 : "");
+            拒绝文本 = 拒绝缓冲;
+        } else if (!授权工具(状态, 规格, 本调用, 用户反馈,
+                              sizeof(用户反馈))) {
+            const char *文本 = "Permission denied by the user.";
+            if (用户反馈[0]) {
+                snprintf(拒绝缓冲, sizeof(拒绝缓冲),
+                         "Permission denied by the user.\n\nUser message: %s",
+                         用户反馈);
+                文本 = 拒绝缓冲;
+            }
+            拒绝文本 = 文本;
+        } else {
+            投递成功 = 投递后台工具(状态, 本调用, 规格, 状态->运行代数,
+                                    步数);
+            if (!投递成功) {
+                拒绝文本 = "Tool could not be queued for execution.";
+            }
+        }
+
+        if (投递成功) {
+            已投递[索引] = true;
+            投递数++;
+        } else {
+            if (追加工具消息(状态, 本调用, 拒绝文本 ? 拒绝文本 : "") !=
+                AG_OK) {
+                free(已投递);
+                设置错误(错误, AG_ERR_NOMEM, "out of memory");
+                return AG_ERR_NOMEM;
+            }
+            记录工具结果(状态, 本调用->标识, 0, true);
+            发送工具事件(状态, AG_EV_TOOL_END, 步数, 本调用, 拒绝文本,
+                         true, 0);
+        }
+    }
+
+    /* 阶段二：2 秒同步窗口。窗口内完成的工具当同步结果处理（用户和模型都
+     * 无感异步），只有超过 2 秒的才真正留到后台继续跑。整批共享一个窗口，
+     * 全部完成即提前返回，不做逐工具等待。 */
+    if (投递数 > 0 && !atomic_load(&状态->取消检查)) {
+        struct timespec 截止;
+        clock_gettime(CLOCK_REALTIME, &截止);
+        截止.tv_sec += 后台同步窗口毫秒 / 1000;
+        截止.tv_nsec += (long)(后台同步窗口毫秒 % 1000) * 1000000L;
+        if (截止.tv_nsec >= 1000000000L) {
+            截止.tv_sec++;
+            截止.tv_nsec -= 1000000000L;
+        }
+        pthread_mutex_lock(&状态->队列锁);
+        while (!本批全部完成锁定(状态, 已投递, 调用, 数量) &&
+               !atomic_load(&状态->取消检查)) {
+            if (pthread_cond_timedwait(&状态->任务条件, &状态->队列锁,
+                                        &截止) == ETIMEDOUT) {
+                break;
+            }
+        }
+        pthread_mutex_unlock(&状态->队列锁);
+    }
+
+    /* 阶段三：窗口结束时已完成的写真实 tool 结果；未完成的写占位消息，
+     * 告诉模型工具在后台继续运行、结果会自动送达，不必重复调用或查询。 */
+    for (size_t 索引 = 0; 索引 < 数量; 索引++) {
+        if (!已投递[索引]) {
             continue;
         }
-        if (结果码 == AG_ERR_CANCELLED) {
-            设置错误(错误, AG_ERR_CANCELLED, "cancelled");
-            发送代理事件(状态, AG_EV_CANCELLED, 步数, "Cancelled",
-                         NULL, NULL, NULL, false);
+        const ag_tool_call *本调用 = &调用[索引];
+        后台工具结果 *结果 = 摘取结果(状态, 本调用->标识);
+        if (结果) {
+            if (追加工具消息(状态, 本调用, 结果->文本) == AG_OK) {
+                记录工具结果(状态, 结果->调用.标识, 结果->耗时毫秒,
+                             结果->是错误);
+                发送工具事件(状态, AG_EV_TOOL_END, 结果->步数, 本调用,
+                             结果->文本, 结果->是错误, 结果->耗时毫秒);
+                if (!结果->是错误 && 结果->可附加媒体) {
+                    ag_tool_spec 规格 = {.可附加媒体 = true};
+                    可能附加截图(状态, &规格, 结果->文本);
+                }
+            }
+            释放后台结果(结果);
         } else {
-            设置错误(错误, (ag_status)结果码, "%s",
-                     工具错误.消息[0] ? 工具错误.消息
-                                      : "tool execution failed");
-            发送代理事件(状态, AG_EV_ERROR, 步数, 错误->消息,
-                         NULL, NULL, NULL, true);
+            if (追加工具消息(状态, 本调用,
+                             "Tool is still running in the background. You can "
+                             "keep working on other things; the result will be "
+                             "delivered to the conversation automatically when "
+                             "it finishes. Do not call it again or poll for "
+                             "it.") != AG_OK) {
+                free(已投递);
+                设置错误(错误, AG_ERR_NOMEM, "out of memory");
+                return AG_ERR_NOMEM;
+            }
+            记录工具结果(状态, 本调用->标识, 0, false);
         }
-        return 结果码;
     }
+    free(已投递);
+    同步会话(状态->会话);
     return AG_OK;
 }
 
@@ -1852,11 +2662,16 @@ static int 请求提供者带重试(react_state *状态, int 步数,
             break;
         }
         int 退避毫秒 = 提供者重试退避毫秒(尝试);
+        char 可见错误[256];
+        const char *原因 = 用户可见提供者错误(提供者错误, 可见错误,
+                                              sizeof(可见错误));
+        fprintf(stderr, "agent: provider retry %d/%d: %s\n",
+                尝试 + 2, 最大尝试,
+                提供者错误->消息[0] ? 提供者错误->消息 : "network error");
         char 重试文本[512];
         snprintf(重试文本, sizeof(重试文本),
-                 "连接失败，%d 秒后重试（%d/%d）：%.200s",
-                 退避毫秒 / 1000, 尝试 + 2, 最大尝试,
-                 提供者错误->消息[0] ? 提供者错误->消息 : "network error");
+                 "连接失败，%d 秒后重试（%d/%d）：%s",
+                 退避毫秒 / 1000, 尝试 + 2, 最大尝试, 原因);
         发送代理事件(状态, AG_EV_RETRY, 步数, 重试文本,
                      NULL, NULL, NULL, false);
         for (int 已等 = 0; 已等 < 退避毫秒; 已等 += 100) {
@@ -2089,6 +2904,10 @@ static int 结束ReAct回合(react_state *状态, int 结果, ag_error *错误,
                        ag_tool_call *待补调用, size_t 待补数量,
                        ag_agent_hook_info *钩子信息)
 {
+    /* 回合立即结束，不等在途后台任务：已完成的结果先落盘，还没跑完的留给
+     * session_runtime 在回合结束后等它收尾并用续写哨兵再跑一轮（见
+     * ReAct等待后台任务）。这样模型可以先给出最终答复，长任务完成后再补一轮。 */
+    (void)消费后台结果(状态, NULL);
     if (!步已结束 && 最后步数 >= 0) {
         发送步结束事件(状态, 最后步数, 当前毫秒() - 步开始毫秒);
         步已结束 = true;
@@ -2238,11 +3057,18 @@ static 提供者处置 处理提供者结果(react_state *状态, int 步数,
         释放消息(*助手);
         free(*助手);
         *助手 = NULL;
-        设置错误(错误, (ag_status)结果码, "%s",
-                 提供者错误->消息[0] ? 提供者错误->消息
-                                     : "provider request failed");
+        const char *原始错误 = 提供者错误->消息[0]
+                                   ? 提供者错误->消息
+                                   : "provider request failed";
+        /* 钩子/运行日志先拿原文，UI 与回合状态只拿用户摘要。 */
+        fprintf(stderr, "agent: provider failed: %s\n", 原始错误);
+        设置错误(错误, (ag_status)结果码, "%s", 原始错误);
         钩子信息->错误消息 = 错误->消息;
         发出事件(React插件上下文, "agent/request-error", 钩子信息, 错误);
+        char 可见缓冲[512];
+        const char *可见错误 = 用户可见提供者错误(提供者错误, 可见缓冲,
+                                                  sizeof(可见缓冲));
+        设置错误(错误, (ag_status)结果码, "%s", 可见错误);
         发送代理事件(状态, AG_EV_ERROR, 步数, 错误->消息,
                      NULL, NULL, NULL, true);
         *结果 = 结果码;
@@ -2272,6 +3098,11 @@ static int 运行ReAct内部(ag_agent *代理, const char *用户文本,
         设置错误(错误, AG_ERR_LIMIT, "agent is already running");
         return AG_ERR_LIMIT;
     }
+    /* 上一批已完成的后台结果先写进会话，模型本次请求即可看到。必须在
+     * 运行代数递增前消费：否则旧结果会被当成过期结果丢弃。 */
+    (void)消费后台结果(状态, NULL);
+    /* 后台工具的中途输出同样在本次请求前附进上下文。 */
+    消费增量输出(状态);
     pthread_mutex_lock(&状态->运行锁);
     状态->运行代数++;
     状态->运行线程 = pthread_self();
@@ -2474,6 +3305,8 @@ static int 运行ReAct内部(ag_agent *代理, const char *用户文本,
             if (尾步有注入) {
                 continue;
             }
+            /* 回合立即结束，不在回合里等后台工具。后台结果到达时由
+             * session_runtime 的回合线程用续写哨兵直接发一次新请求。 */
             发送代理事件(状态, AG_EV_TURN_END, 步数, NULL, NULL, NULL, NULL, false);
             break;
         }
@@ -2490,6 +3323,7 @@ static int 运行ReAct内部(ag_agent *代理, const char *用户文本,
         释放工具调用数组(待补调用, 待补数量);
         待补调用 = NULL;
         待补数量 = 0;
+
         提交截图消息(状态);
         同步会话(状态->会话);
         if (atomic_load(&状态->取消检查)) {
@@ -2555,6 +3389,12 @@ static void 重置ReAct(ag_agent *代理)
     atomic_store(&状态->取消检查, false);
     pthread_mutex_unlock(&状态->运行锁);
     清空工具输出缓存(状态);
+    /* 代数已递增：丢弃上一回合在途任务与结果，避免旧结果写进新会话。 */
+    清空任务队列(状态);
+    清空结果队列(状态);
+    pthread_mutex_lock(&状态->队列锁);
+    状态->待处理任务数 = 0;
+    pthread_mutex_unlock(&状态->队列锁);
     刷新工具列表(状态);
     重置会话(状态->会话);
     安装系统消息(状态, true);
@@ -2586,6 +3426,13 @@ static void 销毁ReAct(ag_agent *代理)
     if (!状态) {
         return;
     }
+    /* 先停工作线程：它们持有指向状态/配置的指针，必须在状态销毁前退出。
+     * 取消检查置位让长任务尽快收尾。 */
+    atomic_store(&状态->取消检查, true);
+    停止后台工作线程(状态);
+    清空任务队列(状态);
+    清空结果队列(状态);
+    清理输出目标(状态);
     if (状态->提供者) {
         销毁提供者(状态->提供者);
     }
@@ -2606,6 +3453,15 @@ static void 销毁ReAct(ag_agent *代理)
     free(状态->工具输出缓存);
     free(状态->工具输出缓存指纹);
     清空注入消息(状态);
+    pthread_mutex_lock(&状态->增量锁);
+    free(状态->增量数据);
+    状态->增量数据 = NULL;
+    状态->增量长度 = 0;
+    状态->增量容量 = 0;
+    pthread_mutex_unlock(&状态->增量锁);
+    pthread_mutex_destroy(&状态->增量锁);
+    pthread_cond_destroy(&状态->任务条件);
+    pthread_mutex_destroy(&状态->队列锁);
     pthread_mutex_destroy(&状态->注入锁);
     pthread_mutex_destroy(&状态->运行锁);
     free(状态);
@@ -2637,6 +3493,22 @@ static const ag_agent_ops REACT_OPS = {
     .销毁 = 销毁ReAct,
     .追加界面事件 = 追加界面事件ReAct,
 };
+
+bool ReAct等待后台任务(ag_agent *代理, bool *有结果)
+{
+    if (有结果) {
+        *有结果 = false;
+    }
+    if (!代理 || 代理->操作 != &REACT_OPS || !代理->状态) {
+        return false;
+    }
+    react_state *状态 = (react_state *)代理->状态;
+    bool 有 = 等待后台任务收尾(状态);
+    if (有结果) {
+        *有结果 = 有;
+    }
+    return true;
+}
 
 int ReAct注入用户消息(ag_agent *代理, const char *文本,
                      const ag_attachment *附件, size_t 附件数量,
@@ -2747,6 +3619,34 @@ static ag_agent *创建ReAct代理(const ag_config *配置,
         设置错误(错误, AG_ERR_IO, "cannot initialize run lock");
         return NULL;
     }
+    if (pthread_mutex_init(&状态->队列锁, NULL) != 0) {
+        pthread_mutex_destroy(&状态->运行锁);
+        pthread_mutex_destroy(&状态->注入锁);
+        free(状态);
+        free(代理);
+        设置错误(错误, AG_ERR_IO, "cannot initialize tool queue lock");
+        return NULL;
+    }
+    if (pthread_cond_init(&状态->任务条件, NULL) != 0) {
+        pthread_mutex_destroy(&状态->队列锁);
+        pthread_mutex_destroy(&状态->运行锁);
+        pthread_mutex_destroy(&状态->注入锁);
+        free(状态);
+        free(代理);
+        设置错误(错误, AG_ERR_IO, "cannot initialize tool queue condition");
+        return NULL;
+    }
+    if (pthread_mutex_init(&状态->增量锁, NULL) != 0) {
+        pthread_cond_destroy(&状态->任务条件);
+        pthread_mutex_destroy(&状态->队列锁);
+        pthread_mutex_destroy(&状态->运行锁);
+        pthread_mutex_destroy(&状态->注入锁);
+        free(状态);
+        free(代理);
+        设置错误(错误, AG_ERR_IO, "cannot initialize output lock");
+        return NULL;
+    }
+    atomic_init(&状态->后台停止, false);
     状态->配置 = 配置;
     if (配置) {
         复制字符串(状态->会话模型档案,
@@ -2758,6 +3658,7 @@ static ag_agent *创建ReAct代理(const ag_config *配置,
     }
     代理->操作 = &REACT_OPS;
     代理->状态 = 状态;
+    状态->代理 = 代理;
     状态->事件回调 = 事件回调;
     状态->事件用户 = 事件用户;
     状态->权限回调 = 权限回调;
@@ -2794,7 +3695,99 @@ static ag_agent *创建ReAct代理(const ag_config *配置,
         设置错误(错误, AG_ERR_NOMEM, "out of memory");
         return NULL;
     }
+
+    /* 后台工具工作线程：一次 tool_calls 的多个调用并行执行。 */
+    if (!启动后台工作线程(状态, 8, 错误)) {
+        销毁ReAct(代理);
+        free(代理);
+        return NULL;
+    }
     return 代理;
+}
+
+/* 查询工具：返回本会话内工具调用的状态和已累积输出。后台任务还在跑时，
+ * 模型可以主动看进展，而不只依赖自动推送。 */
+static const ag_tool_spec 工具输出规格 = {
+    .名称 = "tool_output",
+    .描述 = "Query status and accumulated output of tool calls in this "
+            "session, including ones still running in the background. Omit "
+            "call_id to list all recent calls.",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":{"
+        "\"call_id\":{\"type\":\"string\","
+        "\"description\":\"Optional exact call id; omit to list all\"}},"
+        "\"additionalProperties\":false}",
+    .只读 = true,
+};
+
+static const char *输出状态名称(输出记录状态 状态)
+{
+    switch (状态) {
+    case 输出记录_完成: return "finished";
+    case 输出记录_错误: return "error";
+    default: return "running";
+    }
+}
+
+int 工具输出查询(void *用户, const char *参数JSON, ag_tool_output *输出,
+                 const ag_tool_exec *执行, ag_error *错误)
+{
+    (void)用户;
+    (void)执行;
+    (void)错误;
+    if (!输出) {
+        return AG_ERR_INVALID;
+    }
+    char 过滤[512];
+    过滤[0] = '\0';
+    if (参数JSON && *参数JSON) {
+        yyjson_doc *文档 = yyjson_read(参数JSON, strlen(参数JSON), 0);
+        if (文档) {
+            yyjson_val *根 = yyjson_doc_get_root(文档);
+            yyjson_val *值 = yyjson_obj_get(根, "call_id");
+            if (yyjson_is_str(值) && *yyjson_get_str(值)) {
+                复制字符串(过滤, yyjson_get_str(值), sizeof(过滤));
+            }
+            yyjson_doc_free(文档);
+        }
+    }
+
+    const char *会话 = 运行时会话标识();
+    size_t 会话长度 = 会话 ? strlen(会话) : 0;
+    ag_buf 结果;
+    初始化缓冲(&结果);
+    size_t 命中 = 0;
+    pthread_mutex_lock(&输出目标锁);
+    for (输出目标 *目标 = 输出目标表; 目标; 目标 = 目标->下一个) {
+        if (过滤[0] && strcmp(目标->标识, 过滤) != 0) {
+            continue;
+        }
+        /* 只返回本会话的调用，避免跨会话泄露。 */
+        if (!过滤[0] && 会话长度 > 0 &&
+            (strncmp(目标->标识, 会话, 会话长度) != 0 ||
+             目标->标识[会话长度] != '/')) {
+            continue;
+        }
+        命中++;
+        缓冲追加格式(&结果, "call: %s\ntool: %s\nstatus: %s\n",
+                     目标->标识, 目标->工具名,
+                     输出状态名称(目标->记录状态));
+        if (目标->输出长度 > 0) {
+            缓冲追加字符串(&结果, "output:\n");
+            缓冲追加(&结果, 目标->输出, 目标->输出长度);
+            if (结果.数据[结果.长度 - 1] != '\n') {
+                缓冲追加字符(&结果, '\n');
+            }
+        }
+        缓冲追加字符(&结果, '\n');
+    }
+    pthread_mutex_unlock(&输出目标锁);
+    if (命中 == 0) {
+        缓冲追加字符串(&结果, "No matching tool calls in this session.");
+    }
+    输出->文本 = 取出缓冲(&结果);
+    输出->是错误 = false;
+    return 输出->文本 ? AG_OK : AG_ERR_NOMEM;
 }
 
 static int 应用ReAct插件(ag_context 上下文, const char *配置JSON, ag_error *错误)
@@ -2810,6 +3803,12 @@ static int 应用ReAct插件(ag_context 上下文, const char *配置JSON, ag_er
     React域 = 获取代理域(上下文, 错误);
     if (!React域) {
         return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+    }
+    结果码 = 添加上下文工具(React域, &工具输出规格, 工具输出查询, NULL, 错误);
+    if (结果码 != AG_OK) {
+        释放代理域(React域);
+        React域 = NULL;
+        return 结果码;
     }
     结果码 = 添加上下文代理循环(React域, "react", 创建ReAct代理, 错误);
     if (结果码 != AG_OK) {

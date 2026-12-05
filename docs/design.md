@@ -4,7 +4,7 @@
 >
 > **不做向下兼容。** 新代码保持单一路径，不保留双分支或旧格式兜底；确实需要兼容旧数据时，写成一次性迁移（读取旧格式 → 转换 → 删除旧数据），迁移完成后删除迁移代码。
 >
-> **感知必须事件驱动，禁止轮询。** 设备感知只能使用系统事件回调（`AccessibilityService`、`NotificationListenerService`，或常驻 `UiAutomation` 事件监听）；禁止用定时 `uiautomator dump`、`dumpsys`、截图或 ADB 命令轮询作为感知来源。ADB 只承担控制、按需读取和用户显式操作。
+> **感知必须事件驱动，禁止轮询。** 设备感知只能使用系统事件回调（`AccessibilityService`、`NotificationListenerService`，或常驻 `UiAutomation` 事件监听）；禁止用定时 `uiautomator dump`、`dumpsys`、截图或 ADB 命令轮询作为感知来源。ADB 只承担控制、按需读取和用户显式操作。设备感知默认不得采集本应用自己的界面和通知：模型聊天、工具输出、Provider 错误不是外部设备事件，回灌会形成自反馈并泄露基础设施错误；只有用户在设置里显式打开“接收本应用自身事件”调试开关后才允许。Provider/传输错误只属于用户提示与运行日志，不得进入模型上下文。
 >
 > **不擅自回退。** 未经用户明确同意，不得删除、回退或禁用已交付的能力/架构；先修根因，不拿回退当兜底。
 >
@@ -102,7 +102,7 @@ support/
 | --- | --- | --- |
 | Agent 配置 | `agent.config` 接口 | `agent.config`（进程配置服务的插件接口） |
 | Agent 域 | `添加上下文工具/提供者/会话/提示段/循环/命令` | `agent.domain`（所有能力插件依赖它） |
-| 工具 | `添加上下文工具` | `tools.fs` / `shell` / `time`（可用 `启用` 回调按配置动态暴露）；`tools.time`、`tools.fs` 当前由宿主 fork 的子进程加载 |
+| 工具 | `添加上下文工具` | `tools.fs` / `shell` / `time` / `browser`（App 内系统 WebView DOM 控制）；`tools.time`、`tools.fs` 当前由宿主 fork 的子进程加载 |
 | Provider | `添加上下文提供者` | `provider.openai`（OpenAI 兼容/DeepSeek）、`provider.anthropic` |
 | Agent 循环 | `添加上下文代理循环` | `agent.react` |
 | Prompt | `添加上下文提示段` / `添加上下文动态提示段` | `prompt.default`、`device.sense`（实时设备活动摘要） |
@@ -233,14 +233,39 @@ Agent 的 `ag_config` 由 `agent/config.h` 定义 `agent.config` 插件接口，
 
 ```text
 agent.react 找到工具规格
-  → 权限回调
-  → 调用工具
-      tools/pre-execute 钩子（可拒绝）
-      → 插件执行函数
-      → tools/post-execute 钩子
-      → tools/result 钩子
-  → 工具输出写入会话
+  → 权限回调（Worker 线程串行，一次一个授权窗）
+  → 投递到后台工具执行器（8 个工作线程并行）
+      → 设置线程运行时上下文（工作区/会话）
+      → 调用工具
+          tools/pre-execute 钩子（可拒绝）
+          → 插件执行函数
+          → tools/post-execute 钩子
+          → tools/result 钩子
+      → 结果入完成队列
+  → 2 秒同步窗口：窗口内完成的工具直接写真实 tool 消息（用户/模型无感异步）
+  → 超过窗口的写占位 tool 消息（"仍在后台运行，结果自动送达"），模型继续干别的
+  → 回合可以立即结束，不在回合里等后台工具
+  → 后台工具完成时：真实结果以 user 消息写入会话；若此刻 agent 已空闲，
+    ReAct 自己用续写哨兵再发起一轮请求，模型随即看到结果
 ```
+
+一次模型请求返回 N 个 tool_calls 时，N 个工具并行执行而不是串行累加。**2 秒以内的工具走同步路径**，用户和模型看到的都是普通 tool 结果，没有异步痕迹；**超过 2 秒的才转后台**，占位 tool 消息完成协议配对后模型可以立即继续推理或处理其它事，结果完成后主动进入会话上下文，不需要模型主动查询。
+
+同步窗口由 `后台同步窗口毫秒`（2000）控制，整批共享一个窗口、全部完成即提前返回，不做逐工具等待。窗口是"用户感知"阈值而不是协议要求：短工具异步化只会让模型多一轮无意义推理，所以留在同步路径。
+
+系统提示（`prompt.default` 的 rules 段）明确告诉模型：工具结果若说仍在后台运行，不要等待、不要重复调用、不要轮询，继续做别的步骤，结果会自动作为后续消息到达。
+
+`agent.react` 持有一个固定大小（8）的后台工具工作线程池，生命周期绑定 Agent。工作线程只执行工具本体并把输出入队；**写会话、发事件、记录耗时/错误、追加截图一律回到 Worker 线程做**，因此会话消息列表仍只有单线程写，不需要加锁。投递任务时复制工具调用、配置快照和 `_Thread_local` 运行时上下文，工作线程执行前恢复自己的运行时上下文——fs/shell/checkpoints 靠它拿工作区路径。
+
+协议细节：assistant 的 tool_calls 必须与 tool 消息一一配对。提交阶段为每个调用写一条占位 tool 消息完成配对（内容告知模型工具在后台运行、结果会自动送达、不要重复调用或轮询），真实结果因为 call_id 已被占位消息占用，以 user 消息承载（带 `[Background tool finished]` 标记、工具名、call_id、状态）。这样既保持历史合法，又让模型看到真实结果。
+
+后台结果即一次新请求：回合结束后，后台工具完成时若 agent 空闲，后台线程直接用 `AGENT_CONTINUE_TEXT` 调用 ReAct 再跑一轮；若 agent 仍在运行，当前回合的下一步会自然消费结果。结果必须在运行代数递增前消费，否则会被当成过期结果丢弃（`运行ReAct内部` 在 CAS 成功后、代数递增前消费）。
+
+工具中途输出（任务未完成时的日志）：工具进程每读到一块 stdout/stderr 就发一条 `AG_TRACE_PROCESS_OUTPUT`，事件的 `说明` 字段携带 `会话标识/call_id`（由 `ag_tool_exec.工具调用标识` 经 IPC 传入）。agent.core 作为聚合插件订阅观察器，在 `核心事件处理` 里解码 trace，按 call_id 找到对应 Agent，调用 `ReAct追加工具输出` 累积到增量缓冲。累积到 4 KiB 且距上次推送超过 2 秒、且 Agent 空闲时，直接发起续写一轮；否则在下次模型请求前由 `消费增量输出` 作为一条 `[Tool output while running in the background]` user 消息附进上下文。core 子插件不能直接注册 trace 观察器（`agent_core.c` 的 `添加上下文观察器` 是硬拒绝），所以由聚合插件这一层转发。
+
+主动查询：每次工具调用在全局 `输出目标表` 里有一条记录（`call_id`、工具名、状态、累积输出，上限 64 条，输出上限 256 KiB）。记录在投递时创建、任务完成时标记状态（保留供查询）、Agent 销毁时清理。`agent.react` 注册 `tool_output` 工具，模型可以随时按 call_id 或列出本会话全部调用，看到 `running/finished/error` 和已累积输出。自动推送和主动查询读的是同一份记录。
+
+取消/重置/销毁：取消检查是原子量，工作线程里的长任务像前台一样轮询；重置递增运行代数丢弃过期结果；销毁先置取消并 join 工作线程，再释放状态。
 
 工具输出用 `malloc`/`分配内存`，Agent 用 `释放工具输出` 释放。工具插件通过 `ag_tool_exec` 获取内核/配置/工作区/取消回调；Shell 等长任务轮询取消。
 

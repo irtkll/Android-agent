@@ -495,114 +495,30 @@ final class ComposerUiPlugin implements AndroidUiPlugin {
     @Override
     public void attach(Activity activity, AndroidUiHost.Host host) {
         NativeAgentActivity a = (NativeAgentActivity) activity;
-        int onSurface = UiStyle.正文(a);
         int onSurfaceVariant = UiStyle.次要正文(a);
-        int primary = UiStyle.主色(a);
 
-        LinearLayout composer = new LinearLayout(a);
-        composer.setOrientation(LinearLayout.VERTICAL);
-        composer.setPadding(a.dp(12), a.dp(8), a.dp(12), a.dp(8));
-        composer.setClipToPadding(false);
-
-        /* 输入区是一整块悬浮卡片：附件、输入、模型信息和用量都在同一层
-         * 表面里，不再用嵌套边框把它切碎。 */
-        MaterialCardView inputCard = new MaterialCardView(a);
-        inputCard.setRadius(a.dp(26));
-        inputCard.setCardElevation(a.dp(8));
-        inputCard.setStrokeWidth(a.dp(1));
-        inputCard.setStrokeColor(
-                android.content.res.ColorStateList.valueOf(
-                        UiStyle.透明度(UiStyle.描边色(a), 0.9f)));
-        inputCard.setCardBackgroundColor(UiStyle.亮面(a));
-        inputCard.setUseCompatPadding(false);
-        inputCard.setPreventCornerOverlap(false);
-        inputCard.setContentPadding(0, 0, 0, 0);
-        composer.addView(inputCard, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout 内部 = new LinearLayout(a);
-        内部.setOrientation(LinearLayout.VERTICAL);
-        内部.setPadding(a.dp(6), a.dp(6), a.dp(6), a.dp(6));
-        inputCard.addView(内部, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        MaterialButton 继续生成按钮 = new MaterialButton(a);
-        继续生成按钮.setText("继续生成");
-        继续生成按钮.setAllCaps(false);
-        继续生成按钮.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        继续生成按钮.setInsetTop(0);
-        继续生成按钮.setInsetBottom(0);
-        继续生成按钮.setMinWidth(0);
-        继续生成按钮.setMinimumWidth(0);
-        继续生成按钮.setVisibility(View.GONE);
+        LinearLayout composer = (LinearLayout) android.view.LayoutInflater
+                .from(a).inflate(R.layout.view_composer, host.bottom(), false);
+        MaterialCardView inputCard = composer.findViewById(
+                R.id.composer_card);
+        MaterialButton 继续生成按钮 = composer.findViewById(
+                R.id.composer_continue);
         继续生成按钮.setOnClickListener(v -> a.继续生成());
-        继续生成按钮.setCornerRadius(a.dp(16));
-        继续生成按钮.setTextColor(primary);
-        继续生成按钮.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(
-                        UiStyle.色(a, com.google.android.material.R.attr
-                                .colorSurfaceContainer, 0xFF12171D)));
-        继续生成按钮.setStrokeWidth(0);
-        继续生成按钮.setIconResource(R.drawable.ic_refresh);
-        继续生成按钮.setIconGravity(
-                com.google.android.material.button.MaterialButton
-                        .ICON_GRAVITY_TEXT_START);
-        继续生成按钮.setIconSize(a.dp(14));
-        继续生成按钮.setIconPadding(a.dp(6));
-        继续生成按钮.setIconTint(
-                android.content.res.ColorStateList.valueOf(primary));
-        继续生成按钮.setPadding(a.dp(12), 0, a.dp(14), 0);
-        LinearLayout.LayoutParams 继续参数 = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, a.dp(30));
-        继续参数.bottomMargin = a.dp(2);
-        继续参数.setMarginStart(a.dp(2));
-        内部.addView(继续生成按钮, 继续参数);
 
-        HorizontalScrollView 附件滚动 = new HorizontalScrollView(a);
-        附件滚动.setHorizontalScrollBarEnabled(false);
-        LinearLayout 附件行 = new LinearLayout(a);
-        附件行.setOrientation(LinearLayout.HORIZONTAL);
-        附件行.setGravity(Gravity.CENTER_VERTICAL);
-        附件行.setPadding(a.dp(4), 0, a.dp(4), 0);
-        附件滚动.addView(附件行);
-        附件滚动.setVisibility(View.GONE);
-        内部.addView(附件滚动, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout inputRow = new LinearLayout(a);
-        inputRow.setOrientation(LinearLayout.HORIZONTAL);
-        inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        ImageButton 附件按钮 = UiStyle.图标按钮(a, R.drawable.ic_attach,
-                onSurfaceVariant, "添加上下文");
+        HorizontalScrollView 附件滚动 = composer.findViewById(
+                R.id.composer_attachment_scroll);
+        LinearLayout 附件行 = composer.findViewById(
+                R.id.composer_attachment_row);
+        ImageButton 附件按钮 = composer.findViewById(R.id.composer_attach);
         附件按钮.setOnClickListener(v -> {
             if (a.文件选择器 != null) {
                 a.文件选择器.launch(new String[]{
                         "text/*", "image/*", "application/json"});
             }
         });
-        LinearLayout.LayoutParams 附件按钮参数 =
-                new LinearLayout.LayoutParams(a.dp(38), a.dp(38));
-        附件按钮参数.setMarginStart(a.dp(2));
-        附件按钮参数.setMarginEnd(a.dp(2));
-        inputRow.addView(附件按钮, 附件按钮参数);
 
-        EditText input = new EditText(a);
-        input.setHint("给 Agent 发消息…");
+        EditText input = composer.findViewById(R.id.composer_input);
         input.setHintTextColor(UiStyle.透明度(onSurfaceVariant, 0.75f));
-        input.setTextColor(onSurface);
-        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        input.setBackgroundColor(Color.TRANSPARENT);
-        input.setPadding(a.dp(8), a.dp(9), a.dp(8), a.dp(9));
-        input.setMinHeight(a.dp(42));
-        input.setMaxLines(5);
-        input.setMinLines(1);
-        input.setInputType(InputType.TYPE_CLASS_TEXT |
-                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES |
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         input.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 a.send();
@@ -626,31 +542,11 @@ final class ComposerUiPlugin implements AndroidUiPlugin {
                 a.更新发送按钮状态();
             }
         });
-        inputRow.addView(input, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        MaterialButton sendButton = new MaterialButton(a);
-        sendButton.setText("");
+        MaterialButton sendButton = composer.findViewById(R.id.composer_send);
         sendButton.setAllCaps(false);
         sendButton.setSingleLine(true);
         sendButton.setGravity(Gravity.CENTER);
-        sendButton.setIconResource(R.drawable.ic_send);
-        sendButton.setIconGravity(
-                com.google.android.material.button.MaterialButton
-                        .ICON_GRAVITY_TEXT_START);
-        sendButton.setIconSize(a.dp(21));
-        sendButton.setIconPadding(0);
-        sendButton.setCornerRadius(a.dp(21));
-        sendButton.setInsetTop(0);
-        sendButton.setInsetBottom(0);
-        sendButton.setMinWidth(0);
-        sendButton.setMinimumWidth(0);
-        sendButton.setPadding(0, 0, 0, 0);
-        sendButton.setIconTint(android.content.res.ColorStateList.valueOf(
-                UiStyle.色(a, com.google.android.material.R.attr
-                        .colorOnPrimary, 0xFF032019)));
-        sendButton.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(primary));
         sendButton.setOnClickListener(v -> {
             if (a.running && !a.输入有内容()) {
                 a.stop();
@@ -658,53 +554,17 @@ final class ComposerUiPlugin implements AndroidUiPlugin {
                 a.send();
             }
         });
-        LinearLayout.LayoutParams sendParams =
-                new LinearLayout.LayoutParams(a.dp(42), a.dp(42));
-        sendParams.setMarginStart(a.dp(4));
-        sendParams.setMarginEnd(a.dp(2));
-        inputRow.addView(sendButton, sendParams);
-        内部.addView(inputRow, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout chipsRow = new LinearLayout(a);
-        chipsRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipsRow.setGravity(Gravity.CENTER_VERTICAL);
-        chipsRow.setPadding(a.dp(4), a.dp(3), a.dp(4), a.dp(1));
-        HorizontalScrollView 元信息滚动 = new HorizontalScrollView(a);
-        元信息滚动.setHorizontalScrollBarEnabled(false);
-        元信息滚动.setFillViewport(false);
-        LinearLayout 元信息 = new LinearLayout(a);
-        元信息.setOrientation(LinearLayout.HORIZONTAL);
-        元信息.setGravity(Gravity.CENTER_VERTICAL);
-        TextView modelChip = 元信息药丸(a);
-        TextView thinkingChip = 元信息药丸(a);
-        TextView modeChip = 元信息药丸(a);
-        LinearLayout.LayoutParams 药丸参数 = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        药丸参数.setMarginEnd(a.dp(6));
-        元信息.addView(modelChip, 药丸参数);
-        元信息.addView(thinkingChip,
-                new LinearLayout.LayoutParams(药丸参数));
-        元信息.addView(modeChip, new LinearLayout.LayoutParams(药丸参数));
-        元信息滚动.addView(元信息);
-        chipsRow.addView(元信息滚动, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout 用量槽 = new LinearLayout(a);
-        用量槽.setOrientation(LinearLayout.HORIZONTAL);
-        用量槽.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams 用量槽参数 =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        用量槽参数.setMarginStart(a.dp(2));
-        chipsRow.addView(用量槽, 用量槽参数);
-        LinearLayout.LayoutParams 元信息行参数 = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        元信息行参数.topMargin = a.dp(5);
-        composer.addView(chipsRow, 元信息行参数);
+        TextView modelChip = composer.findViewById(R.id.composer_model_chip);
+        TextView thinkingChip = composer.findViewById(
+                R.id.composer_thinking_chip);
+        TextView modeChip = composer.findViewById(R.id.composer_mode_chip);
+        样式药丸(modelChip, a);
+        样式药丸(thinkingChip, a);
+        样式药丸(modeChip, a);
+        LinearLayout chipsRow = composer.findViewById(
+                R.id.composer_chips_row);
+        LinearLayout 用量槽 = composer.findViewById(R.id.composer_usage);
 
         a.composer = composer;
         a.继续生成按钮 = 继续生成按钮;
@@ -727,8 +587,9 @@ final class ComposerUiPlugin implements AndroidUiPlugin {
                 ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private static TextView 元信息药丸(Context c) {
-        TextView 文本 = UiStyle.文本(c, "", 10.5f, UiStyle.次要正文(c));
+    private static void 样式药丸(TextView 文本, Context c) {
+        文本.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        文本.setTextColor(UiStyle.次要正文(c));
         文本.setSingleLine(true);
         文本.setGravity(Gravity.CENTER);
         文本.setPadding(UiStyle.dp(c, 8), UiStyle.dp(c, 4),
@@ -741,7 +602,6 @@ final class ComposerUiPlugin implements AndroidUiPlugin {
         文本.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x26FFFFFF),
                 底, null));
-        return 文本;
     }
 }
 

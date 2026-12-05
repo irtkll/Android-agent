@@ -8,7 +8,7 @@
 
 - 当前软件处于开发阶段，**不考虑向后兼容**：可以直接删除或重命名旧配置项、旧插件接口、旧数据格式和旧安装数据；优先正确性、简单性和性能，不为旧版本保留兼容层。
 - **不要为了兼容而兼容**：新代码保持单一路径，不保留双分支或旧格式兜底；确实需要兼容旧数据时，必须写成一次性迁移（读取旧格式 → 转换 → 删除旧数据），迁移完成后删除迁移代码。
-- **感知必须事件驱动，禁止轮询**：`device.sense`/设备感知只能使用系统事件回调（`AccessibilityService`、`NotificationListenerService`，或常驻 `UiAutomation` 事件监听）；禁止定时 `uiautomator dump`、`dumpsys`、截图或 ADB 命令轮询作为感知来源。ADB 只用于控制、按需读取和用户显式发起的操作，不能变成后台感知轮询。
+- **感知必须事件驱动，禁止轮询**：`device.sense`/设备感知只能使用系统事件回调（`AccessibilityService`、`NotificationListenerService`，或常驻 `UiAutomation` 事件监听）；禁止定时 `uiautomator dump`、`dumpsys`、截图或 ADB 命令轮询作为感知来源。ADB 只用于控制、按需读取和用户显式发起的操作，不能变成后台感知轮询。**感知默认不得回读本应用自己的界面和通知**：模型聊天、工具输出、Provider 错误不是设备事件，回灌会形成自反馈并泄露基础设施错误；只有用户在设置里显式打开“接收本应用自身事件”调试开关后才允许采集。Provider/传输错误只属于用户提示和运行日志，不得进入模型上下文。
 - **不擅自回退**：未经用户明确同意，不得删除、回退或禁用已交付的能力/架构；发现问题先修根因，不拿“回退”当兜底。
 
 ## 核心原则
@@ -33,7 +33,7 @@
 | --- | --- |
 | Agent 域 | `agent.domain`（注册 `agent.domain` 接口，提供 `ag_agent_domain` 句柄） |
 | Agent 配置 | `agent.config`（进程配置服务的插件接口） |
-| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device`（含 `display` 选择 + `device_virtual` 虚拟屏生命周期：ADB uiauto UI/Unicode 输入 + 单实例任务搬家/return 回切）/ `pkg`；后台任务 `jobs` |
+| 工具 | `tools.fs` / `shell` / `time` / `ask_user` / `device`（含 `display` 选择 + `device_virtual` 虚拟屏生命周期：ADB uiauto UI/Unicode 输入 + 单实例任务搬家/return 回切）/ `browser`（聊天浮层内的系统 WebView DOM snapshot/click/type/key/mouse/eval，点击走原生触摸）/ `pkg`；后台任务 `jobs` |
 | Provider | `provider.openai` / `provider.anthropic` |
 | Agent 循环 | `agent.react` |
 | Prompt | `prompt.default` |
@@ -73,11 +73,11 @@ source scripts/env.sh
 - 源文件修改使用标准文件工具；不要用 shell 重定向覆盖源代码。
 - 新 Agent 能力必须实现 Agent 侧 `ag_plugin_v2` 描述符（入口仍由 `插件客户端_运行` + 官方 SDK 提供），通过 `添加上下文*` 接口注册；不得在 `agent_react.c` 里加具体能力分支。Agent 域的数据契约/接口助手在 SDK，域实现只在 `agent.domain` 插件模块，不要加回通用宿主 `通用插件宿主/源码/核心/`。
 - Agent 域能力必须通过 `ag_agent_domain` 句柄走 `agent.domain` 接口：插件在应用时 `获取代理域(上下文)`，清理时 `释放代理域`；能力插件不得直接链接 `agent_domain.c` 或直接调用域实现的 C 函数。
-- 能力插件全部是外部模块：每个插件一个 `.so`（初始 23 个），由宿主 manifest 加载；宿主不链接任何能力实现，也不保存能力清单。`agent.domain` 实现只在域插件，`agent.config` 进程配置服务只在配置插件；其他插件只链接官方 `plugin_host_sdk` 和 `agent_sdk`/适配层。Android 由 App `fork/exec` 宿主子进程，能力插件只在子进程加载；`frontend.android` 作为外部协议插件随 Android 宿主配置加载。
+- 能力插件全部是外部模块：每个插件一个 `.so`（初始 24 个），由宿主 manifest 加载；宿主不链接任何能力实现，也不保存能力清单。`agent.domain` 实现只在域插件，`agent.config` 进程配置服务只在配置插件；其他插件只链接官方 `plugin_host_sdk` 和 `agent_sdk`/适配层。Android 由 App `fork/exec` 宿主子进程，能力插件只在子进程加载；`frontend.android` 作为外部协议插件随 Android 宿主配置加载。
 - Agent 配置读写必须通过 `agent.config` 的 `agent.config` 接口（`取代理配置(调用者)` / `设置代理配置(调用者, ...)`），调用者要声明 `agent.config` 依赖；`core/src/config_service.c` 的进程配置服务只供组合根写入启动配置和该插件实现，不要新增绕过插件的全局配置访问器。
 - 插件依赖使用插件 ID（如 `workspace`），或由 `提供` 声明的虚拟 ID；依赖必须在启用前已经启用，内核不会自动启用停用依赖。不要恢复 `域` / `域:名称` / `service:workspace` 这类能力键。
-- 新设置项必须实现 `ui_plugin_v1` 的设置分组（SDL），或在 `frontend.android` 的 UI 组件目录中新增条目（Android），不得直接在 `ui_draw.c` / `NativeAgentActivity` 里堆字段；UI slot 由 `ui_plugin.c` 的宿主列表按插件所有者管理。普通 UI 插件不得 include SDL/FreeType/JNI；字体后端插件允许 FreeType，仍不得 include SDL/JNI。
-- Android 是 **App 前端进程 + 宿主子进程**：`app/src/main/java/dev/androidagent` 和 `platform/android/agent_jni.c` 只做 Java UI 与长度前缀 JSON 帧的 IPC 客户端，不再创建插件运行时、不链接能力插件；`libagent_host_exec.so` 由 App `fork/exec`，在独立进程里加载 23 个能力插件和 `frontend.android` 协议插件。`frontend.android` 负责会话、配置、插件面板、授权/提问回调；17 个 `ui.android.*` 是它内部的 UI 组件目录，不单独启停。`NativeAgentActivity` 是唯一 launcher，`AndroidUiHost` 只按组件目录实例化 Java 渲染器。Java 不得实现插件依赖解析、冲突判断或启停状态机，也不得实现 Agent、Provider、Tool、Session 业务逻辑。Android 构建不包含 SDL、`SDLActivity` 或 `libmain.so`；SDL/UI slot 只服务于 Linux 桌面。
+- 新设置项优先在插件清单条目的 `settings` 中声明（`title` / `description` / `config` / `file`），由 `NativeSettingsActivity` 的通用声明式渲染器绘制；SDL 侧实现 `ui_plugin_v1` 设置分组。Android 的 `ui.android.*` 仍是 `frontend.android` 内部组件目录，不是独立宿主插件；除通用渲染器自身外，不要再为单个插件新增 Java 设置页，也不得直接在 `ui_draw.c` / `NativeAgentActivity` 里堆字段。UI slot 由 `ui_plugin.c` 的宿主列表按插件所有者管理。普通 UI 插件不得 include SDL/FreeType/JNI；字体后端插件允许 FreeType，仍不得 include SDL/JNI。
+- Android 是 **App 前端进程 + 宿主子进程**：`app/src/main/java/dev/androidagent` 和 `platform/android/agent_jni.c` 只做 Java UI 与长度前缀 JSON 帧的 IPC 客户端，不再创建插件运行时、不链接能力插件；`libagent_host_exec.so` 由 App `fork/exec`，在独立进程里加载 24 个能力插件和 `frontend.android` 协议插件。`frontend.android` 负责会话、配置、插件面板、授权/提问回调；17 个 `ui.android.*` 是它内部的 UI 组件目录，不单独启停。`NativeAgentActivity` 是唯一 launcher，`AndroidUiHost` 只按组件目录实例化 Java 渲染器。Java 不得实现插件依赖解析、冲突判断或启停状态机，也不得实现 Agent、Provider、Tool、Session 业务逻辑。Android 构建不包含 SDL、`SDLActivity` 或 `libmain.so`；SDL/UI slot 只服务于 Linux 桌面。
 - 新工具必须声明 `ag_tool_spec`（JSON Schema、只读、需要授权）；路径经 `agent/path_safety.h` 的 `解析路径`；依赖工作区时声明 `workspace`。需要按会话隔离路径的插件从 `runtime.h` 的 `运行时工作区或内核` / `运行时会话路径` 取值，不要在插件应用期缓存工作区。
 - 多会话并发由 `session.runtime` 管理：每会话一个 Agent/Worker，线程入口设置 `ag_runtime_context`；组合根只按事件里的会话标识路由。不要把会话/工作区语义加进内核或 `agent_react.c`。
 - 需要按会话动态提供的工具使用 `runtime-tools` 接口（`plugins/builtin/runtime_tools.h`），不要在 Agent 运行期改内核全局能力表；MCP 服务器/工具按“工作区+会话”懒加载。

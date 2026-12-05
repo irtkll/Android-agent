@@ -1,3 +1,4 @@
+#include "agent/browser_control.h"
 #include "agent/device_control.h"
 #include "agent/host_api.h"
 #include "agent/plugin.h"
@@ -336,6 +337,53 @@ static const ag_device_control_binding 测试绑定 = {
     .状态 = NULL,
 };
 
+static int 浏览器请求(void *状态, const char *请求JSON, ag_buf *响应,
+                       ag_error *错误)
+{
+    (void)状态;
+    if (!响应) {
+        设置错误(错误, AG_ERR_INVALID, "missing browser response");
+        return AG_ERR_INVALID;
+    }
+    const char *请求 = 请求JSON && *请求JSON ? 请求JSON : "{}";
+    if (strstr(请求, "\"op\":\"open\"")) {
+        缓冲追加字符串(
+            响应,
+            "{\"ok\":true,\"url\":\"https://example.com/\","
+            "\"title\":\"Example\",\"loading\":false}");
+    } else if (strstr(请求, "\"op\":\"snapshot\"")) {
+        缓冲追加字符串(
+            响应,
+            "{\"ok\":true,\"snapshot\":\"url: https://example.com/\\n"
+            "interactive:\\n[1] button \\\"Go\\\"\\n\"}");
+    } else if (strstr(请求, "\"op\":\"click\"")) {
+        缓冲追加字符串(
+            响应,
+            "{\"ok\":true,\"op\":\"click\",\"ref\":1,"
+            "\"trusted_touch\":true}");
+    } else if (strstr(请求, "\"op\":\"screenshot\"")) {
+        缓冲追加字符串(
+            响应,
+            "{\"ok\":true,\"width\":1,\"height\":1,\"data\":"
+            "\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lE"
+            "QVR42mP8/x8AAusB9Wl2ZQAAAABJRU5ErkJggg==\"}");
+    } else {
+        缓冲追加字符串(响应, "{\"ok\":true,\"result\":\"ok\"}");
+    }
+    return AG_OK;
+}
+
+static const ag_browser_control_ops 测试浏览器操作 = {
+    .请求 = 浏览器请求,
+};
+
+static const ag_browser_control_binding 测试浏览器绑定 = {
+    .操作 = &测试浏览器操作,
+    .状态 = NULL,
+};
+
+static int 测试浏览器接口(ag_context 上下文, ag_error *错误);
+
 static int 测试应用(ag_context 上下文, const char *配置JSON,
                      ag_error *错误)
 {
@@ -350,7 +398,18 @@ static int 测试应用(ag_context 上下文, const char *配置JSON,
             yyjson_doc_free(文档);
         }
     }
-    return 添加上下文接口(上下文, "device.control", &测试绑定, 错误);
+    int 结果 = 添加上下文接口(上下文, "device.control", &测试绑定,
+                             错误);
+    if (结果 != AG_OK) {
+        return 结果;
+    }
+    return 测试浏览器接口(上下文, 错误);
+}
+
+static int 测试浏览器接口(ag_context 上下文, ag_error *错误)
+{
+    return 添加上下文接口(上下文, "browser.control",
+                           &测试浏览器绑定, 错误);
 }
 
 const ag_plugin_v2 ag_plugin_test_device_control = {

@@ -259,3 +259,96 @@ void 处理插件开关结果(uint64_t 标识, yyjson_val *参数)
     释放缓冲(&输出);
 }
 
+/* 用 reload 语义写入插件配置；host 会持久化写回 host.json。 */
+void 处理插件配置结果(uint64_t 标识, yyjson_val *参数)
+{
+    const char *插件标识 = 取字符串(参数, "id");
+    yyjson_val *配置 = yyjson_obj_get(参数, "config");
+    if (!插件标识 || !*插件标识 || !配置 || !yyjson_is_obj(配置)) {
+        回复字符串(标识,
+                   "{\"ok\":false,\"error\":\"plugin id and config object "
+                   "are required\"}");
+        return;
+    }
+    yyjson_mut_doc *请求文档 = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *请求根 = 请求文档 ? yyjson_mut_obj(请求文档) : NULL;
+    yyjson_mut_val *配置副本 = 请求文档
+        ? yyjson_val_mut_copy(请求文档, 配置) : NULL;
+    if (!请求文档 || !请求根 || !配置副本 ||
+        !yyjson_mut_obj_add_strcpy(请求文档, 请求根, "id", 插件标识) ||
+        !yyjson_mut_obj_add_val(请求文档, 请求根, "config", 配置副本)) {
+        if (请求文档) {
+            yyjson_mut_doc_free(请求文档);
+        }
+        回复字符串(标识,
+                   "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    yyjson_mut_doc_set_root(请求文档, 请求根);
+    size_t 请求长度 = 0;
+    char *请求 = yyjson_mut_write(请求文档, YYJSON_WRITE_NOFLAG,
+                                  &请求长度);
+    yyjson_mut_doc_free(请求文档);
+    if (!请求) {
+        回复字符串(标识,
+                   "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    ag_buf 输出;
+    初始化缓冲(&输出);
+    ag_error 错误;
+    清空错误(&错误);
+    int 结果码 = 管理请求("reload", 请求, &输出, &错误);
+    free(请求);
+    yyjson_mut_doc *响应文档 = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *响应根 = 响应文档 ? yyjson_mut_obj(响应文档) : NULL;
+    if (!响应文档 || !响应根) {
+        if (响应文档) yyjson_mut_doc_free(响应文档);
+        释放缓冲(&输出);
+        回复字符串(标识,
+                   "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    yyjson_mut_doc_set_root(响应文档, 响应根);
+    yyjson_mut_obj_add_bool(响应文档, 响应根, "ok", 结果码 == AG_OK);
+    yyjson_mut_obj_add_strcpy(响应文档, 响应根, "id", 插件标识);
+    if (结果码 != AG_OK) {
+        yyjson_mut_obj_add_strcpy(
+            响应文档, 响应根, "error",
+            错误.消息[0] ? 错误.消息 : "plugin reload failed");
+    } else if (错误.消息[0]) {
+        yyjson_mut_obj_add_strcpy(响应文档, 响应根, "warning", 错误.消息);
+    }
+    size_t 响应长度 = 0;
+    char *JSON = yyjson_mut_write(响应文档, YYJSON_WRITE_NOFLAG,
+                                  &响应长度);
+    yyjson_mut_doc_free(响应文档);
+    释放缓冲(&输出);
+    if (JSON) {
+        回复字符串(标识, JSON);
+        free(JSON);
+    } else {
+        回复字符串(标识,
+                   "{\"ok\":false,\"error\":\"plugin reload failed\"}");
+    }
+}
+
+
+/* 读取插件当前持久化/运行配置；UI 先读再 merge，不能整体覆盖。 */
+void 处理插件配置查询(uint64_t 标识, yyjson_val *参数)
+{
+    const char *插件标识 = 取字符串(参数, "id");
+    if (!插件标识 || !*插件标识) {
+        回复字符串(标识, "{\"ok\":false,\"error\":\"missing id\"}");
+        return;
+    }
+    char *请求参数 = 管理参数("id", 插件标识);
+    if (!请求参数) {
+        回复字符串(标识, "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    char *配置 = 管理请求字符串("config", 请求参数);
+    free(请求参数);
+    回复字符串(标识, 配置 ? 配置 : "{}");
+    free(配置);
+}

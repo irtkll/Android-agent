@@ -202,6 +202,13 @@ final class UiStyle {
     static void 配置整页面板(
             com.google.android.material.bottomsheet.BottomSheetDialog dialog,
             Context context, float 高度比例) {
+        配置整页面板(dialog, context, 高度比例, true);
+    }
+
+    /** 整页底部面板；可拖动为 false 时只允许点关闭/返回退出。 */
+    static void 配置整页面板(
+            com.google.android.material.bottomsheet.BottomSheetDialog dialog,
+            Context context, float 高度比例, boolean 可拖动) {
         dialog.setOnShowListener(已显示 -> {
             FrameLayout sheet = dialog.findViewById(
                     com.google.android.material.R.id.design_bottom_sheet);
@@ -213,11 +220,16 @@ final class UiStyle {
                     .getDisplayMetrics().heightPixels * 高度比例);
             sheet.setLayoutParams(参数);
             样式面板(sheet, context);
+            View 父 = (View) sheet.getParent();
+            if (父 != null) {
+                父.setBackgroundColor(Color.TRANSPARENT);
+            }
             com.google.android.material.bottomsheet.BottomSheetBehavior<
                     FrameLayout> 行为 =
                     com.google.android.material.bottomsheet
                             .BottomSheetBehavior.from(sheet);
             行为.setHideable(true);
+            行为.setDraggable(可拖动);
             行为.setSkipCollapsed(true);
             行为.setState(com.google.android.material.bottomsheet
                     .BottomSheetBehavior.STATE_EXPANDED);

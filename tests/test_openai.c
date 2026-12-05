@@ -326,6 +326,18 @@ int main(void)
     在线配置->接口密钥 = 复制文本("live-key");
     设置提供者配置(提供者, 在线配置);
 
+    /* 断点续传：只把已生成的 assistant 正文送回模型；turn_state 里的
+     * Provider 错误是给用户看的，绝不能出现在请求 JSON 里。 */
+    ag_message *续写消息 = 消息列表追加(&消息列表, AG_ROLE_ASSISTANT,
+                                       "Partial. ");
+    CHECK(续写消息);
+    if (续写消息) {
+        续写消息->回合错误 = 复制文本(
+            "HTTP 402: {\"error\":{\"message\":\"Insufficient Balance\"}}");
+        续写消息->有回合状态 = true;
+        续写消息->可继续 = true;
+    }
+
     ag_message *助手二 = NULL;
     结果码 = 执行提供者请求(提供者, &消息列表, &工具, 1, &流,
                             &助手二, &错误);
@@ -337,6 +349,10 @@ int main(void)
     CHECK(请求长度二 > 0);
     CHECK(strstr(请求文本二, "Authorization: Bearer live-key") != NULL);
     CHECK(strstr(请求文本二, "\"model\":\"live-model\"") != NULL);
+    CHECK(strstr(请求文本二, "Partial. ") != NULL);
+    CHECK(strstr(请求文本二, "HTTP 402") == NULL);
+    CHECK(strstr(请求文本二, "Insufficient Balance") == NULL);
+    CHECK(strstr(请求文本二, "余额不足") == NULL);
 
     close(请求管道[0]);
     close(监听器);

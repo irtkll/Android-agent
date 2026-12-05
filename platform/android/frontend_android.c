@@ -706,6 +706,13 @@ static int 前端应用(ag_context 上下文, const char *配置JSON, ag_error *
     if (结果码 != AG_OK) {
         return 结果码;
     }
+    前端.浏览器绑定.操作 = &浏览器控制操作;
+    前端.浏览器绑定.状态 = &前端;
+    结果码 = 添加上下文接口(上下文, "browser.control",
+                             &前端.浏览器绑定, 错误);
+    if (结果码 != AG_OK) {
+        return 结果码;
+    }
     结果码 = 添加上下文钩子(上下文, AG_EVENT_FS_CHANGED,
                             文件变化回调, NULL, 错误);
     if (结果码 != AG_OK) {

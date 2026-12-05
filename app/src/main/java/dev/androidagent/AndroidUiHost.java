@@ -52,8 +52,7 @@ public final class AndroidUiHost {
         }
 
         public int dp(float value) {
-            return (int) (value * activity.getResources()
-                    .getDisplayMetrics().density + 0.5f);
+            return UiStyle.dp(activity, value);
         }
     }
 

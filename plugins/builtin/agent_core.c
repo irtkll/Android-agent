@@ -20,8 +20,10 @@
 #include "remote_codec.h"
 #include "agent/runtime.h"
 #include "agent/session_runtime.h"
+#include "agent_steer.h"
 #include "transport.h"
 #include "agent/workspace.h"
+#include "插件宿主/process_protocol.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -619,6 +621,25 @@ static bool 核心事件处理(void *用户, const char *调用者, const char *
     if (!环境 || !事件) {
         return true;
     }
+    /* trace：把工具进程的中途输出（process.output，且带 call_id）转发给
+     * 对应 Agent 的增量缓冲。core 子插件不能直接注册观察器，由聚合插件这
+     * 一层订阅观察器并转发。 */
+    if (strcmp(事件, 进程方法_跟踪) == 0) {
+        char *存储[5] = {0};
+        ag_trace_event 跟踪;
+        memset(&跟踪, 0, sizeof(跟踪));
+        ag_error 解码错误;
+        清空错误(&解码错误);
+        if (进程跟踪_解码(主体, 长度, &跟踪, 存储, &解码错误) &&
+            跟踪.类型 == AG_TRACE_PROCESS_OUTPUT && 跟踪.说明 &&
+            *跟踪.说明 && 跟踪.数据 && 跟踪.数据长度) {
+            ReAct追加工具输出(跟踪.说明, 跟踪.数据, 跟踪.数据长度);
+        }
+        for (size_t 索引 = 0; 索引 < 5; 索引++) {
+            释放内存(存储[索引]);
+        }
+        return true;
+    }
     if (strcmp(事件, AG_EVENT_PLUGIN_LIFECYCLE) != 0 ||
         !主体 || 长度 < sizeof(uint32_t)) {
         return true;
@@ -711,6 +732,7 @@ static int 核心SDK应用(插件SDK *sdk, void *用户, const char *配置JSON,
     }
     结果码 = 核心应用(环境, 配置JSON, 错误);
     if (结果码 == AG_OK) {
+        传输_设置事件处理(环境->传输, 核心事件处理, 环境);
         传输_设置已启用(环境->传输, true);
     }
     return 结果码;
@@ -789,6 +811,7 @@ static const 插件SDK选项 核心选项 = {
     .生命周期 = 核心SDK生命周期,
     .空闲 = 核心SDK空闲,
     .停止 = 核心SDK停止,
+    .订阅观察者 = true,
 };
 
 AG_PLUGIN_API int 插件客户端_运行(const ag_process_plugin_host *宿主)

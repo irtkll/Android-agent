@@ -203,6 +203,11 @@ add_agent_plugin(agent_plugin_tools_device builtin/device.c ag_plugin_device "to
     builtin/adb_client.c builtin/adb_key.c builtin/adb_tls.c builtin/adb_pairing.c
     DEPS workspace agent.domain agent.config
     OPTIONAL_DEPS frontend.android)
+add_agent_plugin(agent_plugin_tools_browser builtin/browser.c ag_plugin_browser "tools.browser"
+    NAME "Browser control"
+    DESCRIPTION "DOM-level control of the Android system WebView."
+    DEPS agent.domain agent.config
+    OPTIONAL_DEPS frontend.android)
 add_agent_plugin(agent_plugin_tools_pkg builtin/pkg.c ag_plugin_pkg "tools.pkg"
     NAME "Package manager"
     DESCRIPTION "On-demand toolchain downloads, SHA-256 verification, and yay-style pkg commands."
@@ -269,6 +274,7 @@ foreach(plugin_target
         agent_plugin_tools_fs agent_plugin_tools_time
         agent_plugin_tools_ask_user agent_plugin_tools_shell
         agent_plugin_tools_device agent_plugin_tools_pkg
+        agent_plugin_tools_browser
         agent_plugin_runtime_background
         agent_plugin_jobs agent_plugin_skills agent_plugin_mcp
         agent_plugin_observe agent_plugin_sense agent_plugin_access)
@@ -293,6 +299,7 @@ if(ANDROID)
         ${AGENT_ROOT}/platform/android/frontend_workspace.c
         ${AGENT_ROOT}/platform/android/frontend_protocol.c
         ${AGENT_ROOT}/platform/android/frontend_device.c
+        ${AGENT_ROOT}/platform/android/frontend_browser.c
         ${AGENT_ROOT}/platform/android/frontend_dispatch.c
         NAME "Android frontend"
         DESCRIPTION "Android app IPC frontend."
@@ -318,6 +325,7 @@ else()
         ${AGENT_ROOT}/platform/android/frontend_workspace.c
         ${AGENT_ROOT}/platform/android/frontend_protocol.c
         ${AGENT_ROOT}/platform/android/frontend_device.c
+        ${AGENT_ROOT}/platform/android/frontend_browser.c
         ${AGENT_ROOT}/platform/android/frontend_dispatch.c
         NAME "Desktop frontend"
         DESCRIPTION "Desktop host IPC frontend."

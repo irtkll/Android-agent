@@ -211,6 +211,19 @@ add_dependencies(agent_test_device
     agent_plugin_core agent_plugin_tools_device
     agent_test_device_control_plugin)
 set_tests_properties(agent_test_device PROPERTIES TIMEOUT 120)
+add_agent_process_test(agent_test_browser test_browser.c)
+target_include_directories(agent_test_browser PRIVATE
+    ${AGENT_ROOT}/core/include
+    ${AGENT_ROOT}/plugins/builtin)
+target_compile_definitions(agent_test_browser PRIVATE
+    AGENT_TEST_CORE_PLUGIN="$<TARGET_FILE:agent_plugin_core>"
+    AGENT_TEST_BROWSER_PLUGIN="$<TARGET_FILE:agent_plugin_tools_browser>"
+    AGENT_TEST_FRONTEND_PLUGIN="$<TARGET_FILE:agent_test_device_control_plugin>")
+add_dependencies(agent_test_browser
+    agent_plugin_core agent_plugin_tools_browser
+    agent_test_device_control_plugin)
+set_tests_properties(agent_test_browser PROPERTIES TIMEOUT 30)
+
 add_agent_process_test(agent_test_sense test_sense.c)
 target_include_directories(agent_test_sense PRIVATE
     ${AGENT_ROOT}/core/include
@@ -237,6 +250,9 @@ if(NOT ANDROID)
         add_test(NAME agent_test_plugin_manifest
             COMMAND ${AGENT_ROOT}/scripts/检查插件清单.sh
                     ${CMAKE_BINARY_DIR}/agent.plugins.json)
+        add_test(NAME agent_test_plugin_settings
+            COMMAND python3 -I
+                    ${AGENT_ROOT}/tests/检查插件设置.py)
     endif()
     if(TARGET plugin_host)
         add_test(NAME agent_test_plugin_abi_kernel

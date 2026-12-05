@@ -186,8 +186,8 @@ typedef struct 插件状态 {
     MCP会话状态 *会话列表;
     ag_runtime_tools_binding 接口;
     /* 工作区里的 .agent/mcp.json 可以指定任意命令。默认不自动执行，
-     * 必须由宿主配置显式信任该工作区。 */
-    bool 允许工作区配置;
+     * 只信任宿主配置里显式写入的当前工作区路径。 */
+    char *允许工作区;
 } 插件状态;
 
 struct MCP会话状态 {
@@ -2506,6 +2506,7 @@ static void 插件卸载(void *用户)
         会话 = 下一个;
     }
     pthread_mutex_destroy(&状态->锁);
+    free(状态->允许工作区);
     free(状态);
 }
 
@@ -2523,11 +2524,12 @@ static MCP会话状态 *查找会话锁定(插件状态 *状态, const char *工
 
 static void 加载会话配置(插件状态 *插件, MCP会话状态 *会话)
 {
-    if (!插件->允许工作区配置) {
+    if (!插件->允许工作区 || !*插件->允许工作区 ||
+        strcmp(插件->允许工作区, 会话->工作区) != 0) {
         /* 静默执行工作区里的命令等于把任意仓库内容变成代码执行。 */
         写日志(AG_LOG_WARN,
-               "mcp: workspace config is not trusted; set "
-               "allow_workspace_servers=true in plugin config");
+               "mcp: workspace config is not trusted for %s",
+               会话->工作区 ? 会话->工作区 : "");
         return;
     }
     char 配置路径[4096];
@@ -2760,15 +2762,15 @@ static int 插件应用(ag_context 上下文, const char *配置JSON, ag_error *
         yyjson_doc *文档 = yyjson_read(配置JSON, strlen(配置JSON), 0);
         if (文档) {
             yyjson_val *根 = yyjson_doc_get_root(文档);
-            yyjson_val *值 =
-                yyjson_obj_get(根, "allow_workspace_servers");
-            if (yyjson_is_bool(值)) {
-                状态->允许工作区配置 = yyjson_get_bool(值);
+            yyjson_val *值 = yyjson_obj_get(根, "allowed_workspace");
+            if (yyjson_is_str(值)) {
+                状态->允许工作区 = 复制文本(yyjson_get_str(值));
             }
             yyjson_doc_free(文档);
         }
     }
     if (pthread_mutex_init(&状态->锁, NULL) != 0) {
+        free(状态->允许工作区);
         free(状态);
         设置错误(错误, AG_ERR_IO, "cannot initialize MCP lock");
         return AG_ERR_IO;
@@ -2799,10 +2801,10 @@ const ag_plugin_v2 ag_plugin_mcp = {
     .名称 = "MCP client",
     .版本 = "1.1.0",
     .描述 = "Connect to stdio and Streamable HTTP MCP servers configured in "
-            "<workspace>/.agent/mcp.json (requires allow_workspace_servers).",
+            "<workspace>/.agent/mcp.json (requires allowed_workspace).",
     .配置模式JSON =
-        "{\"type\":\"object\",\"properties\":{\"allow_workspace_servers\":"
-        "{\"type\":\"boolean\",\"default\":false}},"
+        "{\"type\":\"object\",\"properties\":{\"allowed_workspace\":"
+        "{\"type\":\"string\",\"default\":\"\"}},"
         "\"additionalProperties\":true}",
     .依赖 = 工作区依赖,
     .可选依赖 = MCP可选依赖,

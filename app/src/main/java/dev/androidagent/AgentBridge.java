@@ -164,6 +164,9 @@ public final class AgentBridge {
                                                         boolean enabled);
     public static native String nativePluginSetEnabledResult(String id,
                                                              boolean enabled);
+    public static native String nativePluginConfig(String id,
+                                                   String configJson);
+    public static native String nativePluginConfigGet(String id);
     public static native String nativeSessionModel(String id);
     public static native boolean nativeSetSessionModel(String id,
                                                        String profile,

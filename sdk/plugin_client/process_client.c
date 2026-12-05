@@ -385,11 +385,15 @@ static bool 客户端执行工具(运行器状态 *运行器, const char *调用
             .运行器 = 运行器,
             .令牌 = 取消令牌,
         };
+        yyjson_val *调用标识值 = yyjson_obj_get(根, "call_id");
+        const char *调用标识 = yyjson_is_str(调用标识值)
+                                   ? yyjson_get_str(调用标识值) : NULL;
         ag_tool_exec 执行 = {
             .配置 = 执行配置,
             .取消检查 = 取消令牌 ? 客户端查询取消 : NULL,
             .取消用户 = 取消令牌 ? &取消查询 : NULL,
             .插件上下文 = (ag_context)(uintptr_t)运行器,
+            .工具调用标识 = 调用标识,
         };
         结果码 = 工具->执行(工具->用户, 参数 ? 参数 : "{}", &输出,
                              &执行, 错误);
@@ -548,6 +552,8 @@ static int 客户端初始化通道(运行器状态 *运行器, 插件SDK *sdk,
     传输_注册接口(运行器->传输, "runtime-tools", 客户端接口处理, 运行器);
     传输_注册接口(运行器->传输, "user-input", 客户端接口处理, 运行器);
     传输_注册接口(运行器->传输, "device.control", 客户端接口处理, 运行器);
+    传输_注册接口(运行器->传输, "browser.control", 客户端接口处理,
+                  运行器);
     传输_注册接口(运行器->传输, "device.input", 客户端接口处理, 运行器);
     传输_注册接口(运行器->传输, "perception.media", 客户端接口处理,
                   运行器);

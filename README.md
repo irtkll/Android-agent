@@ -27,7 +27,7 @@ Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `
 | --- | --- |
 | Agent | `agent.domain`、`agent.config`、`agent.react`、`prompt.default` |
 | Provider | `provider.openai`（OpenAI 兼容/DeepSeek）、`provider.anthropic` |
-| 工具 | `tools.fs`、`tools.shell`、`tools.time`、`tools.ask_user`、`tools.device`、`tools.pkg`、`jobs` |
+| 工具 | `tools.fs`、`tools.shell`、`tools.time`、`tools.ask_user`、`tools.device`、`tools.browser`、`tools.pkg`、`jobs` |
 | Session | `session.jsonl`、`session.runtime`（每会话独立 Agent/线程/取消） |
 | 上下文 | 自动压缩、`context.recall` 回忆、用量统计 |
 | 工作区 | `workspace`、`checkpoints`（快照/回滚/分支）、`observe`（文件事件） |

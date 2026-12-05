@@ -106,6 +106,9 @@ public final class DeviceSense {
     private volatile boolean 采集鼠标 = true;
     private volatile boolean 采集文本 = true;
     private volatile boolean 采集通知 = true;
+    /* 默认关闭：本应用自己的聊天/工具输出/错误不是外部设备事件。用户
+     * 打开后才会把本应用的无障碍和通知事件也记录进感知环。 */
+    private volatile boolean 采集自身 = false;
     private volatile boolean 采集界面 = true;
     private volatile boolean 采集屏幕 = true;
     private volatile boolean 采集视觉 = false;
@@ -166,6 +169,7 @@ public final class DeviceSense {
             采集文本 = AgentRuntimeHost.senseCategory(context, "text", true);
             采集界面 = AgentRuntimeHost.senseCategory(context, "interface", true);
             采集通知 = AgentRuntimeHost.senseCategory(context, "notification", true);
+            采集自身 = AgentRuntimeHost.senseCategory(context, "self", false);
             采集屏幕 = AgentRuntimeHost.senseCategory(context, "screen", true);
             采集视觉 = AgentRuntimeHost.senseCategory(context, "visual", false);
             采集听觉 = AgentRuntimeHost.senseCategory(context, "audio", false);
@@ -221,7 +225,14 @@ public final class DeviceSense {
     public static void 记录通知(String 包名, String 标题, String 正文,
                                  long 时间毫秒) {
         DeviceSense 感知 = get();
-        if (!感知.采集通知) {
+        if (感知 == null || !感知.采集通知) {
+            return;
+        }
+        /* 本应用自己的通知（回合完成/授权提醒）可能带错误详情，不能作为
+         * 设备事件回灌给模型。通知监听服务已过滤一次，这里再兜底。 */
+        if (感知.应用上下文 != null && 包名 != null &&
+                包名.equals(感知.应用上下文.getPackageName()) &&
+                !感知.采集自身) {
             return;
         }
         String 标签 = 感知.应用标签(包名);
@@ -307,8 +318,25 @@ public final class DeviceSense {
         }
         String 包名 = 文本(event.getPackageName());
         String 类名 = 文本(event.getClassName());
-        String 内容 = 事件文本(event);
         int 类型 = event.getEventType();
+        /* 自己的界面是模型的“显示器”，不是被感知的外部设备。把本应用
+         * 的无障碍文本喂回模型，会让它读到自己刚生成的回复、工具输出和
+         * Provider 错误，形成自反馈。默认跳过；设置里的“接收本应用自身
+         * 事件”可以显式打开，用于调试。这里只影响设备感知，会话里的
+         * 断点续写正文不受影响。 */
+        if (!采集自身 && 应用上下文 != null && !包名.isEmpty() &&
+                包名.equals(应用上下文.getPackageName())) {
+            if (类型 == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    类型 == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+                synchronized (锁) {
+                    前台应用 = 包名;
+                    前台标签 = 应用标签(包名);
+                    前台窗口 = 类名;
+                }
+            }
+            return;
+        }
+        String 内容 = 事件文本(event);
         long 现在 = System.currentTimeMillis();
         switch (类型) {
             case AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED:
@@ -394,8 +422,8 @@ public final class DeviceSense {
                 break;
             case AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED: {
                 if (!采集通知 || 内容.isEmpty() || 包名.isEmpty() ||
-                        包名.equals(应用上下文 == null
-                                ? "" : 应用上下文.getPackageName())) {
+                        (!采集自身 && 应用上下文 != null &&
+                         包名.equals(应用上下文.getPackageName()))) {
                     break;
                 }
                 记录("notification", 包名, 应用标签(包名), 内容, 现在, true);
@@ -1587,6 +1615,7 @@ public final class DeviceSense {
             状态.put("capture_text", 采集文本);
             状态.put("capture_interface", 采集界面);
             状态.put("capture_notifications", 采集通知);
+            状态.put("capture_self", 采集自身);
             状态.put("capture_screen", 采集屏幕);
             状态.put("capture_visual", 采集视觉);
             状态.put("capture_audio", 采集听觉);
@@ -2086,6 +2115,9 @@ public final class DeviceSense {
             }
             if (请求.has("notifications")) {
                 采集通知 = 请求.optBoolean("notifications", 采集通知);
+            }
+            if (请求.has("capture_self")) {
+                采集自身 = 请求.optBoolean("capture_self", 采集自身);
             }
             if (请求.has("capture_interface")) {
                 采集界面 = 请求.optBoolean("capture_interface", 采集界面);

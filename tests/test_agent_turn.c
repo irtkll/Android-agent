@@ -189,9 +189,12 @@ int 调用插件接口(ag_context 调用者, const char *需求ID,
 typedef struct 假提供者状态 {
     int 调用次数;
     bool 写工具;
+    bool 慢工具;
+    bool 真实命令;
     bool 重试一次;
     bool 已重试;
     bool 截断续写;
+    bool HTTP错误;
 } 假提供者状态;
 
 static int 假提供者完成(void *状态, const ag_message_list *消息列表,
@@ -206,6 +209,11 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
         假->已重试 = true;
         设置错误(错误, AG_ERR_IO, "simulated transient network error");
         return AG_ERR_IO;
+    }
+    if (假->HTTP错误) {
+        设置错误(错误, AGENT_ERR_HTTP,
+                "HTTP 402: {\"error\":{\"message\":\"Insufficient Balance\"}}");
+        return AGENT_ERR_HTTP;
     }
     ag_message *消息 = calloc(1, sizeof(*消息));
     if (!消息) {
@@ -228,6 +236,32 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
         return AG_OK;
     }
     if (假->截断续写) {
+        if (本次 > 0) {
+            /* 续写请求必须带上断点处的 assistant 正文；错误文本属于
+             * turn_state，不是模型生成内容，不能混进消息正文。 */
+            bool 有部分 = false;
+            bool 混入错误 = false;
+            for (size_t 索引 = 0; 索引 < 消息列表->长度; 索引++) {
+                const ag_message *候选 = &消息列表->项目[索引];
+                const char *正文 = 候选->内容 ? 候选->内容 : "";
+                if (候选->角色 == AG_ROLE_ASSISTANT &&
+                    strstr(正文, "Partial. ")) {
+                    有部分 = true;
+                }
+                if (strstr(正文, "HTTP 402") ||
+                    strstr(正文, "Insufficient Balance") ||
+                    strstr(正文, "simulated")) {
+                    混入错误 = true;
+                }
+            }
+            if (!有部分 || 混入错误) {
+                设置错误(错误, AGENT_ERR_PROVIDER,
+                        "continuation context wrong: partial=%d error=%d",
+                        有部分 ? 1 : 0, 混入错误 ? 1 : 0);
+                free(消息);
+                return AGENT_ERR_PROVIDER;
+            }
+        }
         if (!消息设置内容(消息, "Rest.")) {
             释放消息(消息);
             free(消息);
@@ -247,11 +281,20 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
             free(消息);
             return AG_ERR_NOMEM;
         }
-        bool 添加 = 假->写工具
-                        ? 消息添加工具调用(消息, "call_1", "write_thing",
-                                          "{\"text\":\"x\"}") != NULL
-                        : 消息添加工具调用(消息, "call_1", "echo_text",
-                                          "{\"text\":\"hello\"}") != NULL;
+        bool 添加;
+        if (假->写工具) {
+            添加 = 消息添加工具调用(消息, "call_1", "write_thing",
+                                    "{\"text\":\"x\"}") != NULL;
+        } else if (假->慢工具) {
+            添加 = 消息添加工具调用(消息, "call_1", "slow_text",
+                                    "{\"text\":\"hello\"}") != NULL;
+        } else if (假->真实命令) {
+            添加 = 消息添加工具调用(消息, "call_1", "run_cmd",
+                                    "{\"cmd\":\"probe\"}") != NULL;
+        } else {
+            添加 = 消息添加工具调用(消息, "call_1", "echo_text",
+                                    "{\"text\":\"hello\"}") != NULL;
+        }
         if (!添加) {
             释放消息(消息);
             free(消息);
@@ -269,7 +312,9 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
                 break;
             }
         }
+        const char *回复文本 = "Done.";
         if (假->写工具) {
+            /* 授权被拒绝是同步的：tool 消息里直接是 denial 文本。 */
             if (!最后 || !最后->内容 ||
                 !strstr(最后->内容, "Permission denied by the user.") ||
                 !strstr(最后->内容, "denied by test")) {
@@ -280,20 +325,54 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
                 free(消息);
                 return AGENT_ERR_PROVIDER;
             }
-        } else if (!最后 || !最后->内容 || strcmp(最后->内容, "hello") != 0) {
-            设置错误(错误, AGENT_ERR_PROVIDER, "unexpected tool result: %s",
-                    最后 && 最后->内容 ? 最后->内容 : "(none)");
-            释放消息(消息);
-            free(消息);
-            return AGENT_ERR_PROVIDER;
+        } else if (假->慢工具) {
+            /* 慢工具超过 2 秒同步窗口：第一次复查看到的是"仍在后台运行"
+             * 占位，回答 Waiting.；之后真实结果以 user 消息进入会话，再看到
+             * slow 才回答 Done.。 */
+            bool 有真实结果 = false;
+            for (size_t 索引 = 0; 索引 < (消息列表 ? 消息列表->长度 : 0);
+                 索引++) {
+                const ag_message *候选 = &消息列表->项目[索引];
+                if (候选->角色 == AG_ROLE_USER && 候选->内容 &&
+                    strstr(候选->内容, "slow")) {
+                    有真实结果 = true;
+                    break;
+                }
+            }
+            if (有真实结果) {
+                回复文本 = "Done.";
+            } else if (最后 && 最后->内容 &&
+                       strstr(最后->内容, "still running in the background")) {
+                回复文本 = "Waiting.";
+            } else {
+                设置错误(错误, AGENT_ERR_PROVIDER,
+                        "unexpected slow tool state: %s",
+                        最后 && 最后->内容 ? 最后->内容 : "(none)");
+                释放消息(消息);
+                free(消息);
+                return AGENT_ERR_PROVIDER;
+            }
+        } else if (假->真实命令) {
+            /* 真实命令探针：不校验工具消息，只让它跑完。 */
+        } else {
+            /* 这个假工具在 2 秒同步窗口内完成，因此 tool 消息就是真实结果；
+             * 只有超过窗口的工具才会变成"后台运行中"占位。 */
+            if (!最后 || !最后->内容 || strcmp(最后->内容, "hello") != 0) {
+                设置错误(错误, AGENT_ERR_PROVIDER,
+                        "unexpected tool result: %s",
+                        最后 && 最后->内容 ? 最后->内容 : "(none)");
+                释放消息(消息);
+                free(消息);
+                return AGENT_ERR_PROVIDER;
+            }
         }
-        if (!消息设置内容(消息, "Done.")) {
+        if (!消息设置内容(消息, 回复文本)) {
             释放消息(消息);
             free(消息);
             return AG_ERR_NOMEM;
         }
         if (接收器 && 接收器->文本回调) {
-            接收器->文本回调(接收器->用户, "Done.");
+            接收器->文本回调(接收器->用户, 回复文本);
         }
     }
 
@@ -334,8 +413,11 @@ static ag_provider *假提供者工厂(const ag_config *配置, ag_error *错误
     }
     if (配置 && 配置->模型) {
         状态->写工具 = strcmp(配置->模型, "write") == 0;
+        状态->慢工具 = strcmp(配置->模型, "slow") == 0;
+        状态->真实命令 = strcmp(配置->模型, "realcmd") == 0;
         状态->重试一次 = strcmp(配置->模型, "retry") == 0;
         状态->截断续写 = strcmp(配置->模型, "truncate") == 0;
+        状态->HTTP错误 = strcmp(配置->模型, "http402") == 0;
     }
     提供者->ABI版本 = AG_PROVIDER_ABI_VERSION;
     提供者->状态 = 状态;
@@ -497,6 +579,77 @@ static int 写入执行(void *用户, const char *参数JSON, ag_tool_output *�
     return 输出->文本 ? AG_OK : AG_ERR_NOMEM;
 }
 
+/* 慢工具：睡眠超过 2 秒同步窗口，用来验证真正转后台 + 结果异步送达。 */
+static const ag_tool_spec 慢工具 = {
+    .名称 = "slow_text",
+    .描述 = "Slow tool that finishes after the sync window",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":"
+        "{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],"
+        "\"additionalProperties\":false}",
+    .只读 = true,
+    .需要授权 = false,
+};
+
+/* 真实命令工具：popen 跑一条命令，边读边通过 ReAct追加工具输出 上报，
+ * 模拟 shell 插件的 trace 增量（测试进程里没有跨进程 trace 转发）。 */
+extern void ReAct追加工具输出(const char *调用标识, const char *数据,
+                               size_t 长度);
+extern int 工具输出查询(void *用户, const char *参数JSON, ag_tool_output *输出,
+                      const ag_tool_exec *执行, ag_error *错误);
+
+static const ag_tool_spec 真实命令工具 = {
+    .名称 = "run_cmd",
+    .描述 = "Run a real shell command",
+    .参数JSON =
+        "{\"type\":\"object\",\"properties\":"
+        "{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"],"
+        "\"additionalProperties\":false}",
+    .只读 = true,
+};
+
+static int 真实命令执行(void *用户, const char *参数JSON, ag_tool_output *输出,
+                      const ag_tool_exec *执行, ag_error *错误)
+{
+    (void)用户;
+    (void)参数JSON;
+    (void)错误;
+    FILE *管道 = popen("sh -c 'printf \"line1\\n\"; sleep 3; "
+                       "printf \"line2\\n\"'", "r");
+    if (!管道) {
+        return AG_ERR_IO;
+    }
+    ag_buf 全部;
+    初始化缓冲(&全部);
+    char 块[256];
+    while (fgets(块, sizeof(块), 管道)) {
+        size_t 数量 = strlen(块);
+        if (执行 && 执行->工具调用标识) {
+            ReAct追加工具输出(执行->工具调用标识, 块, 数量);
+        }
+        缓冲追加(&全部, 块, 数量);
+    }
+    pclose(管道);
+    输出->文本 = 取出缓冲(&全部);
+    输出->是错误 = false;
+    return 输出->文本 ? AG_OK : AG_ERR_NOMEM;
+}
+
+static int 慢执行(void *用户, const char *参数JSON, ag_tool_output *输出,
+                const ag_tool_exec *执行, ag_error *错误)
+{
+    (void)用户;
+    (void)参数JSON;
+    (void)执行;
+    (void)错误;
+    /* 2.5 秒，超过 2 秒同步窗口。 */
+    struct timespec 睡眠 = {.tv_sec = 2, .tv_nsec = 500 * 1000 * 1000L};
+    nanosleep(&睡眠, NULL);
+    输出->文本 = 复制文本("slow");
+    输出->是错误 = false;
+    return 输出->文本 ? AG_OK : AG_ERR_NOMEM;
+}
+
 /* ------------------------------------------------------------------ */
 /* 事件记录                                                            */
 /* ------------------------------------------------------------------ */
@@ -512,6 +665,7 @@ typedef struct 记录事件 {
     int 授权数;
     char 最后工具标识[64];
     char 最后工具结果[256];
+    char 最后错误文本[512];
     bool 最后工具错误;
     ag_usage 最后用量;
 } 记录事件;
@@ -539,6 +693,8 @@ static void 事件回调(void *用户, const ag_event *事件)
         break;
     case AG_EV_ERROR:
         记录->错误数++;
+        snprintf(记录->最后错误文本, sizeof(记录->最后错误文本), "%s",
+                 事件->文本 ? 事件->文本 : "");
         break;
     case AG_EV_USAGE:
         记录->用量数++;
@@ -588,6 +744,11 @@ static int 测试准备(void)
                                &回显工具, 回显执行, NULL, &错误) == AG_OK);
     CHECK(代理域操作.添加工具(NULL, (ag_context)(uintptr_t)&测试环境,
                                &写入工具, 写入执行, NULL, &错误) == AG_OK);
+    CHECK(代理域操作.添加工具(NULL, (ag_context)(uintptr_t)&测试环境,
+                               &慢工具, 慢执行, NULL, &错误) == AG_OK);
+    CHECK(代理域操作.添加工具(NULL, (ag_context)(uintptr_t)&测试环境,
+                               &真实命令工具, 真实命令执行, NULL,
+                               &错误) == AG_OK);
     CHECK(代理域操作.添加提示段(NULL, (ag_context)(uintptr_t)&测试环境,
                                  "test", 0, "You are a test agent.",
                                  &错误) == AG_OK);
@@ -633,6 +794,8 @@ static int 运行一次回合(const char *模型, bool 期待授权,
     }
     CHECK(结果码 == AG_OK);
 
+    /* 这个假工具在 2 秒同步窗口内完成，走同步路径：tool 消息直接是真实
+     * 结果，模型一次答复结束，没有后台占位和二次推理。 */
     CHECK_STR_EQ(记录.文本.数据 ? 记录.文本.数据 : "", "Checking. Done.");
     CHECK(记录.工具开始数 == 1);
     CHECK(记录.工具结束数 == 1);
@@ -667,12 +830,147 @@ static int 运行一次回合(const char *模型, bool 期待授权,
     return 0;
 }
 
+/* 慢工具超过 2 秒同步窗口：tool 消息是"仍在后台运行"占位，模型先回
+ * Waiting.；工具完成后真实结果以 user 消息进入会话，模型再推理一轮回 Done.。 */
+static int 运行慢工具回合(void)
+{
+    ag_error 错误;
+    清空错误(&错误);
+    free(测试配置.模型);
+    测试配置.模型 = 复制文本("slow");
+    free(测试配置.工作模式);
+    测试配置.工作模式 = 复制文本("workspace");
+
+    记录事件 记录;
+    memset(&记录, 0, sizeof(记录));
+    初始化缓冲(&记录.文本);
+
+    ag_agent *代理 = 代理域操作.创建代理带配置(
+        NULL, &测试配置, 事件回调, &记录, 权限回调, &记录, &错误);
+    if (!代理) {
+        fprintf(stderr, "create slow agent failed: %s\n", 错误.消息);
+        释放缓冲(&记录.文本);
+        return 1;
+    }
+    int 结果码 = 代理->操作->运行(代理, "go", &错误);
+    if (结果码 != AG_OK) {
+        fprintf(stderr, "slow run failed: %d %s\n", 结果码, 错误.消息);
+    }
+    CHECK(结果码 == AG_OK);
+    /* 回合结束后后台工具才完成，由 ReAct 自己发起续写一轮。这里等它出现，
+     * 最多 10 秒（工具本身 2.5 秒）。 */
+    bool 续跑完成 = false;
+    for (int 等待 = 0; 等待 < 100; 等待++) {
+        const ag_message_list *列表 = 取代理消息(代理);
+        if (列表 && 列表->长度 > 0) {
+            const ag_message *最后 = &列表->项目[列表->长度 - 1];
+            if (最后->角色 == AG_ROLE_ASSISTANT && 最后->内容 &&
+                strcmp(最后->内容, "Done.") == 0) {
+                续跑完成 = true;
+                break;
+            }
+        }
+        usleep(100 * 1000);
+    }
+    CHECK(续跑完成);
+    CHECK_STR_EQ(记录.文本.数据 ? 记录.文本.数据 : "",
+                 "Checking. Waiting.Done.");
+
+    const ag_message_list *消息 = 取代理消息(代理);
+    CHECK(消息 != NULL);
+    /* system/user/assistant(工具调用)/tool(占位)/assistant(Waiting.)/
+     * user(真实结果)/assistant(Done.) */
+    CHECK(消息->长度 == 7);
+    CHECK(消息->项目[3].角色 == AG_ROLE_TOOL);
+    CHECK(strstr(消息->项目[3].内容 ? 消息->项目[3].内容 : "",
+                 "still running in the background") != NULL);
+    CHECK(消息->项目[4].角色 == AG_ROLE_ASSISTANT);
+    CHECK_STR_EQ(消息->项目[4].内容, "Waiting.");
+    CHECK(消息->项目[5].角色 == AG_ROLE_USER);
+    CHECK(strstr(消息->项目[5].内容 ? 消息->项目[5].内容 : "", "slow") != NULL);
+    CHECK(消息->项目[6].角色 == AG_ROLE_ASSISTANT);
+    CHECK_STR_EQ(消息->项目[6].内容, "Done.");
+
+    释放缓冲(&记录.文本);
+    销毁代理(代理);
+    return 0;
+}
+
+/* 临时探针：真实执行一条命令，然后查 tool_output 能看到哪些记录。 */
+static int 探针真实调用(void)
+{
+    ag_error 错误;
+    清空错误(&错误);
+    free(测试配置.模型);
+    测试配置.模型 = 复制文本("realcmd");
+    free(测试配置.工作模式);
+    测试配置.工作模式 = 复制文本("workspace");
+
+    记录事件 记录;
+    memset(&记录, 0, sizeof(记录));
+    初始化缓冲(&记录.文本);
+
+    ag_agent *代理 = 代理域操作.创建代理带配置(
+        NULL, &测试配置, 事件回调, &记录, 权限回调, &记录, &错误);
+    if (!代理) {
+        fprintf(stderr, "create probe agent failed: %s\n", 错误.消息);
+        释放缓冲(&记录.文本);
+        return 1;
+    }
+    int 结果码 = 代理->操作->运行(代理, "go", &错误);
+    printf("=== 回合结果码: %d %s\n", 结果码, 错误.消息);
+    for (int 等待 = 0; 等待 < 100; 等待++) {
+        const ag_message_list *列表 = 取代理消息(代理);
+        if (列表 && 列表->长度 > 0) {
+            const ag_message *最后 = &列表->项目[列表->长度 - 1];
+            if (最后->角色 == AG_ROLE_ASSISTANT && 最后->内容 &&
+                strcmp(最后->内容, "Done.") == 0) {
+                break;
+            }
+        }
+        usleep(100 * 1000);
+    }
+
+    for (int 轮次 = 0; 轮次 < 2; 轮次++) {
+        if (轮次 > 0) {
+            sleep(4); /* 等后台命令真正跑完 */
+        }
+        ag_tool_output 输出 = {0};
+        ag_error 调用错误;
+        清空错误(&调用错误);
+        int 码 = 工具输出查询(NULL, "{}", &输出, NULL, &调用错误);
+        printf("=== tool_output 第%d次调用码: %d %s\n", 轮次 + 1, 码,
+               调用错误.消息);
+        if (输出.文本) {
+            printf("=== tool_output 第%d次返回:\n%s\n", 轮次 + 1, 输出.文本);
+        }
+        释放工具输出(&输出);
+    }
+
+    const ag_message_list *消息 = 取代理消息(代理);
+    printf("=== 消息数: %zu\n", 消息 ? 消息->长度 : 0);
+    for (size_t 索引 = 0; 消息 && 索引 < 消息->长度; 索引++) {
+        printf("  [%zu] role=%d %.120s\n", 索引, 消息->项目[索引].角色,
+               消息->项目[索引].内容 ? 消息->项目[索引].内容 : "(null)");
+    }
+
+    释放缓冲(&记录.文本);
+    销毁代理(代理);
+    return 0;
+}
+
 int main(void)
 {
     if (测试准备() != 0) {
         return 1;
     }
+    if (getenv("AGENT_PROBE_TOOL_OUTPUT")) {
+        return 探针真实调用();
+    }
     if (运行一次回合("test-model", false, "hello", false, 0) != 0) {
+        return 1;
+    }
+    if (运行慢工具回合() != 0) {
         return 1;
     }
     /* 需要授权的工具被用户拒绝：模型看到 denial 文本，回合正常结束。 */
@@ -707,6 +1005,39 @@ int main(void)
         CHECK(消息 != NULL && 消息->长度 == 3);
         CHECK_STR_EQ(消息->项目[2].内容, "Partial. Rest.");
         CHECK(消息->项目[2].模型结束);
+        释放缓冲(&记录.文本);
+        销毁代理(代理);
+    }
+
+    /* Provider 的 HTTP 错误只给用户摘要；原始响应正文不能进事件文本，
+     * 更不能进模型上下文。 */
+    {
+        ag_error 错误;
+        清空错误(&错误);
+        free(测试配置.模型);
+        测试配置.模型 = 复制文本("http402");
+        free(测试配置.工作模式);
+        测试配置.工作模式 = 复制文本("workspace");
+        记录事件 记录;
+        memset(&记录, 0, sizeof(记录));
+        初始化缓冲(&记录.文本);
+        ag_agent *代理 = 代理域操作.创建代理带配置(
+            NULL, &测试配置, 事件回调, &记录, 权限回调, &记录, &错误);
+        CHECK(代理 != NULL);
+        CHECK(代理->操作->运行(代理, "go", &错误) == AGENT_ERR_HTTP);
+        CHECK(记录.错误数 == 1);
+        CHECK_STR_EQ(记录.最后错误文本,
+                     "模型账户余额不足，请充值后重试");
+        CHECK(strstr(记录.最后错误文本, "HTTP 402") == NULL);
+        CHECK(strstr(记录.最后错误文本, "Insufficient") == NULL);
+        const ag_message_list *消息 = 取代理消息(代理);
+        CHECK(消息 != NULL && 消息->长度 > 0);
+        const ag_message *最后 = &消息->项目[消息->长度 - 1];
+        CHECK(最后->回合错误 != NULL);
+        CHECK(strstr(最后->回合错误 ? 最后->回合错误 : "",
+                     "余额不足") != NULL);
+        CHECK(strstr(最后->回合错误 ? 最后->回合错误 : "",
+                     "Insufficient") == NULL);
         释放缓冲(&记录.文本);
         销毁代理(代理);
     }

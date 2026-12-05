@@ -5,6 +5,7 @@
  * platform/android/frontend_*.c 包含它。 */
 
 #include "agent/background_control.h"
+#include "agent/browser_control.h"
 #include "agent/config.h"
 #include "agent/device_control.h"
 #include "agent/domain.h"
@@ -67,6 +68,7 @@ typedef struct 前端状态 {
     等待项 *等待列表;
     ag_device_control_binding 设备绑定;
     ag_background_control_binding 后台绑定;
+    ag_browser_control_binding 浏览器绑定;
     pthread_mutex_t 设备工具锁;
     pthread_cond_t 设备工具条件;
     size_t 设备工具活跃;
@@ -158,6 +160,8 @@ char *生成插件JSON(void);
 void 卸载工作区动态插件(void);
 void 加载工作区动态插件(void);
 void 处理插件开关结果(uint64_t 标识, yyjson_val *参数);
+void 处理插件配置结果(uint64_t 标识, yyjson_val *参数);
+void 处理插件配置查询(uint64_t 标识, yyjson_val *参数);
 
 /* 方法分发与请求入口。 */
 void 处理方法(uint64_t 标识, const char *方法, yyjson_val *参数);
@@ -167,6 +171,7 @@ void 处理发送(uint64_t 标识, yyjson_val *参数);
 /* 设备域：绑定由主文件注册，线程由工作线程启动。 */
 extern const ag_device_control_ops 设备控制操作;
 extern const ag_background_control_ops 后台控制操作;
+extern const ag_browser_control_ops 浏览器控制操作;
 void 处理设备工具(uint64_t 标识, yyjson_val *参数);
 void *设备工具线程(void *用户);
 

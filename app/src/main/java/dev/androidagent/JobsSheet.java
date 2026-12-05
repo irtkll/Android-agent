@@ -16,7 +16,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.color.MaterialColors;
@@ -150,27 +149,7 @@ public final class JobsSheet {
         }
         dialog = new BottomSheetDialog(context);
         dialog.setContentView(root);
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setDimAmount(0.6f);
-        }
-        dialog.setOnShowListener(v -> {
-            FrameLayout sheet = dialog.findViewById(
-                    com.google.android.material.R.id.design_bottom_sheet);
-            if (sheet == null) {
-                return;
-            }
-            ViewGroup.LayoutParams params = sheet.getLayoutParams();
-            params.height = (int) (context.getResources()
-                    .getDisplayMetrics().heightPixels * 0.85f);
-            sheet.setLayoutParams(params);
-            BottomSheetBehavior<FrameLayout> behavior =
-                    BottomSheetBehavior.from(sheet);
-            behavior.setHideable(true);
-            behavior.setDraggable(false);
-            behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
-            behavior.setSkipCollapsed(true);
-            UiStyle.样式面板(sheet, context);
-        });
+        UiStyle.配置整页面板(dialog, context, 0.85f, false);
         dialog.setOnDismissListener(d -> {
             main.removeCallbacks(刷新任务);
             执行器.shutdownNow();
