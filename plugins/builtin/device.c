@@ -1852,7 +1852,17 @@ static int 调用界面助手(设备状态 *状态, const ag_tool_exec *执行,
     char 诊断[1024] = {0};
     size_t 诊断长 = 0;
     bool 传输失败 = false;
+    /* 助手探测必须远小于调用方的 120 秒远程调用超时；否则一次卡死会让
+     * tools.device 的唯一分发线程一直占住，设备状态/感知查询全部排队超时。
+     * 正常助手调用约 1 秒，45 秒足够覆盖首次部署和慢 ROM。 */
+    int64_t 总截止 = 当前毫秒() + 45000;
     for (int 序号 = 0; 序号 < 界面助手策略数; 序号++) {
+        int64_t 剩余 = 总截止 - 当前毫秒();
+        if (剩余 <= 0) {
+            追加助手诊断(诊断, sizeof(诊断), &诊断长, 起始策略,
+                         "helper budget exhausted");
+            break;
+        }
         int 策略 = 起始策略 + 序号;
         if (策略 > 界面助手策略数) {
             策略 -= 界面助手策略数;
@@ -1868,6 +1878,9 @@ static int 调用界面助手(设备状态 *状态, const ag_tool_exec *执行,
         命令结果 结果;
         初始化命令结果(&结果);
         int64_t 单次超时 = 状态->界面助手策略 == 策略 ? 60000 : 20000;
+        if (单次超时 > 剩余) {
+            单次超时 = 剩余;
+        }
         int 结果码 = 执行设备命令(状态, 命令.数据, 单次超时,
                                   4u * 1024u * 1024u, 执行, &结果, 错误);
         释放缓冲(&命令);
@@ -6484,8 +6497,6 @@ static const ag_tool_spec 滑动规格 = {
         "\"duration_ms\":{\"type\":\"integer\",\"description\":\"移动时间，"
         "默认 300；不含 hold_ms\"},"
         "\"wait_ms\":{\"type\":\"integer\"}},"
-        "\"anyOf\":[{\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]},"
-        "{\"required\":[\"points\"]}],"
         "\"additionalProperties\":false}",
     .只读 = false,
     .需要授权 = true,

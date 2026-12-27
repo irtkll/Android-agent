@@ -71,6 +71,8 @@ typedef struct ag_session_ops {
     ag_message_list *(*消息列表)(void *状态);
     void (*重置)(void *状态);
     void (*同步)(void *状态);
+    /* 已落盘消息的内容/元数据被修改，下一次同步必须整文件重写。 */
+    void (*标记重写)(void *状态);
     int (*压缩)(void *状态, ag_error *错误);
     int (*分叉)(void *状态, const char *名称, char *输出, size_t 容量,
                ag_error *错误);

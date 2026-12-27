@@ -22,6 +22,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1396,6 +1397,68 @@ static bool 进程存在(pid_t 进程)
     return errno == EPERM;
 }
 
+/* host.pid 可能陈旧或被复用；杀进程前确认 cmdline 确实是 Agent 宿主，
+ * 避免 PID 复用时 SIGKILL 无关进程。 */
+static bool 是Agent宿主进程(pid_t 进程)
+{
+    if (!进程存在(进程)) {
+        return false;
+    }
+    char 路径[64];
+    snprintf(路径, sizeof(路径), "/proc/%d/cmdline", (int)进程);
+    int 描述符 = open(路径, O_RDONLY | O_CLOEXEC);
+    if (描述符 < 0) {
+        return false;
+    }
+    char 缓冲[512];
+    ssize_t 数量 = read(描述符, 缓冲, sizeof(缓冲) - 1);
+    close(描述符);
+    if (数量 <= 0) {
+        return false;
+    }
+    缓冲[数量] = '\0';
+    return memmem(缓冲, (size_t)数量, "agent_host_exec", 15) != NULL ||
+           memmem(缓冲, (size_t)数量, "plugin_host", 11) != NULL;
+}
+
+/* root 宿主 socket 的 peer 就是宿主进程本身，比 host.pid 可靠。 */
+static pid_t 获取对端进程(int 描述符)
+{
+    struct ucred 凭据;
+    socklen_t 长度 = sizeof(凭据);
+    if (getsockopt(描述符, SOL_SOCKET, SO_PEERCRED, &凭据, &长度) != 0) {
+        return 0;
+    }
+    return 凭据.pid;
+}
+
+/* 普通模式启动新宿主前回收遗留宿主。App 被 LMK/强杀时 frontend runner
+ * 可能先退出而宿主还活着；不回收会两个宿主共用同一工作区和会话文件。 */
+static void 回收旧宿主进程(const char *文件目录)
+{
+    pid_t 进程 = 0;
+    if (!读取宿主PID(文件目录, &进程) || !是Agent宿主进程(进程)) {
+        return;
+    }
+    fprintf(stderr, "reclaim stale host pid %d\n", (int)进程);
+    kill(进程, SIGTERM);
+    for (int 次数 = 0; 次数 < 20 && 进程存在(进程); 次数++) {
+        usleep(100 * 1000);
+    }
+    if (进程存在(进程)) {
+        kill(进程, SIGKILL);
+    }
+}
+
+/* 对端不读时 send 会无限阻塞；关闭路径又要拿写锁 shutdown，双方互等。
+ * 给共享 socket 一个发送上限，超时后发送失败并让上层关闭连接。 */
+static void 设置发送超时(int 描述符)
+{
+    struct timeval 超时 = {.tv_sec = 5, .tv_usec = 0};
+    (void)setsockopt(描述符, SOL_SOCKET, SO_SNDTIMEO, &超时,
+                     sizeof(超时));
+}
+
 static int 连接界面套接字(const char *路径, int 超时毫秒)
 {
     if (!路径 || !*路径) {
@@ -1414,6 +1477,7 @@ static int 连接界面套接字(const char *路径, int 超时毫秒)
         int 描述符 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (描述符 >= 0) {
             if (connect(描述符, (struct sockaddr *)&地址, sizeof(地址)) == 0) {
+                设置发送超时(描述符);
                 return 描述符;
             }
             close(描述符);
@@ -1596,11 +1660,22 @@ static bool 读取帧描述符(int 描述符, char **输出)
     return true;
 }
 
-/* root 模式 attach 前查询宿主 build id；旧宿主不实现 version 时视为不匹配。 */
+/* root 模式 attach 前查询宿主 build id。宿主可能正在跑后台回合，事件帧
+ * 会先于 version 回包到达：必须按 id 跳过事件帧，不能把第一帧当回包，
+ * 也不能把“没读到回包”当成 build mismatch 去杀宿主。 */
 static bool 查询宿主版本(int 描述符, char *输出, size_t 容量)
 {
-    const char 请求[] = "{\"id\":1,\"method\":\"version\",\"params\":{}}";
-    size_t 长度 = strlen(请求);
+    static atomic_uint_fast64_t 下一请求 = 1;
+    uint64_t 标识 = atomic_fetch_add(&下一请求, 1);
+    char 请求[160];
+    int 请求长度 = snprintf(
+        请求, sizeof(请求),
+        "{\"id\":%llu,\"method\":\"version\",\"params\":{}}",
+        (unsigned long long)标识);
+    if (请求长度 <= 0 || (size_t)请求长度 >= sizeof(请求)) {
+        return false;
+    }
+    size_t 长度 = (size_t)请求长度;
     unsigned char 头[4] = {
         (unsigned char)((长度 >> 24) & 0xff),
         (unsigned char)((长度 >> 16) & 0xff),
@@ -1611,27 +1686,51 @@ static bool 查询宿主版本(int 描述符, char *输出, size_t 容量)
         !写全部(描述符, 请求, 长度)) {
         return false;
     }
-    struct pollfd 等待 = {.fd = 描述符, .events = POLLIN};
-    if (poll(&等待, 1, 2000) <= 0) {
-        return false;
+    struct timespec 截止;
+    clock_gettime(CLOCK_MONOTONIC, &截止);
+    截止.tv_sec += 5;
+    for (;;) {
+        struct timespec 现在;
+        clock_gettime(CLOCK_MONOTONIC, &现在);
+        long long 剩余 = (long long)(截止.tv_sec - 现在.tv_sec) * 1000 +
+                         (截止.tv_nsec - 现在.tv_nsec) / 1000000;
+        if (剩余 <= 0) {
+            return false;
+        }
+        struct pollfd 等待 = {.fd = 描述符, .events = POLLIN};
+        if (poll(&等待, 1, (int)剩余) <= 0) {
+            return false;
+        }
+        char *帧 = NULL;
+        if (!读取帧描述符(描述符, &帧)) {
+            return false;
+        }
+        yyjson_doc *文档 = yyjson_read(帧, strlen(帧), 0);
+        free(帧);
+        if (!文档) {
+            continue;
+        }
+        yyjson_val *根 = yyjson_doc_get_root(文档);
+        yyjson_val *标识值 = yyjson_obj_get(根, "id");
+        uint64_t 回包标识 = 0;
+        if (yyjson_is_uint(标识值)) {
+            回包标识 = yyjson_get_uint(标识值);
+        } else if (yyjson_is_int(标识值)) {
+            回包标识 = (uint64_t)yyjson_get_sint(标识值);
+        }
+        if (回包标识 != 标识) {
+            /* 后台 turn 的事件帧/其它响应，继续等本次请求的回复。 */
+            yyjson_doc_free(文档);
+            continue;
+        }
+        yyjson_val *版本值 = yyjson_obj_get(根, "result");
+        bool 成功 = yyjson_is_str(版本值) && yyjson_get_str(版本值);
+        if (成功) {
+            复制字符串(输出, yyjson_get_str(版本值), 容量);
+        }
+        yyjson_doc_free(文档);
+        return 成功;
     }
-    char *帧 = NULL;
-    if (!读取帧描述符(描述符, &帧)) {
-        return false;
-    }
-    yyjson_doc *文档 = yyjson_read(帧, strlen(帧), 0);
-    free(帧);
-    if (!文档) {
-        return false;
-    }
-    yyjson_val *根 = yyjson_doc_get_root(文档);
-    yyjson_val *版本值 = yyjson_obj_get(根, "result");
-    bool 成功 = yyjson_is_str(版本值) && yyjson_get_str(版本值);
-    if (成功) {
-        复制字符串(输出, yyjson_get_str(版本值), 容量);
-    }
-    yyjson_doc_free(文档);
-    return 成功;
 }
 
 static bool 启动子进程(const char *文件目录, const char *库目录,
@@ -1674,15 +1773,20 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
         bool 强制重启 = false;
         if (已有宿主) {
             char 版本[64] = {0};
-            if (!查询宿主版本(客户端, 版本, sizeof(版本)) ||
-                strcmp(版本, AGENT_BUILD_ID) != 0) {
+            bool 版本已知 = 查询宿主版本(客户端, 版本, sizeof(版本));
+            if (版本已知 && strcmp(版本, AGENT_BUILD_ID) != 0) {
                 /* root 宿主跨 APK 更新存活：旧宿主可能加载上一版插件和
-                 * UI 组件。build id 不一致时直接杀掉，重新 init。 */
+                 * UI 组件。只有确认版本不一致才杀掉，且必须先校验 pid
+                 * 确实是 Agent 宿主。 */
                 fprintf(stderr, "root host build mismatch: got '%s' want '%s'\n",
                         版本, AGENT_BUILD_ID);
-                pid_t 旧进程 = 0;
-                if (读取宿主PID(文件目录, &旧进程) &&
-                    进程存在(旧进程)) {
+                pid_t 旧进程 = 获取对端进程(客户端);
+                if (!是Agent宿主进程(旧进程)) {
+                    pid_t 文件进程 = 0;
+                    旧进程 = 读取宿主PID(文件目录, &文件进程)
+                                 ? 文件进程 : 0;
+                }
+                if (是Agent宿主进程(旧进程)) {
                     kill(旧进程, SIGKILL);
                     for (int 次数 = 0; 次数 < 50 && 进程存在(旧进程);
                          次数++) {
@@ -1694,6 +1798,11 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
                 已有宿主 = false;
                 强制重启 = true;
                 unlink(界面路径);
+            } else if (!版本已知) {
+                /* 版本查询超时/被后台事件挤占：不能据此认定宿主损坏。
+                 * 保留现有宿主继续 attach，避免误杀正在跑回合的实例。 */
+                fprintf(stderr,
+                        "root host version probe timed out; keeping existing host\n");
             }
         }
         if (!已有宿主) {
@@ -1742,6 +1851,7 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
 
     char 界面路径[PATH_MAX];
     snprintf(界面路径, sizeof(界面路径), "%s/agent-ui.sock", 文件目录);
+    回收旧宿主进程(文件目录);
     unlink(界面路径);
     /* 上一次前台服务/宿主被强制停止时可能留下控制套接字，新宿主
      * bind 会失败；普通模式的宿主随 App 进程退出，这里可以安全清理。 */
@@ -1825,6 +1935,7 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
         return false;
     }
     状态.套接字 = 客户端;
+    设置发送超时(客户端);
     状态.子进程 = 子进程;
     atomic_store(&状态.运行中, true);
     if (pthread_create(&状态.读线程, NULL, 读线程入口, NULL) != 0) {
@@ -2657,6 +2768,19 @@ Java_dev_androidagent_AgentBridge_nativeJobs(JNIEnv *环境, jclass 类)
 }
 
 JNIEXPORT jstring JNICALL
+Java_dev_androidagent_AgentBridge_nativeToolTasks(JNIEnv *环境, jclass 类)
+{
+    (void)类;
+    char *JSON = 请求字符串超时("tool_tasks", "{}", 3);
+    if (!JSON) {
+        return NULL;
+    }
+    jstring 结果 = 新建Java字符串(环境, JSON);
+    free(JSON);
+    return 结果;
+}
+
+JNIEXPORT jstring JNICALL
 Java_dev_androidagent_AgentBridge_nativeJobOutput(JNIEnv *环境, jclass 类,
                                                   jstring 标识参数,
                                                   jlong 偏移参数)
@@ -2755,12 +2879,9 @@ Java_dev_androidagent_AgentBridge_nativeInitialized(JNIEnv *环境, jclass 类)
                ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jstring JNICALL
-Java_dev_androidagent_AgentBridge_nativeDeviceTool(JNIEnv *环境, jclass 类,
-                                                    jstring 工具参数,
-                                                    jstring 参数参数)
+static jstring 设备工具请求(JNIEnv *环境, jstring 工具参数,
+                           jstring 参数参数, int 超时秒)
 {
-    (void)类;
     char *工具 = 取Java字符串(环境, 工具参数);
     char *参数文本 = 取Java字符串(环境, 参数参数);
     if (!工具) {
@@ -2770,7 +2891,7 @@ Java_dev_androidagent_AgentBridge_nativeDeviceTool(JNIEnv *环境, jclass 类,
     char *参数 = 构造两键参数("tool", 工具, "args", 参数文本);
     free(工具);
     free(参数文本);
-    char *JSON = 参数 ? 请求字符串("device_tool", 参数) : NULL;
+    char *JSON = 参数 ? 请求字符串超时("device_tool", 参数, 超时秒) : NULL;
     free(参数);
     if (!JSON) {
         return NULL;
@@ -2778,6 +2899,30 @@ Java_dev_androidagent_AgentBridge_nativeDeviceTool(JNIEnv *环境, jclass 类,
     jstring 结果 = 新建Java字符串(环境, JSON);
     free(JSON);
     return 结果;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_androidagent_AgentBridge_nativeDeviceTool(JNIEnv *环境, jclass 类,
+                                                    jstring 工具参数,
+                                                    jstring 参数参数)
+{
+    (void)类;
+    return 设备工具请求(环境, 工具参数, 参数参数, 120);
+}
+
+/* 设置页的状态查询（device_permissions/device_adb_status 等）只需要读缓存，
+ * 不能因为某个长工具占住 tools.device 就把设置页卡到 120 秒。 */
+JNIEXPORT jstring JNICALL
+Java_dev_androidagent_AgentBridge_nativeDeviceToolTimeout(
+    JNIEnv *环境, jclass 类, jstring 工具参数, jstring 参数参数,
+    jint 超时秒)
+{
+    (void)类;
+    int 秒 = 超时秒 > 0 ? (int)超时秒 : 120;
+    if (秒 > 120) {
+        秒 = 120;
+    }
+    return 设备工具请求(环境, 工具参数, 参数参数, 秒);
 }
 
 JNIEXPORT jstring JNICALL

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 /* Android 前端插件：宿主子进程内的 IPC 端。
  *
  * App 进程只负责 Java UI 和长度前缀 JSON 帧；本插件在通用宿主进程里把
@@ -40,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -275,6 +277,26 @@ static void *读线程入口(void *用户)
     _exit(0);
 }
 
+static void 设置发送超时(int 描述符)
+{
+    struct timeval 超时 = {.tv_sec = 5, .tv_usec = 0};
+    (void)setsockopt(描述符, SOL_SOCKET, SO_SNDTIMEO, &超时,
+                     sizeof(超时));
+}
+
+static bool 客户端允许(int 描述符)
+{
+    if (前端.允许UID == 0) {
+        return true;
+    }
+    struct ucred 凭据;
+    socklen_t 长度 = sizeof(凭据);
+    if (getsockopt(描述符, SOL_SOCKET, SO_PEERCRED, &凭据, &长度) != 0) {
+        return false;
+    }
+    return 凭据.uid == 前端.允许UID;
+}
+
 static void *接受线程入口(void *用户)
 {
     (void)用户;
@@ -285,6 +307,11 @@ static void *接受线程入口(void *用户)
                 continue;
             }
             break;
+        }
+        设置发送超时(客户端);
+        if (!客户端允许(客户端)) {
+            close(客户端);
+            continue;
         }
         pthread_mutex_lock(&前端.写锁);
         if (前端.套接字 >= 0) {
@@ -593,10 +620,11 @@ static int 前端应用(ag_context 上下文, const char *配置JSON, ag_error *
             设置错误(错误, AG_ERR_IO, "cannot bind frontend listener");
             return AG_ERR_IO;
         }
-        chmod(监听地址路径, 0666);
+        chmod(监听地址路径, 0600);
         if (应用UID != 0) {
             (void)chown(监听地址路径, (uid_t)应用UID, (gid_t)应用GID);
         }
+        前端.允许UID = (uid_t)应用UID;
         复制字符串(前端.套接字路径, 监听地址路径,
                     sizeof(前端.套接字路径));
         前端.服务模式 = true;
@@ -605,7 +633,7 @@ static int 前端应用(ag_context 上下文, const char *配置JSON, ag_error *
             if (PID文件) {
                 fprintf(PID文件, "%ld\n", (long)getppid());
                 fclose(PID文件);
-                chmod(PID路径, 0644);
+                chmod(PID路径, 0600);
                 if (应用UID != 0) {
                     (void)chown(PID路径, (uid_t)应用UID, (gid_t)应用GID);
                 }
@@ -632,6 +660,7 @@ static int 前端应用(ag_context 上下文, const char *配置JSON, ag_error *
             break;
         }
         if (connect(描述符, (struct sockaddr *)&地址, sizeof(地址)) == 0) {
+            设置发送超时(描述符);
             break;
         }
         close(描述符);

@@ -50,6 +50,9 @@
 #define AG_CKPT_FILE_MAX (8u * 1024u * 1024u)
 #define AG_CKPT_TOTAL_MAX (64u * 1024u * 1024u)
 #define AG_CKPT_FILES_MAX 10000u
+/* 自动检查点每个用户回合一个；手机上工作区可能几十 MB，必须保留上限，
+ * 否则几十条消息就能堆出数 GB。手动检查点/分支不受影响。 */
+#define AG_CKPT_AUTO_KEEP 20u
 
 static const char 代理目录名[] = ".agent";
 static const char 检查点目录名[] = "checkpoints";
@@ -1603,17 +1606,21 @@ static bool 恢复快照(检查点状态 *状态, const char *快照根,
     if (!读取跳过清单(快照根, &跳过清单, 错误)) {
         return false;
     }
-    bool 清理成功 = 清理工作区保留清单(状态, &跳过清单, 错误);
-    释放跳过清单(&跳过清单);
-    if (!清理成功) {
-        return false;
-    }
     if (!创建目录(状态->代理目录, 错误)) {
+        释放跳过清单(&跳过清单);
         return false;
     }
+    /* 先把快照写回工作区，成功后再删除多余文件：中途失败时工作区只会多出
+     * 旧文件，不会像“先清空再复制”那样把还没来得及复制的文件删掉。 */
     复制统计 统计 = {0};
-    if (!复制目录树递归(文件根, 状态->工作区, 文件根, 状态->工作区, 0,
-                        true, &统计, NULL, 错误)) {
+    bool 复制成功 = 复制目录树递归(文件根, 状态->工作区, 文件根,
+                                   状态->工作区, 0, true, &统计, NULL, 错误);
+    bool 清理成功 = false;
+    if (复制成功) {
+        清理成功 = 清理工作区保留清单(状态, &跳过清单, 错误);
+    }
+    释放跳过清单(&跳过清单);
+    if (!复制成功 || !清理成功) {
         return false;
     }
     size_t 文件数 = 统计.文件数;
@@ -1737,6 +1744,88 @@ static long long 统计用户消息数(const char *路径)
     return 数量;
 }
 
+typedef struct 自动检查点项 {
+    char 名称[AG_CKPT_NAME_BUFFER];
+    time_t 时间;
+} 自动检查点项;
+
+static int 自动检查点比较(const void *左值, const void *右值)
+{
+    const 自动检查点项 *左 = (const 自动检查点项 *)左值;
+    const 自动检查点项 *右 = (const 自动检查点项 *)右值;
+    if (左->时间 != 右->时间) {
+        return 左->时间 < 右->时间 ? -1 : 1;
+    }
+    return strcmp(左->名称, 右->名称);
+}
+
+/* 自动检查点按时间保留最近 AG_CKPT_AUTO_KEEP 个；删除失败只记日志，
+ * 不影响刚创建的检查点。只处理 "auto-" 前缀，手动检查点和分支不动。 */
+static void 清理旧自动检查点(检查点状态 *状态)
+{
+    if (!状态 || !状态->检查点目录) {
+        return;
+    }
+    DIR *目录 = opendir(状态->检查点目录);
+    if (!目录) {
+        return;
+    }
+    自动检查点项 *项 = NULL;
+    size_t 数量 = 0;
+    size_t 容量 = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *条目 = readdir(目录);
+        if (!条目) {
+            break;
+        }
+        if (strncmp(条目->d_name, "auto-", 5) != 0) {
+            continue;
+        }
+        char 路径[PATH_MAX];
+        if (!拼接路径(路径, sizeof(路径), 状态->检查点目录,
+                      条目->d_name)) {
+            continue;
+        }
+        struct stat 信息;
+        if (lstat(路径, &信息) != 0 || !S_ISDIR(信息.st_mode)) {
+            continue;
+        }
+        if (数量 == 容量) {
+            size_t 新容量 = 容量 ? 容量 * 2 : 32;
+            if (新容量 > 4096) {
+                break;
+            }
+            自动检查点项 *新项 =
+                重新分配内存(项, 新容量 * sizeof(*新项));
+            if (!新项) {
+                break;
+            }
+            项 = 新项;
+            容量 = 新容量;
+        }
+        复制字符串(项[数量].名称, 条目->d_name,
+                   sizeof(项[数量].名称));
+        项[数量].时间 = 信息.st_mtime;
+        数量++;
+    }
+    closedir(目录);
+    if (数量 <= AG_CKPT_AUTO_KEEP) {
+        free(项);
+        return;
+    }
+    qsort(项, 数量, sizeof(*项), 自动检查点比较);
+    size_t 删除数 = 数量 - AG_CKPT_AUTO_KEEP;
+    for (size_t 索引 = 0; 索引 < 删除数; 索引++) {
+        char 路径[PATH_MAX];
+        if (拼接路径(路径, sizeof(路径), 状态->检查点目录,
+                      项[索引].名称)) {
+            删除树静默(路径);
+        }
+    }
+    free(项);
+}
+
 static int 创建检查点内部(检查点状态 *状态, const char *请求名称,
                           const char *类型, ag_buf *输出, ag_error *错误)
 {
@@ -1795,6 +1884,9 @@ static int 创建检查点内部(检查点状态 *状态, const char *请求名�
             设置错误(错误, AG_ERR_NOMEM, "out of memory");
             return AG_ERR_NOMEM;
         }
+    }
+    if (strcmp(类型, "auto") == 0) {
+        清理旧自动检查点(状态);
     }
     return AG_OK;
 }

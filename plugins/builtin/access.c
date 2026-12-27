@@ -155,8 +155,11 @@ static yyjson_mut_val *解析前端状态(访问状态 *状态, yyjson_mut_doc *
     初始化缓冲(&响应);
     ag_error 错误;
     清空错误(&错误);
+    /* 设置页状态查询是控制面：App 忙时 3 秒内失败，不能占住分发线程。 */
+    设置插件调用超时(3000);
     int 结果 = 调用前端(状态, "{\"op\":\"permissions\",\"action\":\"status\"}",
                        &响应, &错误);
+    设置插件调用超时(0);
     yyjson_mut_val *对象 = yyjson_mut_obj(文档);
     bool 成功 = false;
     const char *失败消息 = NULL;
@@ -235,7 +238,11 @@ static yyjson_mut_val *解析输入状态(访问状态 *状态, yyjson_mut_doc *
     初始化缓冲(&响应);
     ag_error 错误;
     清空错误(&错误);
+    /* tools.device 的分发线程可能正被长工具占住；控制面只等 2 秒，
+     * 拿不到就把输入状态标成不可用，不能让设置页一直排队。 */
+    设置插件调用超时(2000);
     int 结果 = 调用输入(状态, "{\"op\":\"status\"}", &响应, &错误);
+    设置插件调用超时(0);
     if (结果 == AG_OK && 响应.长度 > 0) {
         yyjson_doc *文档响应 = yyjson_read(响应.数据, 响应.长度, 0);
         if (文档响应) {

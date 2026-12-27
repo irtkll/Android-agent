@@ -259,9 +259,15 @@ agent.react 找到工具规格
 
 协议细节：assistant 的 tool_calls 必须与 tool 消息一一配对。提交阶段为每个调用写一条占位 tool 消息完成配对（内容告知模型工具在后台运行、结果会自动送达、不要重复调用或轮询），真实结果因为 call_id 已被占位消息占用，以 user 消息承载（带 `[Background tool finished]` 标记、工具名、call_id、状态）。这样既保持历史合法，又让模型看到真实结果。
 
-后台结果即一次新请求：回合结束后，后台工具完成时若 agent 空闲，后台线程直接用 `AGENT_CONTINUE_TEXT` 调用 ReAct 再跑一轮；若 agent 仍在运行，当前回合的下一步会自然消费结果。结果必须在运行代数递增前消费，否则会被当成过期结果丢弃（`运行ReAct内部` 在 CAS 成功后、代数递增前消费）。
+后台结果即一次新请求：回合结束后，后台工具完成时若 agent 空闲，后台线程用 `AGENT_CONTINUE_TEXT` **通过 `session-runtime` 接口发起一轮正式回合**（回合线程是 done 事件、取消和排队的唯一入口）；若 agent 仍在运行，当前回合的下一步会自然消费结果。结果必须在运行代数递增前消费，否则会被当成过期结果丢弃（`运行ReAct内部` 在 CAS 成功后、代数递增前消费）。只有单测/离线宿主没有会话运行时时才退回就地续跑，且必须在带 `_Thread_local` 运行时上下文的线程上。
 
-工具中途输出（任务未完成时的日志）：工具进程每读到一块 stdout/stderr 就发一条 `AG_TRACE_PROCESS_OUTPUT`，事件的 `说明` 字段携带 `会话标识/call_id`（由 `ag_tool_exec.工具调用标识` 经 IPC 传入）。agent.core 作为聚合插件订阅观察器，在 `核心事件处理` 里解码 trace，按 call_id 找到对应 Agent，调用 `ReAct追加工具输出` 累积到增量缓冲。累积到 4 KiB 且距上次推送超过 2 秒、且 Agent 空闲时，直接发起续写一轮；否则在下次模型请求前由 `消费增量输出` 作为一条 `[Tool output while running in the background]` user 消息附进上下文。core 子插件不能直接注册 trace 观察器（`agent_core.c` 的 `添加上下文观察器` 是硬拒绝），所以由聚合插件这一层转发。
+工具中途输出（任务未完成时的日志）：工具进程每读到一块 stdout/stderr 就发一条 `AG_TRACE_PROCESS_OUTPUT`，事件的 `说明` 字段携带 `会话标识/call_id`（由 `ag_tool_exec.工具调用标识` 经 IPC 传入）。agent.core 作为聚合插件订阅观察器，在 `核心事件处理` 里解码 trace，按 call_id 找到对应 Agent，调用 `ReAct追加工具输出` 累积到增量缓冲。累积到 4 KiB 且距上次推送超过 2 秒、且 Agent 空闲时，只有当前线程带 Agent 运行时上下文才发起续写；trace 观察器回调跑在插件 SDK 分发线程上，没有上下文，**绝不能在该线程就地跑回合**，否则 agent.domain 的所有工具调用都会排队到远程调用超时。否则在下次模型请求前由 `消费增量输出` 作为一条 `[Tool output while running in the background]` user 消息附进上下文。core 子插件不能直接注册 trace 观察器（`agent_core.c` 的 `添加上下文观察器` 是硬拒绝），所以由聚合插件这一层转发。
+
+### 执行模型约束（避免一个慢调用拖垮全站）
+
+- **插件分发线程是同步的**：每个 runner 的 SDK 线程一次处理一条入站调用。工具插件、`agent.domain` 都必须假设"一条慢调用会占住本 runner"，不能在分发线程上做无界等待。
+- **事件回调只做有界工作**：trace/hook 回调里不得做同步远程调用、跑回合或长时间持锁。所有广播 topic（hook/trace/lifecycle）环满时一视同仁：宿主复用原来的写判断 `if (尾-最小 < 环容量 && 空闲 >= 长度)`，每轮先判，通过就写；不通过才清掉最旧（推进落后订阅者的游标、回收），`continue` 回到同一个判断再判；清不动就丢弃本条并返回错误。不摘除、不失败停用插件，不新增共享字段；订阅者以自己的 `槽->游标` 为恢复点，落后就跳过。
+- **控制面不排数据面**：设置页状态查询（`device_permissions`/`device_adb_status`/插件列表）用短超时。`device.access` 调前端/工具的状态查询通过 `设置插件调用超时`（3 秒/2 秒）限制，tools.device 被长工具占住时快速返回"不可用"，不占住设备访问插件的分发线程。App 侧 `nativeDeviceToolTimeout` 再兜一层（20 秒），设置页总开关始终可点。
 
 主动查询：每次工具调用在全局 `输出目标表` 里有一条记录（`call_id`、工具名、状态、累积输出，上限 64 条，输出上限 256 KiB）。记录在投递时创建、任务完成时标记状态（保留供查询）、Agent 销毁时清理。`agent.react` 注册 `tool_output` 工具，模型可以随时按 call_id 或列出本会话全部调用，看到 `running/finished/error` 和已累积输出。自动推送和主动查询读的是同一份记录。
 

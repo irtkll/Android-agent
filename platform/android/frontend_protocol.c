@@ -314,7 +314,7 @@ bool 请求提问(const char *会话, const char *提示, const char *占位,
     }
     struct timespec 截止;
     clock_gettime(CLOCK_REALTIME, &截止);
-    截止.tv_sec += 600;
+    截止.tv_sec += 1800;
     bool 完成 = 等待回复(项, &截止);
     bool 成功 = 完成 && 项->成功 && 项->文本 && *项->文本;
     if (成功 && 输出 && 容量) {

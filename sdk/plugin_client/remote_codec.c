@@ -67,7 +67,13 @@ static int64_t 取整(yyjson_val *对象, const char *键, int64_t 默认值)
 
 static int64_t 值整数(yyjson_val *值, int64_t 默认值)
 {
-    return yyjson_is_int(值) ? yyjson_get_sint(值) : 默认值;
+    if (yyjson_is_int(值)) {
+        return yyjson_get_sint(值);
+    }
+    if (yyjson_is_uint(值)) {
+        return (int64_t)yyjson_get_uint(值);
+    }
+    return 默认值;
 }
 
 static bool 取布尔(yyjson_val *对象, const char *键, bool 默认值)
@@ -194,6 +200,7 @@ static yyjson_mut_val *工具到JSON(yyjson_mut_doc *文档,
     yyjson_mut_obj_add_bool(文档, 对象, "read_only", 规格->只读);
     yyjson_mut_obj_add_bool(文档, 对象, "requires_auth", 规格->需要授权);
     yyjson_mut_obj_add_bool(文档, 对象, "destructive", 规格->破坏性);
+    yyjson_mut_obj_add_bool(文档, 对象, "always_sync", 规格->始终同步);
     yyjson_mut_obj_add_bool(文档, 对象, "enabled",
                             工具已启用(规格, 配置));
     return 对象;
@@ -252,6 +259,7 @@ static bool 工具从JSON(yyjson_val *值, 解码工具 *输出, ag_error *错�
         .需要授权 = 取布尔(值, "requires_auth", true),
         .已禁用 = !取布尔(值, "enabled", true),
         .破坏性 = 取布尔(值, "destructive", false),
+        .始终同步 = 取布尔(值, "always_sync", false),
     };
     return true;
 }
@@ -798,10 +806,23 @@ static int 代理工具执行(void *用户, const char *参数JSON,
                     输出->文本 = 复制文本(结果文本);
                 }
                 yyjson_doc_free(回包);
+            } else {
+                结果码 = AG_ERR_IO;
             }
+        } else {
+            /* 传输层失败（含大响应回退的 AG_ERR_LIMIT）必须保留真实状态码，
+             * 否则大结果会被误报成 AG_ERR_INVALID。 */
+            结果码 = 调用错误.代码 ? 调用错误.代码 : AG_ERR_IO;
         }
         if (结果码 != AG_OK && 调用错误.消息[0]) {
             设置错误(错误, (ag_status)结果码, "%s", 调用错误.消息);
+        }
+        /* 工具失败时也必须给调用方一段可读文本；否则 agent.react 会写出
+         * 一张“错误但内容空白”的工具卡片。 */
+        if (结果码 != AG_OK && !输出->文本) {
+            输出->文本 = 复制文本(调用错误.消息[0]
+                                      ? 调用错误.消息
+                                      : "Tool execution failed.");
         }
         释放缓冲(&响应);
     }
@@ -1628,6 +1649,56 @@ static int 会话方法_历史(会话方法上下文 *上下文, yyjson_val *根
     return AG_OK;
 }
 
+/* 整份历史 JSON 可能超过 IPC arena。按字节分块返回同一份历史字符串的
+ * 子串，由前端拼接；这样不改变历史格式，也不需要重写 session 存储。 */
+static int 会话方法_历史分块(会话方法上下文 *上下文, yyjson_val *根,
+                          ag_buf *响应, ag_error *错误)
+{
+    if (!上下文->操作->历史JSON) {
+        return AG_ERR_UNSUPPORTED;
+    }
+    char *JSON = 上下文->操作->历史JSON(上下文->管理器->状态,
+                                       取串(根, "workspace"),
+                                       取串(根, "session"), 错误);
+    if (!JSON) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    size_t 总长 = strlen(JSON);
+    int64_t 偏移值 = 值整数(yyjson_obj_get(根, "offset"), 0);
+    int64_t 限制值 = 值整数(yyjson_obj_get(根, "limit"), 512 * 1024);
+    size_t 偏移 = 偏移值 > 0 ? (size_t)偏移值 : 0;
+    size_t 限制 = 限制值 > 0 ? (size_t)限制值 : 512u * 1024u;
+    if (限制 > 512u * 1024u) {
+        限制 = 512u * 1024u;
+    }
+    if (偏移 > 总长) {
+        偏移 = 总长;
+    }
+    size_t 取长 = 总长 - 偏移;
+    if (取长 > 限制) {
+        取长 = 限制;
+    }
+    char *块 = malloc(取长 + 1);
+    if (!块) {
+        free(JSON);
+        return AG_ERR_NOMEM;
+    }
+    if (取长) {
+        memcpy(块, JSON + 偏移, 取长);
+    }
+    块[取长] = '\0';
+    yyjson_mut_doc *回包 = 新响应(NULL);
+    yyjson_mut_val *根包 = yyjson_mut_doc_get_root(回包);
+    添加串(回包, 根包, "chunk", 块);
+    yyjson_mut_obj_add_uint(回包, 根包, "next", 偏移 + 取长);
+    yyjson_mut_obj_add_uint(回包, 根包, "total", 总长);
+    yyjson_mut_obj_add_bool(回包, 根包, "done", 偏移 + 取长 >= 总长);
+    free(块);
+    free(JSON);
+    追加响应(响应, 回包, 错误);
+    return AG_OK;
+}
+
 static int 会话方法_管理器(会话方法上下文 *上下文, yyjson_val *根,
                          ag_buf *响应, ag_error *错误)
 {
@@ -1657,6 +1728,7 @@ static const 会话方法表项 会话方法表[] = {
     {"session.path", 会话方法_路径},
     {"session.truncate", 会话方法_截断},
     {"session.history", 会话方法_历史},
+    {"session.history_chunk", 会话方法_历史分块},
     {"find_session_manager", 会话方法_管理器},
     {"get_session_manager", 会话方法_管理器},
 };
@@ -1957,6 +2029,29 @@ static int 运行时方法_追加界面事件(运行时方法上下文 *上下�
                : AG_ERR_UNSUPPORTED;
 }
 
+static int 运行时方法_工具任务列表(运行时方法上下文 *上下文,
+                                 ag_buf *响应, ag_error *错误)
+{
+    if (!上下文->操作->工具任务列表) {
+        return AG_ERR_UNSUPPORTED;
+    }
+    char *JSON = 上下文->操作->工具任务列表(
+        上下文->绑定->状态, 运行时方法_工作区(上下文),
+        运行时方法_会话(上下文), 错误);
+    if (!JSON) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    yyjson_mut_doc *回包 = 新响应(NULL);
+    if (!回包) {
+        free(JSON);
+        return AG_ERR_NOMEM;
+    }
+    添加串(回包, yyjson_mut_doc_get_root(回包), "json", JSON);
+    free(JSON);
+    追加响应(响应, 回包, 错误);
+    return AG_OK;
+}
+
 typedef struct 运行时方法表项 {
     const char *方法;
     运行时方法_fn 处理;
@@ -1980,6 +2075,7 @@ static const 运行时方法表项 运行时方法表[] = {
     {"unregister_process", 运行时方法_注销进程},
     {"lookup_process", 运行时方法_查找进程},
     {"append_ui_event", 运行时方法_追加界面事件},
+    {"tool_tasks", 运行时方法_工具任务列表},
 };
 
 static int 服务会话运行时(远端服务环境 *环境, const char *调用者,
@@ -3108,6 +3204,11 @@ static int 远端域添加工具(void *域状态, ag_context 所有者,
     添加串(文档, 根, "parameters", 规格->参数JSON);
     yyjson_mut_obj_add_bool(文档, 根, "read_only", 规格->只读);
     yyjson_mut_obj_add_bool(文档, 根, "requires_auth", 规格->需要授权);
+    /* 这些字段跨进程必须一起带过去：漏掉 始终同步 会让 ask_user 被当成
+     * 后台工具；漏掉 破坏性 会让自主模式跳过确认。 */
+    yyjson_mut_obj_add_bool(文档, 根, "destructive", 规格->破坏性);
+    yyjson_mut_obj_add_bool(文档, 根, "always_sync", 规格->始终同步);
+    yyjson_mut_obj_add_bool(文档, 根, "enabled", !规格->已禁用);
     bool 成功 = 调用JSON(调用者, "agent.domain", "agent.domain", "add_tool",
                           文档, NULL, 错误);
     return 成功 ? AG_OK : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
@@ -3571,32 +3672,69 @@ static int 远端会话截断(void *状态, const char *跳过内容, ag_error *
 static char *远端会话历史(void *状态, const char *工作区,
                          const char *会话标识, ag_error *错误)
 {
-    yyjson_mut_doc *文档 = 新响应(NULL);
-    if (!文档) {
-        设置错误(错误, AG_ERR_NOMEM, "out of memory");
-        return NULL;
-    }
-    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
-    添加串(文档, 根, "workspace", 工作区);
-    添加串(文档, 根, "session", 会话标识);
-    ag_buf 响应;
-    初始化缓冲(&响应);
-    char *JSON = NULL;
-    if (远端会话请求((远端接口状态 *)状态, "session.history", 文档,
-                     &响应, 错误) == AG_OK) {
+    ag_buf 全文;
+    初始化缓冲(&全文);
+    size_t 偏移 = 0;
+    bool 完成 = false;
+    for (int 页 = 0; 页 < 4096; 页++) {
+        yyjson_mut_doc *文档 = 新响应(NULL);
+        if (!文档) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            break;
+        }
+        yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+        添加串(文档, 根, "workspace", 工作区);
+        添加串(文档, 根, "session", 会话标识);
+        yyjson_mut_obj_add_int(文档, 根, "offset", (int64_t)偏移);
+        yyjson_mut_obj_add_int(文档, 根, "limit", 512 * 1024);
+        ag_buf 响应;
+        初始化缓冲(&响应);
+        int 结果码 = 远端会话请求((远端接口状态 *)状态,
+                                  "session.history_chunk", 文档, &响应,
+                                  错误);
         yyjson_doc *回包 = NULL;
         yyjson_val *回根 = NULL;
-        if (取JSON响应(&响应, &回包, &回根, 错误)) {
-            const char *文本 = 取串(回根, "json");
-            JSON = 复制文本(文本 ? 文本 : "{\"messages\":[]}");
-            if (!JSON) {
-                设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        if (结果码 != AG_OK ||
+            !取JSON响应(&响应, &回包, &回根, 错误)) {
+            释放缓冲(&响应);
+            break;
+        }
+        const char *块 = 取串(回根, "chunk");
+        bool 本页完成 = 取布尔(回根, "done", false);
+        int64_t 下一次 = 取整(回根, "next", 0);
+        bool 追加成功 = 块 &&
+            缓冲追加(&全文, 块, strlen(块));
+        yyjson_doc_free(回包);
+        释放缓冲(&响应);
+        if (!追加成功) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            break;
+        }
+        if (本页完成) {
+            完成 = true;
+            break;
+        }
+        if (下一次 <= (int64_t)偏移) {
+            设置错误(错误, AG_ERR_INVALID,
+                     "session history chunk did not advance");
+            break;
+        }
+        偏移 = (size_t)下一次;
+    }
+    char *结果 = NULL;
+    if (完成) {
+        结果 = malloc(全文.长度 + 1);
+        if (结果) {
+            if (全文.长度) {
+                memcpy(结果, 全文.数据, 全文.长度);
             }
-            yyjson_doc_free(回包);
+            结果[全文.长度] = '\0';
+        } else {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory");
         }
     }
-    释放缓冲(&响应);
-    return JSON;
+    释放缓冲(&全文);
+    return 结果;
 }
 
 static ag_session_manager *远端域查找会话管理器(void *域状态)
@@ -4590,6 +4728,38 @@ static int 远端运行时追加界面事件(void *状态, const char *工作区
                : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
 }
 
+static char *远端运行时工具任务列表(void *状态, const char *工作区,
+                                  const char *会话标识, ag_error *错误)
+{
+    远端调用者 *调用者 = (远端调用者 *)状态;
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    if (!文档) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return NULL;
+    }
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    添加串(文档, 根, "workspace", 工作区);
+    添加串(文档, 根, "session", 会话标识);
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    char *结果 = NULL;
+    if (调用JSON(调用者, "session.runtime", "session-runtime",
+                 "tool_tasks", 文档, &响应, 错误)) {
+        yyjson_doc *回包 = NULL;
+        yyjson_val *回根 = NULL;
+        if (取JSON响应(&响应, &回包, &回根, 错误)) {
+            const char *JSON = 取串(回根, "json");
+            结果 = 复制文本(JSON ? JSON : "[]");
+            if (!结果) {
+                设置错误(错误, AG_ERR_NOMEM, "out of memory");
+            }
+            yyjson_doc_free(回包);
+        }
+    }
+    释放缓冲(&响应);
+    return 结果;
+}
+
 static const ag_session_runtime_ops 远端会话运行时操作 = {
     .设置回调 = 远端运行时设置回调,
     .确保会话 = 远端运行时确保,
@@ -4609,6 +4779,7 @@ static const ag_session_runtime_ops 远端会话运行时操作 = {
     .注销进程 = 远端运行时注销进程,
     .查找进程会话 = 远端运行时查找进程,
     .追加界面事件 = 远端运行时追加界面事件,
+    .工具任务列表 = 远端运行时工具任务列表,
 };
 
 /* ---- 检查点 ---- */

@@ -50,7 +50,8 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private volatile NativeAgentActivity ui;
     private volatile Context appContext;
     private volatile boolean uiVisible;
-    private boolean pumping;
+    private volatile boolean pumping;
+    private volatile boolean wanted = true;
     private volatile boolean 重启中;
     private int 重启次数;
     private long 上次设备插件检查;
@@ -60,6 +61,10 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
     private final Runnable pump = new Runnable() {
         @Override
         public void run() {
+            if (!wanted) {
+                pumping = false;
+                return;
+            }
             if (!AgentBridge.nativeInitialized()) {
                 pumping = false;
                 /* 宿主子进程可能被 LMK/异常杀掉，而 App 前台服务和通知卡片
@@ -71,10 +76,13 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
                     重启次数++;
                     main.postDelayed(() -> new Thread(() -> {
                         try {
+                            if (!wanted) {
+                                return;
+                            }
                             ensureStarted(上下文);
                         } finally {
                             重启中 = false;
-                            if (!AgentBridge.nativeInitialized()) {
+                            if (wanted && !AgentBridge.nativeInitialized()) {
                                 startPump();
                             }
                         }
@@ -136,6 +144,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         if (context == null) {
             return false;
         }
+        INSTANCE.wanted = true;
         INSTANCE.appContext = context.getApplicationContext();
         INSTANCE.autoApprove = preferences(context).getBoolean(
                 KEY_AUTO_APPROVE, false);
@@ -626,6 +635,7 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
             appContext = activity.getApplicationContext();
             autoApprove = preferences(activity).getBoolean(
                     KEY_AUTO_APPROVE, false);
+            wanted = true;
         }
         startPump();
     }
@@ -653,12 +663,20 @@ public final class AgentRuntimeHost implements AgentBridge.Listener {
         }
     }
 
-    private void startPump() {
+    private synchronized void startPump() {
         if (!pumping) {
             pumping = true;
             main.removeCallbacks(pump);
             main.post(pump);
         }
+    }
+
+    /** 明确停止宿主监督。onDestroy/stop_host/模式切换必须先调用它，
+     * 否则 pump 会在 nativeShutdown 后 1.5 秒把宿主重新拉起来。 */
+    public synchronized void stopPump() {
+        wanted = false;
+        pumping = false;
+        main.removeCallbacks(pump);
     }
 
     @Override

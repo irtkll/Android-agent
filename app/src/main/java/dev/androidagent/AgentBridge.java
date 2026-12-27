@@ -174,6 +174,10 @@ public final class AgentBridge {
     public static native boolean nativeApplyConfig(String json);
     public static native String nativeCommand(String name, String args);
     public static native String nativeDeviceTool(String tool, String args);
+    /** 同 nativeDeviceTool，但限制宿主等待时间；设置页状态查询用它避免卡死。 */
+    public static native String nativeDeviceToolTimeout(String tool,
+                                                        String args,
+                                                        int timeoutSec);
     public static native boolean nativeInitialized();
     public static native boolean nativePidAlive(long pid);
     public static native String nativeList(String kind);
@@ -183,6 +187,7 @@ public final class AgentBridge {
     public static native boolean nativeRenameSession(String id, String title);
     public static native String nativeCurrentSession();
     public static native String nativeJobs();
+    public static native String nativeToolTasks();
     public static native String nativeJobOutput(String id, long offset);
     public static native boolean nativeJobKill(String id);
     public static native boolean nativeDropLastTurn(String 跳过内容);

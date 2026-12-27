@@ -64,6 +64,9 @@ final class SenseSettingsController {
         if (摘要 == null) {
             return;
         }
+        /* 先用缓存/默认状态点亮总开关，再异步读状态。设备工具被长任务
+         * 占住时（状态查询最长等 20 秒），不能整页停在灰置的“检测中…”。 */
+        应用开关状态();
         final int 代 = ++刷新代;
         摘要.setText("感知状态：检测中…");
         new Thread(() -> {
@@ -72,25 +75,37 @@ final class SenseSettingsController {
             String 插件JSON = AgentBridge.nativePlugins();
             boolean 插件状态可用 = 插件列表有效(插件JSON);
             boolean 启用的插件 = 插件已启用(插件JSON, "device.sense");
+            /* 宿主刚启动时插件列表可能还没加载完，device.sense 会短暂显示
+             * 未启用。重试一次再下结论，避免设置页误报并灰掉开关。 */
+            if (插件状态可用 && !启用的插件) {
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException 中断) {
+                    Thread.currentThread().interrupt();
+                }
+                String 重试JSON = AgentBridge.nativePlugins();
+                if (插件列表有效(重试JSON)) {
+                    插件JSON = 重试JSON;
+                    启用的插件 = 插件已启用(插件JSON, "device.sense");
+                }
+            }
+            /* 读不到插件列表只说明宿主繁忙，不能据此判定 device.sense
+             * 被停用；只有列表有效且明确关闭时才置 false。 */
+            boolean 新插件已启用 = 插件状态可用 ? 启用的插件 : true;
             String 感知文本 = 结果.错误 == null
-                    ? 格式化状态(结果.数据)
+                    ? 格式化状态(结果.数据, 新插件已启用)
                     : "感知状态读取失败：" + 结果.错误;
+            final String 最终文本 = 感知文本;
             宿主.runOnUiThread(() -> {
                 if (代 != 刷新代 || 宿主.isFinishing() ||
                         宿主.isDestroyed()) {
                     return;
                 }
                 if (摘要 != null) {
-                    摘要.setText(感知文本);
+                    摘要.setText(最终文本);
                 }
                 最近权限数据 = 结果.数据;
-                if (插件状态可用) {
-                    插件已启用 = 启用的插件;
-                } else if (AgentRuntimeHost.senseEnabled(宿主)) {
-                    /* 宿主正在启动时插件列表读不到，不要因此把用户已打开的
-                     * 感知显示成关闭。 */
-                    插件已启用 = true;
-                }
+                插件已启用 = 新插件已启用;
                 应用开关状态();
             });
         }, "settings-permissions").start();
@@ -469,7 +484,7 @@ final class SenseSettingsController {
         }, "sense-master").start();
     }
 
-    private String 格式化状态(JSONObject 数据) {
+    private String 格式化状态(JSONObject 数据, boolean 插件可用) {
         if (数据 == null) {
             return "感知状态：不可用";
         }
@@ -534,7 +549,7 @@ final class SenseSettingsController {
         文本.append('\n').append("运动/环境传感器：").append(传感器文本);
         文本.append('\n').append("Root：")
                 .append(root可用 ? "可用" : "不可用");
-        if (!插件已启用) {
+        if (!插件可用) {
             文本.append('\n').append(
                     "插件：device.sense 未启用（感知工具不可用，请在插件管理启用）");
         }

@@ -60,6 +60,9 @@ typedef struct stream_ctx {
     bool 收到消息开始;
     bool 错误标志;
     bool 见缓存字段;
+    /* 完成用量 会把缓存令牌合并进输入令牌；断流路径会从"构建部分消息"和
+     * "错误返回"两处调用它，必须只结算一次，否则输入令牌虚高。 */
+    bool 用量已完成;
     /* 一次响应里出现多个 thinking 块时，单个消息结构无法保存每块的签名；
      * 保留文本用于展示，但回传时丢弃 thinking，避免 invalid signature。 */
     bool 多推理块;
@@ -598,10 +601,8 @@ static char *构建请求JSON(const anthropic_state *状态,
             成功 = false;
         }
     }
-    if (成功 && !有思考 && 配置 && 配置->温度 >= 0.0 &&
-        !yyjson_mut_obj_add_real(文档, 根, "temperature", 配置->温度)) {
-        成功 = false;
-    }
+    /* 不发送 temperature：新版 Claude（如 Sonnet 5）已弃用该参数，网关
+     * 会直接返回 400 validation error；旧版不传也使用模型默认值。 */
 
     size_t 长度 = 0;
     char *JSON = NULL;
@@ -1001,6 +1002,11 @@ static void 完成用量(stream_ctx *流)
     if (!流) {
         return;
     }
+    /* 幂等：构建部分消息和错误返回都会走到这里。 */
+    if (流->用量已完成) {
+        return;
+    }
+    流->用量已完成 = true;
     流->完成时间 = (uint64_t)当前毫秒();
     if (流->开始时间 > 0 && 流->完成时间 >= 流->开始时间) {
         流->用量.总时长毫秒 =

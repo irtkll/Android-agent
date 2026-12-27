@@ -1715,6 +1715,17 @@ static ag_message_list *JSONL会话消息(void *状态)
     return 会话 ? &会话->消息列表 : NULL;
 }
 
+static void JSONL会话标记重写(void *状态)
+{
+    jsonl_session *会话 = (jsonl_session *)状态;
+    if (!会话 || atomic_load(&会话->已删除)) {
+        return;
+    }
+    pthread_mutex_lock(&会话->锁);
+    会话->需要重写 = true;
+    pthread_mutex_unlock(&会话->锁);
+}
+
 static void JSONL会话重置(void *状态)
 {
     jsonl_session *会话 = (jsonl_session *)状态;
@@ -1824,6 +1835,7 @@ static ag_session *JSONL会话工厂(const ag_config *配置, ag_error *错误)
         .消息列表 = JSONL会话消息,
         .重置 = JSONL会话重置,
         .同步 = JSONL会话同步,
+        .标记重写 = JSONL会话标记重写,
         .压缩 = JSONL会话压缩,
         .分叉 = JSONL会话分叉,
         .销毁 = JSONL会话销毁,

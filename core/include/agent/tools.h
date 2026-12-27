@@ -30,6 +30,9 @@ typedef struct ag_tool_spec {
     bool 可附加媒体;
     /* 工具可能删除/覆盖数据或执行任意命令；自主模式在执行前要求确认。 */
     bool 破坏性;
+    /* 必须在当前回合内完成（如 ask_user 等待用户回答），不进入 2 秒
+     * 后台窗口。 */
+    bool 始终同步;
 } ag_tool_spec;
 
 static inline bool 工具已启用(const ag_tool_spec *规格, const ag_config *配置)

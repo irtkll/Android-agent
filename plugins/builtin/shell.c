@@ -3,7 +3,6 @@
 #include "agent/workspace.h"
 #include "agent/runtime.h"
 #include "agent/session_runtime.h"
-#include "agent/jobs.h"
 #include "插件宿主/trace.h"
 #include "tool_common.h"
 
@@ -37,13 +36,12 @@ static const ag_tool_spec 外壳工具表[] = {
         .名称 = "shell_run",
         .描述 = "Run a shell command with the workspace as the current directory. "
                        "Returns status, exit_code, and separated stdout/stderr. "
-                       "Set background=true to start a managed background job "
-                       "and return immediately; use job_status/job_output/job_kill.",
+                       "The agent loop moves long-running commands to the "
+                       "background automatically after 2 seconds.",
         .参数JSON =
             "{\"type\":\"object\",\"properties\":{"
             "\"command\":{\"type\":\"string\",\"description\":\"POSIX shell command\"},"
-            "\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Default 30, max 120\"},"
-            "\"background\":{\"type\":\"boolean\",\"description\":\"Run as a managed background job\"}"
+            "\"timeout_sec\":{\"type\":\"integer\",\"description\":\"Default 30, max 120\"}"
             "},\"required\":[\"command\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = true,
@@ -87,26 +85,6 @@ static bool 已取消(const ag_tool_exec *执行)
     return 执行 && 执行->取消检查 && 执行->取消检查(执行->取消用户);
 }
 
-typedef struct 后台任务请求 {
-    const char *工作区;
-    const char *命令;
-    const char *会话标识;
-    char *任务标识;
-    size_t 容量;
-} 后台任务请求;
-
-static int 启动后台任务回调(const void *接口, void *用户, ag_error *错误)
-{
-    const ag_jobs_ops *操作 = (const ag_jobs_ops *)接口;
-    后台任务请求 *请求 = (后台任务请求 *)用户;
-    if (!操作 || !操作->启动 || !请求) {
-        设置错误(错误, AG_ERR_UNSUPPORTED, "jobs service unavailable");
-        return AG_ERR_UNSUPPORTED;
-    }
-    return 操作->启动(NULL, 请求->工作区, 请求->命令, 请求->会话标识,
-                      请求->任务标识, 请求->容量, 错误);
-}
-
 typedef struct 进程归属请求 {
     const char *工作区;
     const char *会话标识;
@@ -148,7 +126,6 @@ static int 运行Shell(shell_state *外壳状态, const char *参数, ag_tool_ou
     }
     const char *命令 = 取字符串参数(文档, "command", NULL);
     int64_t 超时秒数 = 取整数参数(文档, "timeout_sec", 30);
-    bool 后台执行 = 取布尔参数(文档, "background", false);
     if (!命令 || !*命令) {
         yyjson_doc_free(文档);
         return 工具错误(输出, "shell_run requires a command");
@@ -166,38 +143,6 @@ static int 运行Shell(shell_state *外壳状态, const char *参数, ag_tool_ou
         工作区 = ".";
     }
     const char *会话标识 = 运行时会话标识();
-    if (后台执行) {
-        char 任务标识[AG_JOB_ID_MAX];
-        后台任务请求 请求 = {
-            .工作区 = 工作区,
-            .命令 = 命令,
-            .会话标识 = 会话标识,
-            .任务标识 = 任务标识,
-            .容量 = sizeof(任务标识),
-        };
-        ag_error 后台错误;
-        清空错误(&后台错误);
-        int 后台结果 = 调用插件接口(
-            执行->插件上下文, "jobs", "jobs",
-            启动后台任务回调, &请求, &后台错误);
-        yyjson_doc_free(文档);
-        if (后台结果 != AG_OK) {
-            return 工具错误(输出, "%s",
-                           后台错误.消息[0] ? 后台错误.消息
-                                            : "cannot start background job");
-        }
-        char *文本 = 格式化输出(
-            "background job started: %s\n"
-            "log: %s/.agent/jobs/%s.log\n"
-            "Use job_status, job_output and job_kill to manage it.",
-            任务标识, 工作区, 任务标识);
-        if (!文本) {
-            设置错误(错误, AG_ERR_NOMEM, "out of memory");
-            return AG_ERR_NOMEM;
-        }
-        工具文本(输出, 文本);
-        return AG_OK;
-    }
     bool 已登记进程 = false;
 
     int 标准输出[2];
@@ -527,7 +472,7 @@ static int Shell插件应用(ag_context 上下文, const char *配置JSON,
 }
 
 static const char *const Shell可选依赖[] = {
-    "jobs", "session.runtime", NULL,
+    "session.runtime", NULL,
 };
 
 const ag_plugin_v2 ag_plugin_shell = {

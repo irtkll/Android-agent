@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <time.h>
 
 typedef struct 请求节点 请求节点;
@@ -48,6 +49,7 @@ typedef struct 前端状态 {
     int 监听;
     int 锁;
     bool 服务模式;
+    uid_t 允许UID; /* root 宿主只接受 App UID 连接；0 表示不校验 */
     bool 已初始化;
     pthread_t 接受线程;
     pthread_t 读线程;
@@ -120,6 +122,8 @@ int 运行时读取模型配置(const char *工作区, const char *标识,
 int 运行时设置模型配置(const char *工作区, const char *标识,
                        const char *档案, const char *思考, ag_error *错误);
 int 运行时删除模型配置(const char *工作区, const char *标识, ag_error *错误);
+char *运行时工具任务列表(const char *工作区, const char *标识,
+                          ag_error *错误);
 ag_agent *运行时代理(const char *工作区, const char *标识);
 void 运行时事件回调(void *用户, const char *会话, const ag_event *事件);
 void 运行时完成回调(void *用户, const char *会话, int 结果码,

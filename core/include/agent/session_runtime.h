@@ -81,6 +81,11 @@ typedef struct ag_session_runtime_ops {
     /* 把 diff 等界面事件追加到指定会话日志（不进入模型上下文）。 */
     int (*追加界面事件)(void *状态, const char *工作区, const char *会话标识,
                         const char *JSON, ag_error *错误);
+
+    /* 列出本会话的后台工具调用，供 UI 后台任务面板展示。返回 JSON 数组
+     * 字符串，调用方 free。 */
+    char *(*工具任务列表)(void *状态, const char *工作区,
+                          const char *会话标识, ag_error *错误);
 } ag_session_runtime_ops;
 
 typedef struct ag_session_runtime_binding {

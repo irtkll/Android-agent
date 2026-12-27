@@ -46,6 +46,10 @@ int 调用插件接口(ag_context 调用者, const char *需求ID, const char *�
                   ag_plugin_interface_call_fn 调用, void *用户,
                   ag_error *错误);
 
+/* 临时压低当前线程后续同步插件调用的超时（0 恢复默认 120 秒）。
+ * 控制面状态查询用它避免被长工具/繁忙插件拖住自己的分发线程。 */
+void 设置插件调用超时(int 超时毫秒);
+
 #ifdef __cplusplus
 }
 #endif

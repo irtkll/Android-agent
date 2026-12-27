@@ -91,7 +91,7 @@ public final class JobsSheet {
         titles.addView(title);
 
         TextView subtitle = UiStyle.文本(context,
-                "shell_run background=true", 12f, onSurfaceVariant);
+                "运行超过 2 秒的工具会自动转入后台", 12f, onSurfaceVariant);
         titles.addView(subtitle);
 
         android.widget.ImageButton refresh = UiStyle.图标按钮(context,
@@ -131,7 +131,8 @@ public final class JobsSheet {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         空状态 = new TextView(context);
-        空状态.setText("还没有后台任务。\n让模型用 shell_run background=true 启动。");
+        空状态.setText("还没有后台工具。\n"
+                + "运行超过 2 秒的工具会自动显示在这里。");
         空状态.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         空状态.setTextColor(onSurfaceVariant);
         空状态.setGravity(Gravity.CENTER);
@@ -177,20 +178,13 @@ public final class JobsSheet {
         }
         刷新中 = true;
         main.removeCallbacks(刷新任务);
-        List<String> 展开 = new ArrayList<>(展开任务);
         执行器.execute(() -> {
             String JSON = "[]";
             Map<String, String> 输出 = new HashMap<>();
             try {
-                String 当前 = AgentBridge.nativeJobs();
-                if (当前 != null && !当前.isEmpty()) {
-                    JSON = 当前;
-                }
-                for (String 标识 : 展开) {
-                    String 文本 = AgentBridge.nativeJobOutput(标识, 0);
-                    if (文本 != null) {
-                        输出.put(标识, 文本);
-                    }
+                String 工具 = AgentBridge.nativeToolTasks();
+                if (工具 != null && !工具.isEmpty()) {
+                    JSON = 工具;
                 }
             } catch (Throwable 忽略) {
             }
@@ -256,9 +250,11 @@ public final class JobsSheet {
                 com.google.android.material.R.attr.colorTertiary, 0xFFF4C77B);
 
         String 标识 = 任务.optString("id", "");
+        boolean 是工具 = "tool".equals(任务.optString("kind", ""));
         boolean 运行中 = 任务.optBoolean("running", false);
         boolean 已取消 = 任务.optBoolean("cancelled", false);
         boolean 已完成 = 任务.optBoolean("completed", false);
+        boolean 工具错误 = 是工具 && 任务.optBoolean("error", false);
         int 退出码 = 任务.optInt("exit_code", -1);
         String 状态;
         int 状态色;
@@ -268,12 +264,15 @@ public final class JobsSheet {
         } else if (已取消) {
             状态 = "已取消";
             状态色 = 警告色;
-        } else if (已完成 && 退出码 == 0) {
-            状态 = "完成";
-            状态色 = 成功色;
-        } else if (已完成) {
+        } else if (工具错误 || (!是工具 && 已完成 && 退出码 != 0)) {
             状态 = "失败";
             状态色 = error;
+        } else if (已完成) {
+            状态 = "完成";
+            状态色 = 成功色;
+        } else if (是工具) {
+            状态 = "未知";
+            状态色 = onSurfaceVariant;
         } else {
             状态 = "未知";
             状态色 = onSurfaceVariant;
@@ -317,6 +316,9 @@ public final class JobsSheet {
         int 换行 = 命令.indexOf('\n');
         if (换行 >= 0) {
             命令 = 命令.substring(0, 换行);
+        }
+        if (是工具) {
+            命令 = "工具 " + 任务.optString("tool", "后台工具");
         }
         标题.setText(TextUtils.isEmpty(命令) ? "（无命令）" : 命令);
         标题.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -372,7 +374,7 @@ public final class JobsSheet {
         });
         操作.addView(输出按钮);
 
-        if (运行中) {
+        if (运行中 && !是工具) {
             TextView 终止按钮 = 动作按钮("终止", error);
             终止按钮.setOnClickListener(v -> {
                 执行器.execute(() -> {
@@ -406,7 +408,12 @@ public final class JobsSheet {
             输出参数.topMargin = (int) (4 * density);
             String 原始 = 任务输出.get(标识);
             String 文本 = "加载输出…";
-            if (原始 != null) {
+            if (是工具) {
+                文本 = 任务.optString("output", "");
+                文本 = 文本.isEmpty()
+                        ? "（暂无输出）"
+                        : ToolOutputRenderer.渲染(context, 文本).toString();
+            } else if (原始 != null) {
                 try {
                     JSONObject 输出对象 = new JSONObject(原始);
                     if (输出对象.has("error")) {

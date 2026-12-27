@@ -2001,14 +2001,47 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         entry.pending = false;
     }
 
+    /* 后台结果可能在 UI 重建后才到达；没有 tool_start 卡片时补一张，
+     * 否则轨迹里只看得到错误文字、看不到工具卡片。 */
+    private void 确保轨迹工具(int step, String callId, String name,
+                               String args) {
+        if (callId == null || callId.isEmpty() || name == null ||
+                name.isEmpty()) {
+            return;
+        }
+        for (TraceEntry entry : 轨迹项) {
+            if (entry.type == TraceEntry.TOOL && callId.equals(entry.callId)) {
+                return;
+            }
+        }
+        for (TraceEntry entry : 轨迹待配对工具) {
+            if (callId.equals(entry.callId)) {
+                return;
+            }
+        }
+        TraceEntry 工具轨迹 = TraceEntry.tool(step, callId, name, args);
+        工具轨迹.pending = false;
+        轨迹项.add(工具轨迹);
+    }
+
     private void 完成轨迹工具(String callId, String result, boolean error,
-                               long durationMs) {
-        TraceEntry target = null;
+                               long durationMs) {        TraceEntry target = null;
         if (callId != null && !callId.isEmpty()) {
             for (TraceEntry entry : 轨迹待配对工具) {
                 if (callId.equals(entry.callId)) {
                     target = entry;
                     break;
+                }
+            }
+            /* 后台工具可能在 done 时已被标成“未返回结果”，结果晚到时
+             * 仍要回到原卡片，而不是新建一张或直接丢掉。 */
+            if (target == null) {
+                for (TraceEntry entry : 轨迹项) {
+                    if (entry.type == TraceEntry.TOOL &&
+                            callId.equals(entry.callId)) {
+                        target = entry;
+                        break;
+                    }
                 }
             }
         }
@@ -2039,9 +2072,6 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
     private TraceEntry 开始轨迹模型(int step) {
         if (轨迹当前模型 != null) {
             轨迹当前模型.pending = false;
-        }
-        if (!轨迹待配对工具.isEmpty()) {
-            标记未完成轨迹工具("（未返回结果）");
         }
         轨迹模型序号++;
         TraceEntry model = TraceEntry.model(轨迹模型序号, step,
@@ -2395,10 +2425,19 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
 
     private void 启动排队发送() {
         停止后消息 请求 = 待发送消息;
-        待发送消息 = null;
         if (请求 == null || isFinishing() || isDestroyed()) {
+            待发送消息 = null;
             return;
         }
+        if (!发送前置检查()) {
+            /* 排队期间配置或工作区变了：把消息还给输入框，别静默丢弃。 */
+            待发送消息 = null;
+            input.setText(请求.text);
+            更新发送按钮状态();
+            更新状态("就绪");
+            return;
+        }
+        待发送消息 = null;
         旧回合未收尾 = false;
         停止等待 = false;
         stopping = false;
@@ -2458,6 +2497,28 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
     }
 
+    /** 所有发送路径的公共前置检查：API Key 与工作区。排队发送（旧回合还没
+     * 收尾）原来跳过这套检查，消息先入队、回合结束后才失败，等于白丢一条
+     * 用户消息，所以统一提到最前面。 */
+    private boolean 发送前置检查() {
+        String 密钥 = config == null ? "" : config.optString("api_key", "");
+        if (密钥.isEmpty()) {
+            JSONObject 当前档案 = currentProfile();
+            if (当前档案 != null) {
+                密钥 = 当前档案.optString("api_key", "");
+            }
+        }
+        if (密钥.isEmpty()) {
+            addError("API Key 为空，请在设置中填写后再发送");
+            return false;
+        }
+        if (!同步宿主工作区()) {
+            addError("当前项目工作区不可用，请重新选择项目");
+            return false;
+        }
+        return true;
+    }
+
     void send() {
         if (命令执行中) return;
         chat.continuing = false;
@@ -2465,17 +2526,19 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         String 输入文本 = input.getText() == null ? ""
                 : input.getText().toString().trim();
         boolean 有附件输入 = !附件列表.isEmpty();
+        if (输入文本.isEmpty() && !有附件输入) {
+            return;
+        }
+        /* API Key / 工作区检查必须在所有发送分支之前：排队发送和运行中插入
+         * 原来各走各的路径，会把注定失败的消息先塞进队列或会话。 */
+        if (!发送前置检查()) {
+            return;
+        }
         if (旧回合未收尾) {
-            if (输入文本.isEmpty() && !有附件输入) {
-                return;
-            }
             排队停止后发送(输入文本, 有附件输入);
             return;
         }
         if (running) {
-            if (输入文本.isEmpty() && !有附件输入) {
-                return;
-            }
             发送中插入(输入文本, 有附件输入);
             return;
         }
@@ -2502,21 +2565,6 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             String 名称 = 空格 < 0 ? 命令文本 : 命令文本.substring(0, 空格);
             String 参数 = 空格 < 0 ? "" : 命令文本.substring(空格 + 1).trim();
             executeCommand(名称, 参数);
-            return;
-        }
-        String 密钥 = config == null ? "" : config.optString("api_key", "");
-        if (密钥.isEmpty()) {
-            JSONObject 当前档案 = currentProfile();
-            if (当前档案 != null) {
-                密钥 = 当前档案.optString("api_key", "");
-            }
-        }
-        if (密钥.isEmpty()) {
-            addError("API Key 为空，请在设置中填写后再发送");
-            return;
-        }
-        if (!同步宿主工作区()) {
-            addError("当前项目工作区不可用，请重新选择项目");
             return;
         }
         if (草稿会话) {
@@ -3660,7 +3708,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         }
         取消授权 = true;
         AgentNotifications.清除权限请求(this);
-        main.post(() -> {
+        Runnable 收尾 = () -> {
             if (对话框 != null && 对话框.isShowing()) {
                 对话框.dismiss();
             }
@@ -3679,7 +3727,15 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             if (提问闩锁 != null) {
                 提问闩锁.countDown();
             }
-        });
+        };
+        /* onDestroy 在主线程调用本方法后马上 nativeShutdown；后者会 join
+         * 正卡在 latch.await 的回调线程。如果再 post 到主线程，countDown
+         * 永远等不到，形成最长 5 分钟的 ANR 死锁。 */
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            收尾.run();
+        } else {
+            main.post(收尾);
+        }
     }
 
     private void addError(String text) {
@@ -3861,8 +3917,11 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
                     boolean error = event.optBoolean("error");
                     int 步 = event.optInt("step", 0);
                     long 工具耗时 = event.optLong("duration_ms", -1);
-                    完成轨迹工具(event.optString("call_id", ""), result, error,
-                            工具耗时);
+                    String 调用标识 = event.optString("call_id", "");
+                    确保轨迹工具(步, 调用标识,
+                            event.optString("tool", ""),
+                            event.optString("args", "{}"));
+                    完成轨迹工具(调用标识, result, error, 工具耗时);
                     轨迹需要刷新 = true;
                     int 输出索引 = messages.size();
                     ChatReducer.apply(chat, ChatEvent.toolEnd(
@@ -4403,7 +4462,7 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
             对话框.show();
         });
         try {
-            if (!latch.await(5, TimeUnit.MINUTES)) {
+            if (!latch.await(30, TimeUnit.MINUTES)) {
                 return null;
             }
         } catch (InterruptedException e) {
@@ -5094,9 +5153,12 @@ public final class NativeAgentActivity extends AppCompatActivity implements Agen
         AndroidUiHost.detachAll();
         取消授权对话框();
         命令执行器.shutdownNow();
-        if (!"root".equals(AgentRuntimeHost.mode(this)) &&
+        boolean 需关闭宿主 = !"root".equals(AgentRuntimeHost.mode(this)) &&
                 !(AgentRuntimeHost.backgroundEnabled(this) &&
-                  AgentForegroundService.running)) {
+                  AgentForegroundService.running);
+        if (需关闭宿主) {
+            /* 先停止 pump，否则 nativeShutdown 后 1.5 秒又被自动拉起。 */
+            AgentRuntimeHost.get().stopPump();
             AgentBridge.nativeShutdown();
         }
         super.onDestroy();

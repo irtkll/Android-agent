@@ -32,6 +32,7 @@ typedef enum 运行时请求类型 {
     运行时请求_删除模型配置,
     运行时请求_重建空闲,
     运行时请求_槽数量,
+    运行时请求_工具任务列表,
 } 运行时请求类型;
 
 typedef struct 运行时请求 {
@@ -53,6 +54,7 @@ typedef struct 运行时请求 {
     bool 布尔值;
     size_t 数量;
     ag_agent *代理;
+    char *返回JSON;
 } 运行时请求;
 
 static int 运行时门回调(const ag_session_runtime_ops *操作, void *服务状态,
@@ -122,6 +124,13 @@ static int 运行时门回调(const ag_session_runtime_ops *操作, void *服务
     case 运行时请求_槽数量:
         请求->数量 = 操作->槽数量 ? 操作->槽数量(服务状态) : 0;
         return AG_OK;
+    case 运行时请求_工具任务列表:
+        if (!操作->工具任务列表) return AG_ERR_UNSUPPORTED;
+        请求->返回JSON = 操作->工具任务列表(
+            服务状态, 请求->工作区, 请求->会话标识, 错误);
+        return 请求->返回JSON ? AG_OK
+                              : (错误 && 错误->代码 ? 错误->代码
+                                                    : AG_ERR_IO);
     }
     设置错误(错误, AG_ERR_INVALID, "unknown runtime request");
     return AG_ERR_INVALID;
@@ -293,6 +302,22 @@ int 运行时删除模型配置(const char *工作区, const char *标识,
         .会话标识 = 标识,
     };
     return 执行运行时请求(&请求, 错误);
+}
+
+char *运行时工具任务列表(const char *工作区, const char *标识,
+                          ag_error *错误)
+{
+    运行时请求 请求 = {
+        .类型 = 运行时请求_工具任务列表,
+        .工作区 = 工作区,
+        .会话标识 = 标识,
+    };
+    int 结果码 = 执行运行时请求(&请求, 错误);
+    if (结果码 != AG_OK) {
+        free(请求.返回JSON);
+        return NULL;
+    }
+    return 请求.返回JSON;
 }
 
 /* ---------- 事件回调 ---------- */

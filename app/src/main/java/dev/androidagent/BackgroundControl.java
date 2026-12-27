@@ -65,6 +65,9 @@ public final class BackgroundControl {
                 return 结果(true, 状态(context));
             }
             if ("stop_host".equals(操作)) {
+                /* 先停 pump；否则 nativeShutdown 后自动重启逻辑会把宿主
+                 * 重新拉起来。 */
+                AgentRuntimeHost.get().stopPump();
                 new Handler(Looper.getMainLooper()).postDelayed(
                         AgentBridge::nativeShutdown, 300);
                 return 结果(true, 状态(context));

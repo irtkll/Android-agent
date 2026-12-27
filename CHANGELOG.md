@@ -1,5 +1,16 @@
 # 变更清单（2026-11-06）
 
+## 慢调用不占分发线程，后台工具续跑与宿主加固（0.7.27，2026-12-27）
+
+- 版本 0.7.27（versionCode 94）。
+- 进程插件 SDK 的 `agent.tool/execute` 改为延迟回复 + 工作线程执行（并发上限 16），分发线程立即返回；工作线程发往宿主的事件先入有界出站队列，由 SDK 主线程发送。响应超 IPC 上限或依赖边停用时立即回错误，不再等满 120 秒。
+- 新增 `设置插件调用超时`：控制面状态查询用短超时（3 秒 / 2 秒 / App 侧 20 秒），不被长工具拖住；`ask_user` 与 `agent.tool/execute` 放宽到 30 分钟，提问工具标记 `始终同步`，不进入 2 秒后台窗口。
+- `agent.react` 用 `结果代` 替代 `运行代数` 判定后台结果；续跑改由 `session-runtime` 起正式回合，并补回合收尾的挂起位与消息配对；后台工具面板改读 `tool_tasks` / `ReAct列出工具输出`，移除 `jobs` 插件与 `shell_run background=true`。
+- `session.history_chunk` 按 512 KiB 分块返回长历史；`agent.domain add_tool` 补传 `destructive` / `always_sync` / `enabled`；`session_runtime` 排队消息遇 `AG_ERR_LIMIT` 重试、代理销毁放到解锁后避免死锁。
+- 检查点恢复改为先复制后清理，自动检查点只保留最近 20 个；Anthropic 不再发送 `temperature` 且 `完成用量` 幂等；`fs_edit` 超长路径报明确错误；设备助手探测加 45 秒总预算。
+- Android：`frontend_android` 加 5 秒发送超时、`SO_PEERCRED` UID 校验和 `0600` 权限；JNI `查询宿主版本` 按请求 id 跳过事件帧、超时不再误杀宿主，启动前回收遗留宿主并校验 `/proc/<pid>/cmdline`；提问等待放宽到 30 分钟；`AgentRuntimeHost.stopPump` 防止关闭后自动重启；发送前置检查统一到所有发送分支；主线程直接执行授权收尾避免 ANR。
+- 测试 34/34 通过，新增双慢工具、同步慢工具、迟到结果、无上下文不续跑、大响应与历史分块等用例。
+
 ## 无线端口漂移自动重连与闹钟权限（0.7.25，2026-12-04）
 
 - 版本 0.7.25（versionCode 92）。

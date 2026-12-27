@@ -8,7 +8,6 @@
     {"id": "tools.shell", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_shell.so"},
     {"id": "tools.device", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_tools_device.so",
      "config": {"backend": "adb"}},
-    {"id": "jobs", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_jobs.so"},
     {"id": "skills", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_skills.so"},
     {"id": "mcp", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_mcp.so"},
     {"id": "observe", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_observe.so"},

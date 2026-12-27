@@ -53,6 +53,8 @@ static const ag_tool_spec 提问工具表[] = {
             "},\"required\":[\"question\"],\"additionalProperties\":false}",
         .只读 = true,
         .需要授权 = false,
+        /* 用户回答可能超过 2 秒；必须保持回合运行，不能转后台。 */
+        .始终同步 = true,
     },
 };
 
@@ -136,6 +138,9 @@ static int 询问用户工具(void *状态, const char *参数JSON,
     };
     ag_error 询问错误;
     清空错误(&询问错误);
+    /* 用户回答可能很久；默认 120 秒会先失败。这里只影响本线程的同步
+     * 插件调用，返回后恢复默认。 */
+    设置插件调用超时(30 * 60 * 1000);
     int 结果码 = 调用插件接口(
         执行->插件上下文, "frontend.android",
         "user-input", 提问调用, &参数, &询问错误);
@@ -147,6 +152,7 @@ static int 询问用户工具(void *状态, const char *参数JSON,
             执行->插件上下文, "frontend.desktop",
             "user-input", 提问调用, &参数, &询问错误);
     }
+    设置插件调用超时(0);
     free(问题副本);
     free(占位副本);
     free(选项JSON);

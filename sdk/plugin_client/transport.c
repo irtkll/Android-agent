@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -16,6 +17,8 @@
 #define 默认调用超时毫秒 120000
 #define 宿主标识高位 0x4000000000000000ull
 #define 单次泵上限 256
+#define 宿主出站上限数量 256u
+#define 宿主出站上限字节 (8u * 1024u * 1024u)
 
 typedef struct 待响应 {
     uint64_t 标识;
@@ -60,6 +63,24 @@ typedef struct 边请求 {
     struct 边请求 *下一个;
 } 边请求;
 
+/* 延迟回复：处理器（工具执行）把结果交给工作线程后立即返回，由工作线程
+ * 通过 传输_回复调用 发送方法结果，SDK 分发线程不再被慢工具占住。 */
+typedef struct 延迟调用 {
+    uint64_t 标识;
+    uint32_t 边索引;
+    struct 延迟调用 *下一个;
+} 延迟调用;
+
+/* 工作线程不能直接写 SDK 的宿主发送队列：SDK 是单线程模型，主线程
+ * 回复宿主调用时也在写同一个 SPSC 环。工作线程产生的通知先入这里，
+ * 由 SDK 主线程的泵统一发送。 */
+typedef struct 宿主出站 {
+    struct 宿主出站 *下一个;
+    uint64_t 标识;
+    size_t 长度;
+    unsigned char 数据[];
+} 宿主出站;
+
 struct 插件传输 {
     插件SDK *sdk;
     char 标识[进程调用_标识最大];
@@ -78,11 +99,23 @@ struct 插件传输 {
     uint64_t 下一标识;
     pthread_mutex_t 宿主锁;
     pthread_mutex_t 宿主发送锁;
+    pthread_mutex_t 延迟锁;
+    延迟调用 *延迟表;
+    pthread_mutex_t 出站锁;
+    宿主出站 *出站头;
+    宿主出站 *出站尾;
+    size_t 出站字节;
+    size_t 出站数量;
     atomic_bool 已启用;
     atomic_bool 正在停止;
     传输事件_fn 事件处理;
     void *事件用户;
 };
+
+static _Thread_local uint64_t 入站调用标识;
+static _Thread_local uint32_t 入站边索引;
+static _Thread_local bool 入站已延迟;
+
 
 static void 时间加毫秒(struct timespec *时间, int 毫秒)
 {
@@ -116,8 +149,11 @@ static bool 边已失败(const 边条目 *边)
     if (!边 || !边->边.共享区 || !边->边.共享区->控制) {
         return false;
     }
-    return atomic_load_explicit(&边->边.共享区->控制->状态,
-                                memory_order_acquire) == 进程状态_失败;
+    uint32_t 状态 = atomic_load_explicit(&边->边.共享区->控制->状态,
+                                          memory_order_acquire);
+    /* 正常停用和崩溃都必须让等待方立即失败；只认“失败”会把停用场景
+     * 拖成 120 秒超时。 */
+    return 状态 == 进程状态_失败 || 状态 == 进程状态_停止;
 }
 
 static void 失败边等待(插件传输 *传输, uint32_t 边索引)
@@ -441,6 +477,113 @@ static bool 发送边结果(插件传输 *传输, 边条目 *边, uint64_t 标�
     return 发送边数据(传输, 边, &项, 数据, 长度);
 }
 
+/* 大结果发不出去时用一个小错误结果兜底。否则对端既收不到数据，也收不到
+ * 错误，只能等满默认调用超时（120 秒）。 */
+static void 发送边错误结果(插件传输 *传输, 边条目 *边, uint64_t 标识,
+                         int32_t 状态, const char *消息)
+{
+    char 文本[256];
+    文本[0] = '\0';
+    if (消息 && *消息) {
+        snprintf(文本, sizeof(文本), "%s", 消息);
+    }
+    if (发送边结果(传输, 边, 标识, 状态, 文本, strlen(文本))) {
+        return;
+    }
+    (void)发送边结果(传输, 边, 标识, 状态, NULL, 0);
+    fprintf(stderr, "plugin transport: cannot deliver result for call %llu\n",
+            (unsigned long long)标识);
+}
+
+uint64_t 传输_当前入站标识(插件传输 *传输)
+{
+    (void)传输;
+    return 入站调用标识;
+}
+
+/* 处理器把结果交给工作线程后调用：登记延迟回复，入站分发线程不再自动
+ * 发送方法结果，由工作线程稍后 传输_回复调用。 */
+bool 传输_延迟回复(插件传输 *传输)
+{
+    if (!传输) {
+        return false;
+    }
+    延迟调用 *项 = calloc(1, sizeof(*项));
+    if (!项) {
+        return false;
+    }
+    项->标识 = 入站调用标识;
+    项->边索引 = 入站边索引;
+    pthread_mutex_lock(&传输->延迟锁);
+    项->下一个 = 传输->延迟表;
+    传输->延迟表 = 项;
+    pthread_mutex_unlock(&传输->延迟锁);
+    入站已延迟 = true;
+    return true;
+}
+
+void 传输_取消延迟(插件传输 *传输, uint64_t 标识)
+{
+    if (!传输) {
+        return;
+    }
+    延迟调用 *前 = NULL;
+    pthread_mutex_lock(&传输->延迟锁);
+    延迟调用 *项 = 传输->延迟表;
+    while (项 && 项->标识 != 标识) {
+        前 = 项;
+        项 = 项->下一个;
+    }
+    if (项) {
+        if (前) {
+            前->下一个 = 项->下一个;
+        } else {
+            传输->延迟表 = 项->下一个;
+        }
+        free(项);
+    }
+    pthread_mutex_unlock(&传输->延迟锁);
+    入站已延迟 = false;
+}
+
+bool 传输_回复调用(插件传输 *传输, uint64_t 标识, int32_t 状态,
+                   const void *数据, size_t 长度)
+{
+    if (!传输) {
+        return false;
+    }
+    延迟调用 *前 = NULL;
+    pthread_mutex_lock(&传输->延迟锁);
+    延迟调用 *项 = 传输->延迟表;
+    while (项 && 项->标识 != 标识) {
+        前 = 项;
+        项 = 项->下一个;
+    }
+    if (项) {
+        if (前) {
+            前->下一个 = 项->下一个;
+        } else {
+            传输->延迟表 = 项->下一个;
+        }
+    }
+    pthread_mutex_unlock(&传输->延迟锁);
+    if (!项) {
+        return false;
+    }
+    bool 成功 = 项->边索引 < 传输->边数量 &&
+                发送边结果(传输, &传输->边[项->边索引], 标识, 状态,
+                           数据, 长度);
+    if (!成功 && 项->边索引 < 传输->边数量) {
+        发送边错误结果(传输, &传输->边[项->边索引], 标识,
+                   状态 == AG_OK ? AG_ERR_LIMIT : 状态,
+                   状态 == AG_OK
+                        ? "response exceeds plugin IPC limit"
+                        : "delayed reply could not be delivered");
+    }
+    free(项);
+    return 成功;
+}
+
 static uint64_t 取标识(插件传输 *传输)
 {
     pthread_mutex_lock(&传输->等待锁);
@@ -605,28 +748,42 @@ static bool 解析入站(插件传输 *传输, 边条目 *边, const 进程项 *
     清空错误(&解码错误);
     if (!载荷 || !进程调用_解码(载荷->数据, 载荷->长度, &头, &主体,
                                   &主体长度, &解码错误)) {
-        (void)发送边结果(传输, 边, 项->调用标识, AG_ERR_INVALID, NULL, 0);
+        发送边错误结果(传输, 边, 项->调用标识, AG_ERR_INVALID,
+                    "invalid process call payload");
         return true;
     }
     if (头.调用者[0] == '\0' || strcmp(头.调用者, 边->对端) != 0 ||
         strcmp(头.目标, 传输->标识) != 0) {
-        (void)发送边结果(传输, 边, 项->调用标识, AG_ERR_PERMISSION,
-                         NULL, 0);
+        发送边错误结果(传输, 边, 项->调用标识, AG_ERR_PERMISSION,
+                    "process call identity mismatch");
         return true;
     }
     {
         ag_buf 回复;
         初始化缓冲(&回复);
         bool 是事件 = false;
+        入站调用标识 = 项->调用标识;
+        入站边索引 = 边->索引;
+        入站已延迟 = false;
         int 状态 = 传输_处理调用(传输, 头.调用者, 头.接口, 头.方法,
                                   主体, 主体长度, &回复, &是事件, 错误);
-        if (!是事件) {
+        if (!是事件 && !入站已延迟) {
             if (状态 != AG_OK && 回复.长度 == 0 && 错误 &&
                 错误->消息[0]) {
                 缓冲追加(&回复, 错误->消息, strlen(错误->消息));
             }
-            (void)发送边结果(传输, 边, 项->调用标识, 状态, 回复.数据,
-                             回复.长度);
+            if (!发送边结果(传输, 边, 项->调用标识, 状态, 回复.数据,
+                          回复.长度)) {
+                /* 响应超过 arena/队列容量时不能静默丢弃：对端会一直等
+                 * 到 120 秒超时。回一个小错误，让调用方立即失败。 */
+                发送边错误结果(
+                    传输, 边, 项->调用标识,
+                    状态 == AG_OK ? AG_ERR_LIMIT : 状态,
+                    状态 == AG_OK
+                         ? "response exceeds plugin IPC limit"
+                         : (错误 && 错误->消息[0] ? 错误->消息
+                                                  : "remote call failed"));
+            }
             if (已回复) {
                 *已回复 = true;
             }
@@ -660,6 +817,8 @@ int 传输_创建(插件SDK *sdk, const char *插件标识, 插件传输 **输�
     pthread_mutex_init(&传输->边锁, NULL);
     pthread_mutex_init(&传输->宿主锁, NULL);
     pthread_mutex_init(&传输->宿主发送锁, NULL);
+    pthread_mutex_init(&传输->延迟锁, NULL);
+    pthread_mutex_init(&传输->出站锁, NULL);
     设置跟踪接收器(传输跟踪回调, 传输);
     pthread_condattr_t 属性;
     if (pthread_condattr_init(&属性) == 0) {
@@ -743,6 +902,23 @@ void 传输_销毁(插件传输 *传输)
     pthread_mutex_destroy(&传输->等待锁);
     pthread_mutex_destroy(&传输->接口锁);
     pthread_mutex_destroy(&传输->边锁);
+    while (传输->延迟表) {
+        延迟调用 *项 = 传输->延迟表;
+        传输->延迟表 = 项->下一个;
+        free(项);
+    }
+    pthread_mutex_destroy(&传输->延迟锁);
+    pthread_mutex_lock(&传输->出站锁);
+    while (传输->出站头) {
+        宿主出站 *项 = 传输->出站头;
+        传输->出站头 = 项->下一个;
+        free(项);
+    }
+    传输->出站尾 = NULL;
+    传输->出站字节 = 0;
+    传输->出站数量 = 0;
+    pthread_mutex_unlock(&传输->出站锁);
+    pthread_mutex_destroy(&传输->出站锁);
     free(传输);
 }
 
@@ -789,26 +965,119 @@ bool 传输_已启用(const 插件传输 *传输)
                                           memory_order_acquire);
 }
 
-static bool 发送宿主请求(插件传输 *传输, const char *接口,
-                      const char *方法, const void *主体, size_t 长度,
-                      uint64_t 标识, ag_error *错误)
+static bool 入队宿主出站(插件传输 *传输, uint64_t 标识, const void *数据,
+                        size_t 长度, ag_error *错误)
+{
+    if (!传输 || (长度 && !数据)) {
+        设置错误(错误, AG_ERR_INVALID, "invalid host outbound payload");
+        return false;
+    }
+    if (长度 > 宿主出站上限字节) {
+        设置错误(错误, AG_ERR_LIMIT, "host outbound payload too large");
+        return false;
+    }
+    宿主出站 *项 = malloc(sizeof(*项) + 长度);
+    if (!项) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return false;
+    }
+    项->下一个 = NULL;
+    项->标识 = 标识;
+    项->长度 = 长度;
+    if (长度) {
+        memcpy(项->数据, 数据, 长度);
+    }
+    pthread_mutex_lock(&传输->出站锁);
+    if (传输->出站数量 >= 宿主出站上限数量 ||
+        传输->出站字节 + 长度 > 宿主出站上限字节) {
+        pthread_mutex_unlock(&传输->出站锁);
+        free(项);
+        设置错误(错误, AG_ERR_LIMIT, "host outbound queue full");
+        return false;
+    }
+    项->下一个 = NULL;
+    传输->出站字节 += 长度;
+    传输->出站数量++;
+    if (传输->出站尾) {
+        传输->出站尾->下一个 = 项;
+    } else {
+        传输->出站头 = 项;
+    }
+    传输->出站尾 = 项;
+    pthread_mutex_unlock(&传输->出站锁);
+    return true;
+}
+
+/* 只在 SDK 主线程调用：把工作线程排队的宿主通知按序发出。 */
+static void 排空宿主出站(插件传输 *传输)
+{
+    if (!传输 || !在主流(传输)) {
+        return;
+    }
+    for (;;) {
+        pthread_mutex_lock(&传输->出站锁);
+        宿主出站 *项 = 传输->出站头;
+        if (项) {
+            传输->出站头 = 项->下一个;
+            if (!传输->出站头) {
+                传输->出站尾 = NULL;
+            }
+            传输->出站字节 -= 项->长度;
+            传输->出站数量--;
+        }
+        pthread_mutex_unlock(&传输->出站锁);
+        if (!项) {
+            break;
+        }
+        bool 成功 = 插件SDK_发送(传输->sdk, 进程消息_方法调用, 项->标识,
+                                 0, 项->数据, (uint32_t)项->长度);
+        if (!成功) {
+            fprintf(stderr,
+                    "plugin transport: drop host outbound call %llu\n",
+                    (unsigned long long)项->标识);
+            完成等待(传输, 项->标识, 1, 0, AG_ERR_IO, NULL, 0);
+        }
+        free(项);
+    }
+}
+
+static bool 发送宿主请求可直发(插件传输 *传输, const char *接口,
+                            const char *方法, const void *主体, size_t 长度,
+                            uint64_t 标识, bool 允许直发, ag_error *错误)
 {
     进程调用头 头;
     进程调用头_初始化(&头, 传输->标识, 进程目标_宿主, 接口, 方法);
     ag_buf 编码;
     初始化缓冲(&编码);
     bool 成功 = 进程调用_编码(&头, 主体, 长度, &编码, 错误);
-    if (成功) {
-        pthread_mutex_lock(&传输->宿主发送锁);
-        成功 = 插件SDK_发送(传输->sdk, 进程消息_方法调用, 标识, 0,
-                            编码.数据, (uint32_t)编码.长度);
-        pthread_mutex_unlock(&传输->宿主发送锁);
-        if (!成功) {
-            设置错误(错误, AG_ERR_IO, "send host call failed");
-        }
+    if (!成功) {
+        释放缓冲(&编码);
+        return false;
+    }
+    /* 没有依赖边的插件不会收到 SDK 的空闲回调，排队的通知永远发不出去；
+     * 这种插件退化为原来的直接发送（仍受宿主发送锁保护）。 */
+    if (!在主流(传输) && !(允许直发 && 传输->边数量 == 0)) {
+        成功 = 入队宿主出站(传输, 标识, 编码.数据, 编码.长度, 错误);
+        释放缓冲(&编码);
+        return 成功;
+    }
+    pthread_mutex_lock(&传输->宿主发送锁);
+    成功 = 插件SDK_发送(传输->sdk, 进程消息_方法调用, 标识, 0,
+                        编码.数据, (uint32_t)编码.长度);
+    pthread_mutex_unlock(&传输->宿主发送锁);
+    if (!成功) {
+        设置错误(错误, AG_ERR_IO, "send host call failed");
     }
     释放缓冲(&编码);
     return 成功;
+}
+
+static bool 发送宿主请求(插件传输 *传输, const char *接口,
+                      const char *方法, const void *主体, size_t 长度,
+                      uint64_t 标识, ag_error *错误)
+{
+    return 发送宿主请求可直发(传输, 接口, 方法, 主体, 长度, 标识,
+                              false, 错误);
 }
 
 /* 官方 SDK 只负责解码宿主转发来的跟踪事件，不安装本进程的 trace sink。
@@ -845,8 +1114,8 @@ bool 传输_通知宿主(插件传输 *传输, const char *接口, const char *�
         设置错误(错误, AG_ERR_INVALID, "invalid host notification");
         return false;
     }
-    return 发送宿主请求(传输, 接口, 方法, 主体, 长度,
-                       取标识(传输), 错误);
+    return 发送宿主请求可直发(传输, 接口, 方法, 主体, 长度,
+                             取标识(传输), true, 错误);
 }
 
 bool 传输_订阅钩子(插件传输 *传输, const char *事件, ag_error *错误)
@@ -878,8 +1147,15 @@ static bool 构造调用(插件传输 *传输, 边条目 *边, const char *接�
     进程调用头_初始化(&头, 传输->标识, 边->对端, 接口, 方法);
     初始化缓冲(编码);
     if (!进程调用_编码(&头, 请求, 长度, 编码, 错误)) {
+        /* 保留 进程调用_编码 给出的 AG_ERR_LIMIT，不要一律改写成 NOMEM；
+         * 调用方需要区分“请求过大”和“内存不足”。 */
+        if (错误 && 错误->代码 == 0) {
+            设置错误(错误, AG_ERR_NOMEM, "out of memory encoding call");
+        } else if (!错误) {
+            fprintf(stderr, "plugin transport: cannot encode call to %s\n",
+                    边 ? 边->对端 : "?");
+        }
         释放缓冲(编码);
-        设置错误(错误, AG_ERR_NOMEM, "out of memory encoding call");
         return false;
     }
     return true;
@@ -1003,6 +1279,7 @@ bool 传输_泵边(插件传输 *传输, int 条目上限)
     if (!传输) {
         return false;
     }
+    排空宿主出站(传输);
     if (条目上限 <= 0) {
         条目上限 = 单次泵上限;
     }
@@ -1047,6 +1324,7 @@ int 传输_处理调用(插件传输 *传输, const char *调用者, const char 
         设置错误(错误, AG_ERR_INVALID, "invalid inbound call");
         return AG_ERR_INVALID;
     }
+    排空宿主出站(传输);
     if (strcmp(接口, 进程接口_钩子) == 0 ||
         strcmp(接口, 进程接口_跟踪) == 0) {
         if (是事件) {

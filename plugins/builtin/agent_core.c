@@ -197,8 +197,15 @@ static bool 核心反向调用(void *用户, const char *调用者, const char *
         设置错误(错误, AG_ERR_IO, "agent core transport is closed");
         return false;
     }
+    /* 工具执行可能包含 ask_user 这种等待用户输入的调用，不能套用
+     * 控制面 120 秒超时。这里在调用方线程等待，不占 SDK 分发线程。 */
+    int 超时 = 120000;
+    if (接口 && 方法 && strcmp(接口, "agent.tool") == 0 &&
+        strcmp(方法, "execute") == 0) {
+        超时 = 30 * 60 * 1000;
+    }
     return 传输_调用(环境->传输, 调用者, 接口, 方法, 请求, 长度, 响应,
-                     120000, 错误);
+                     超时, 错误);
 }
 
 static bool 核心发送(void *状态, const char *目标, const char *接口,

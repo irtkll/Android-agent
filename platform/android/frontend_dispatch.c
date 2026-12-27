@@ -168,6 +168,17 @@ void 处理方法(uint64_t 标识, const char *方法,
                strcmp(方法, "job_output") == 0 ||
                strcmp(方法, "job_kill") == 0) {
         前端处理作业(标识, 方法, 参数);
+    } else if (strcmp(方法, "tool_tasks") == 0) {
+        ag_error 任务错误;
+        清空错误(&任务错误);
+        char *JSON = 运行时工具任务列表(前端.工作区, 前端.活动会话,
+                                        &任务错误);
+        if (JSON) {
+            回复字符串(标识, JSON);
+            free(JSON);
+        } else {
+            回复字符串(标识, "[]");
+        }
     } else if (strcmp(方法, "command") == 0) {
         处理命令(标识, 参数);
     } else if (strcmp(方法, "shutdown") == 0) {

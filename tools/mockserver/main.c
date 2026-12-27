@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 static int 请求序号 = 0;
-static bool Shell模式 = false;
+static const char *模式 = "write";
 
 static int 全部发送(int 文件描述符, const char *数据, size_t 长度)
 {
@@ -111,7 +111,34 @@ static void 处理请求(int 客户端)
     全部发送(客户端, 响应头, strlen(响应头));
 
     if (轮次 == 1) {
-        if (Shell模式) {
+        if (strcmp(模式, "ask") == 0) {
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"我需要你确认一下。\"}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ask\",\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"question\\\":\\\"请回答 OK\\\",\\\"placeholder\\\":\\\"输入 OK\\\"}\"}}]}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+        } else if (strcmp(模式, "slow") == 0) {
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"启动慢工具。\"}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_slow\",\"type\":\"function\",\"function\":{\"name\":\"shell_run\",\"arguments\":\"{\\\"command\\\":\\\"sleep 8; printf slow-done\\\"}\"}}]}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+        } else if (strcmp(模式, "fail") == 0) {
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"读取一个不存在的文件。\"}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fail\",\"type\":\"function\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"path\\\":\\\"missing-file.txt\\\"}\"}}]}}]}");
+            延迟(120);
+            发送事件(客户端,
+                     "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+        } else if (strcmp(模式, "shell") == 0) {
             发送事件(客户端,
                      "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"执行 shell 测试。\"}}]}");
             延迟(120);
@@ -137,10 +164,21 @@ static void 处理请求(int 客户端)
                      "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
         }
     } else {
-        发送事件(客户端,
-                 Shell模式
-                     ? "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"完成：shell 命令已执行。\"}}]}"
-                     : "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"完成：已经在工作区写入 hello.txt。\"}}]}");
+        const char *回复 = "完成：已经在工作区写入 hello.txt。";
+        if (strcmp(模式, "ask") == 0) {
+            回复 = "已收到你的回答。";
+        } else if (strcmp(模式, "slow") == 0) {
+            回复 = "慢工具已完成。";
+        } else if (strcmp(模式, "fail") == 0) {
+            回复 = "工具失败结果已经显示。";
+        } else if (strcmp(模式, "shell") == 0) {
+            回复 = "完成：shell 命令已执行。";
+        }
+        char 事件[512];
+        snprintf(事件, sizeof(事件),
+                 "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"}}]}",
+                 回复);
+        发送事件(客户端, 事件);
         延迟(120);
         发送事件(客户端,
                  "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
@@ -153,7 +191,7 @@ int main(int 参数数量, char **参数列表)
 {
     signal(SIGPIPE, SIG_IGN);
     int 端口 = 参数数量 > 1 ? atoi(参数列表[1]) : 18080;
-    Shell模式 = 参数数量 > 2 && strcmp(参数列表[2], "shell") == 0;
+    模式 = 参数数量 > 2 ? 参数列表[2] : "write";
     int 监听 = socket(AF_INET, SOCK_STREAM, 0);
     if (监听 < 0) {
         perror("socket");

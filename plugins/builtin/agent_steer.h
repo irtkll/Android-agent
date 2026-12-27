@@ -20,4 +20,9 @@ bool ReAct等待后台任务(ag_agent *代理, bool *有结果);
  * core 子插件不能注册 trace 观察器，由外部观察者（observe）转发到这里。 */
 void ReAct追加工具输出(const char *调用标识, const char *数据, size_t 长度);
 
+/* 列出本会话的后台工具调用（含已完成的最近记录），供 UI 后台任务面板
+ * 展示。返回 yyjson 数组字符串。 */
+char *ReAct列出工具输出(const char *工作区, const char *会话标识,
+                        ag_error *错误);
+
 #endif

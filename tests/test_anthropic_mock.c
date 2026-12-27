@@ -278,6 +278,29 @@ static const char 取消响应[] =
     "event: message_stop\n"
     "data: {\"type\":\"message_stop\"}\n\n";
 
+/* 断流响应：带缓存用量和一段正文，然后直接结束，没有 message_delta /
+ * message_stop。客户端应判成 AG_ERR_IO 并把部分消息交给 Agent 续写。 */
+static const char 截断响应[] =
+    "event: message_start\n"
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\","
+    "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],"
+    "\"model\":\"test-model\",\"stop_reason\":null,"
+    "\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":3,"
+    "\"cache_creation_input_tokens\":2,\"output_tokens\":0}}}\n\n"
+    "event: content_block_start\n"
+    "data: {\"type\":\"content_block_start\",\"index\":0,"
+    "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+    "event: content_block_delta\n"
+    "data: {\"type\":\"content_block_delta\",\"index\":0,"
+    "\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n";
+
+static void 发送截断响应(int 客户端)
+{
+    size_t 长度 = strlen(截断响应);
+    发送响应头(客户端, 200, "OK", "text/event-stream", 长度);
+    发送全部(客户端, 截断响应, 长度);
+}
+
 static void 发送正常响应(int 客户端)
 {
     size_t 长度 = strlen(正常响应);
@@ -338,7 +361,7 @@ static void 发送取消响应(int 客户端)
 static void 服务子进程(int 监听器, int 请求管道)
 {
     alarm(20);
-    for (int 轮次 = 1; 轮次 <= 5; 轮次++) {
+    for (int 轮次 = 1; 轮次 <= 6; 轮次++) {
         int 客户端 = accept(监听器, NULL, NULL);
         if (客户端 < 0) {
             _exit(1);
@@ -358,8 +381,10 @@ static void 服务子进程(int 监听器, int 请求管道)
             发送空响应(客户端);
         } else if (轮次 == 4) {
             发送SSE错误(客户端);
-        } else {
+        } else if (轮次 == 5) {
             发送取消响应(客户端);
+        } else {
+            发送截断响应(客户端);
         }
         close(客户端);
     }
@@ -546,7 +571,8 @@ int main(void)
     CHECK(strstr(请求文本, "\"thinking\":{\"type\":\"disabled\"}") != NULL);
     CHECK(strstr(请求文本, "\"reasoning_effort\"") == NULL);
     CHECK(strstr(请求文本, "\"output_config\"") == NULL);
-    CHECK(strstr(请求文本, "\"temperature\":0.5") != NULL);
+    /* 新版 Claude 已弃用 temperature；Anthropic 请求不再携带该字段。 */
+    CHECK(strstr(请求文本, "\"temperature\"") == NULL);
     CHECK(strstr(请求文本, "\"system\":\"sys1\\n\\nsys2\"") != NULL);
     CHECK(strstr(请求文本, "\"text\":\"hi\"") != NULL);
     CHECK(strstr(请求文本, "\"text\":\"previous\"") != NULL);
@@ -628,6 +654,33 @@ int main(void)
     CHECK(结果码 == AG_ERR_CANCELLED);
     CHECK(助手 == NULL);
     读父进程请求(请求管道[0], 请求文本, sizeof(请求文本));
+
+    /* 第 6 轮：流在 message_stop 之前结束（回到纯 IO 错误路径）。
+     * 部分内容要保留给 Agent 续写；用量里的缓存令牌只能合并进输入令牌
+     * 一次，重复合并会让上下文占用虚高。 */
+    重置接收器(&接收器);
+    清空错误(&错误);
+    助手 = NULL;
+    结果码 = 执行提供者请求(提供者, &消息列表, &工具, 1, &流,
+                                  &助手, &错误);
+    CHECK(结果码 == AG_ERR_IO);
+    CHECK(strstr(错误.消息, "event stream ended unexpectedly") != NULL);
+    CHECK(助手 != NULL);
+    CHECK_STR_EQ(助手->内容, "half");
+    CHECK(接收器.收到用量);
+    if (接收器.用量.输入令牌 != 6) {
+        fprintf(stderr, "truncated usage input_tokens=%lld (expect 6)\n",
+                (long long)接收器.用量.输入令牌);
+    }
+    CHECK(接收器.用量.输入令牌 == 6);
+    CHECK(接收器.用量.缓存读取令牌 == 3);
+    CHECK(接收器.用量.缓存写入令牌 == 2);
+    CHECK(接收器.用量.缓存命中率有效);
+    CHECK(接收器.用量.缓存命中率 == 50.0);
+    读父进程请求(请求管道[0], 请求文本, sizeof(请求文本));
+    释放消息(助手);
+    free(助手);
+    助手 = NULL;
 
     close(请求管道[0]);
     waitpid(进程, NULL, 0);

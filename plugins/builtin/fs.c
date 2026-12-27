@@ -341,7 +341,10 @@ static int 编辑文件(fs_state *状态, const char *参数, ag_tool_output *�
         return 工具错误(输出, "fs_edit requires path, old_text and new_text");
     }
     char 路径副本[PATH_MAX];
-    复制字符串(路径副本, 路径, sizeof(路径副本));
+    if (复制字符串(路径副本, 路径, sizeof(路径副本)) >= sizeof(路径副本)) {
+        yyjson_doc_free(文档);
+        return 工具错误(输出, "path too long");
+    }
     const char *旧文本 = yyjson_get_str(旧值);
     size_t 旧文本长度 = yyjson_get_len(旧值);
     const char *新文本 = yyjson_get_str(新值);

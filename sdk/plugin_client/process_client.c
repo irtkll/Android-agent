@@ -78,6 +78,8 @@ typedef struct 运行器状态 {
     bool 已应用;
     bool 已清理;
     bool 远端已初始化;
+    atomic_size_t 工具进行中;
+    atomic_bool 停止中;
 } 运行器状态;
 
 static 运行器状态 *取运行器(ag_context 上下文)
@@ -168,13 +170,24 @@ static void 运行器停止(void *用户)
     运行器->清理表 = NULL;
 }
 
+/* 同步插件调用的默认超时是 120 秒（后台工具正常要跑很久）。但控制面
+ * 查询（状态/权限/列表）不能跟着排那么久：调用方可以在当前线程临时压低
+ * 超时，被调插件繁忙时快速失败，避免占住自己的分发线程。 */
+static _Thread_local int 线程调用超时毫秒;
+
+void 设置插件调用超时(int 超时毫秒)
+{
+    线程调用超时毫秒 = 超时毫秒 > 0 ? 超时毫秒 : 0;
+}
+
 static bool 客户端发送(void *状态, const char *目标, const char *接口,
                        const char *方法, const void *请求, size_t 长度,
                        ag_buf *响应, ag_error *错误)
 {
     运行器状态 *运行器 = (运行器状态 *)状态;
+    int 超时 = 线程调用超时毫秒 > 0 ? 线程调用超时毫秒 : 120000;
     return 传输_调用(运行器->传输, 目标, 接口, 方法, 请求, 长度, 响应,
-                     120000, 错误);
+                     超时, 错误);
 }
 
 static bool 注册工具回调(void *状态, const ag_tool_spec *规格,
@@ -322,6 +335,75 @@ static bool 客户端查询取消(void *用户)
     return 取消;
 }
 
+static char *构建工具回复(int 结果码, const char *响应文本, bool 是错误,
+                          size_t *长度)
+{
+    yyjson_mut_doc *回包 = yyjson_mut_doc_new(NULL);
+    if (!回包) {
+        return NULL;
+    }
+    yyjson_mut_val *对象 = yyjson_mut_obj(回包);
+    yyjson_mut_doc_set_root(回包, 对象);
+    yyjson_mut_obj_add_int(回包, 对象, "status", 结果码);
+    yyjson_mut_obj_add_bool(回包, 对象, "is_error", 是错误);
+    yyjson_mut_obj_add_strcpy(回包, 对象, "text",
+                               响应文本 ? 响应文本 : "");
+    char *文本 = yyjson_mut_write(回包, YYJSON_WRITE_NOFLAG, 长度);
+    yyjson_mut_doc_free(回包);
+    return 文本;
+}
+
+typedef struct 延迟工具任务 {
+    运行器状态 *运行器;
+    客户端工具 *工具;
+    char *参数;
+    char *调用标识;
+    ag_tool_exec 执行;
+    ag_runtime_context 运行时;
+    uint64_t 入站标识;
+    客户端取消查询 取消查询;
+} 延迟工具任务;
+
+#define 工具并发上限 16u
+
+/* 工作线程：恢复该调用的工作区/会话上下文，执行工具，把结果作为方法
+ * 结果发回调用方。SDK 分发线程在提交后立即返回，不再被慢工具占住。 */
+static void *延迟工具线程(void *用户)
+{
+    延迟工具任务 *任务 = (延迟工具任务 *)用户;
+    ag_error 错误;
+    清空错误(&错误);
+    (void)设置线程运行时(&任务->运行时, &错误);
+    ag_tool_output 输出 = {0};
+    int 结果码 = 任务->工具->执行(任务->工具->用户,
+                                  任务->参数 ? 任务->参数 : "{}",
+                                  &输出, &任务->执行, &错误);
+    清除线程运行时();
+    /* 插件正在销毁时不能再碰传输/共享区；让宿主/进程退出负责回收。 */
+    if (!atomic_load_explicit(&任务->运行器->停止中,
+                              memory_order_acquire)) {
+        const char *响应文本 = 输出.文本;
+        if (!响应文本 && 结果码 != AG_OK && 错误.消息[0]) {
+            响应文本 = 错误.消息;
+        }
+        size_t 长度 = 0;
+        char *文本 = 构建工具回复(结果码, 响应文本,
+                                   输出.是错误 || 结果码 != AG_OK, &长度);
+        if (文本) {
+            传输_回复调用(任务->运行器->传输, 任务->入站标识, AG_OK,
+                          文本, 长度);
+            free(文本);
+        }
+    }
+    释放工具输出(&输出);
+    free(任务->参数);
+    free(任务->调用标识);
+    atomic_fetch_sub_explicit(&任务->运行器->工具进行中, 1,
+                              memory_order_acq_rel);
+    free(任务);
+    return NULL;
+}
+
 static bool 客户端执行工具(运行器状态 *运行器, const char *调用者,
                           const void *主体, size_t 长度, ag_buf *响应,
                           ag_error *错误)
@@ -371,16 +453,7 @@ static bool 客户端执行工具(运行器状态 *运行器, const char *调用
                    sizeof(运行时.会话标识));
         复制字符串(运行时.会话路径, 会话路径 ? 会话路径 : "",
                    sizeof(运行时.会话路径));
-        const ag_runtime_context *旧运行时 = 取线程运行时();
-        ag_runtime_context 旧运行时副本;
-        bool 有旧运行时 = 旧运行时 != NULL;
-        if (有旧运行时) {
-            旧运行时副本 = *旧运行时;
-        }
         const ag_config *执行配置 = 远端配置_取(&运行器->调用者);
-        ag_error 运行时错误;
-        清空错误(&运行时错误);
-        (void)设置线程运行时(&运行时, &运行时错误);
         客户端取消查询 取消查询 = {
             .运行器 = 运行器,
             .令牌 = 取消令牌,
@@ -395,6 +468,67 @@ static bool 客户端执行工具(运行器状态 *运行器, const char *调用
             .插件上下文 = (ag_context)(uintptr_t)运行器,
             .工具调用标识 = 调用标识,
         };
+        /* 工具执行交给工作线程，SDK 分发线程立刻返回；否则慢工具会把
+         * 本插件所有入站调用一起堵住（设备工具连环超时的根因）。并发
+         * 达到上限时退回同步执行，避免无限创建线程。 */
+        if (atomic_load_explicit(&运行器->工具进行中,
+                                 memory_order_acquire) < 工具并发上限) {
+            延迟工具任务 *任务 = calloc(1, sizeof(*任务));
+            if (任务) {
+                任务->运行器 = 运行器;
+                任务->工具 = 工具;
+                任务->参数 = strdup(参数 ? 参数 : "{}");
+                任务->调用标识 =
+                    调用标识 ? 复制文本(调用标识) : NULL;
+                任务->运行时 = 运行时;
+                任务->入站标识 = 传输_当前入站标识(运行器->传输);
+                任务->取消查询 = (客户端取消查询){
+                    .运行器 = 运行器,
+                    .令牌 = 取消令牌,
+                };
+                任务->执行 = 执行;
+                任务->执行.取消检查 =
+                    取消令牌 ? 客户端查询取消 : NULL;
+                任务->执行.取消用户 =
+                    取消令牌 ? &任务->取消查询 : NULL;
+                任务->执行.工具调用标识 = 任务->调用标识;
+                if (!任务->参数 ||
+                    (调用标识 && !任务->调用标识)) {
+                    free(任务->参数);
+                    free(任务->调用标识);
+                    free(任务);
+                    任务 = NULL;
+                }
+            }
+            if (任务) {
+                if (传输_延迟回复(运行器->传输)) {
+                    atomic_fetch_add_explicit(&运行器->工具进行中, 1,
+                                              memory_order_acq_rel);
+                    pthread_t 线程;
+                    if (pthread_create(&线程, NULL, 延迟工具线程,
+                                       任务) == 0) {
+                        pthread_detach(线程);
+                        yyjson_doc_free(文档);
+                        return true;
+                    }
+                    atomic_fetch_sub_explicit(&运行器->工具进行中, 1,
+                                              memory_order_acq_rel);
+                    传输_取消延迟(运行器->传输, 任务->入站标识);
+                }
+                free(任务->参数);
+                free(任务->调用标识);
+                free(任务);
+            }
+        }
+        const ag_runtime_context *旧运行时 = 取线程运行时();
+        ag_runtime_context 旧运行时副本;
+        bool 有旧运行时 = 旧运行时 != NULL;
+        if (有旧运行时) {
+            旧运行时副本 = *旧运行时;
+        }
+        ag_error 运行时错误;
+        清空错误(&运行时错误);
+        (void)设置线程运行时(&运行时, &运行时错误);
         结果码 = 工具->执行(工具->用户, 参数 ? 参数 : "{}", &输出,
                              &执行, 错误);
         /* 工具执行期间可能嵌套处理同一 runner 的其它会话调用；无条件
@@ -505,6 +639,7 @@ static void 客户端释放状态(运行器状态 *运行器)
         return;
     }
     运行器->已清理 = true;
+    atomic_store_explicit(&运行器->停止中, true, memory_order_release);
     if (运行器->传输) {
         传输_销毁(运行器->传输);
         运行器->传输 = NULL;
@@ -661,9 +796,17 @@ static void 客户端SDK停止(插件SDK *sdk, void *用户)
     (void)sdk;
     (void)用户;
     运行器状态 *运行器 = 客户端当前运行器;
-    if (运行器) {
-        运行器停止(运行器);
+    if (!运行器) {
+        return;
     }
+    atomic_store_explicit(&运行器->停止中, true, memory_order_release);
+    /* 还有工具在跑时不能执行插件清理（可能释放工具用户数据）；让宿主
+     * 杀掉 runner，工作线程看到 停止中 后不再碰传输/共享区。 */
+    if (atomic_load_explicit(&运行器->工具进行中,
+                             memory_order_acquire) > 0) {
+        return;
+    }
+    运行器停止(运行器);
 }
 
 static void 客户端SDK结果(插件SDK *sdk, void *用户, uint64_t 标识,
@@ -703,6 +846,8 @@ AG_PLUGIN_API int 插件客户端_运行(const ag_process_plugin_host *宿主)
     pthread_mutex_init(&运行器->工具锁, NULL);
     pthread_mutex_init(&运行器->接口锁, NULL);
     pthread_mutex_init(&运行器->钩子锁, NULL);
+    atomic_init(&运行器->工具进行中, 0);
+    atomic_init(&运行器->停止中, false);
     运行器->插件 = 插件;
     复制字符串(运行器->标识, 插件->标识, sizeof(运行器->标识));
     客户端当前运行器 = 运行器;
@@ -714,10 +859,24 @@ AG_PLUGIN_API int 插件客户端_运行(const ag_process_plugin_host *宿主)
     if (结果码 != 0 && 错误.消息[0]) {
         fprintf(stderr, "process_client: %s\n", 错误.消息);
     }
-    运行器停止(运行器);
-    客户端释放状态(运行器);
-    free(运行器);
+    bool 有工具在跑 = atomic_load_explicit(&运行器->工具进行中,
+                                            memory_order_acquire) > 0;
+    if (有工具在跑) {
+        /* 工作线程仍持有运行器/传输/工具表。宿主会杀掉本 runner；这里
+         * 不能 free，也不能执行插件清理（可能释放工具用户数据）。 */
+        atomic_store_explicit(&运行器->停止中, true, memory_order_release);
+        fprintf(stderr,
+                "process_client: shutdown with %zu tool(s) still running\n",
+                (size_t)atomic_load_explicit(&运行器->工具进行中,
+                                             memory_order_acquire));
+    } else {
+        运行器停止(运行器);
+        客户端释放状态(运行器);
+    }
     客户端当前运行器 = NULL;
+    if (!有工具在跑) {
+        free(运行器);
+    }
     return 结果码;
 }
 

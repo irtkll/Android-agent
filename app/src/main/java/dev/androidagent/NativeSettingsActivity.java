@@ -81,13 +81,13 @@ public final class NativeSettingsActivity extends AppCompatActivity {
     工具结果 调用设备工具(String 工具, JSONObject 参数) {
         for (int 尝试 = 0; 尝试 < 2; 尝试++) {
             try {
-                String 原始 = AgentBridge.nativeDeviceTool(
-                        工具, 参数.toString());
+                /* 设置页不能被长工具拖住：状态查询只读缓存，宿主繁忙时
+                 * 20 秒内必须返回，否则整页会一直停在“检测中…”。 */
+                String 原始 = AgentBridge.nativeDeviceToolTimeout(
+                        工具, 参数.toString(), 20);
                 if (原始 == null) {
-                    if (尝试 == 0 && 短暂等待()) {
-                        continue;
-                    }
-                    return new 工具结果(null, "宿主没有返回结果");
+                    return new 工具结果(null,
+                            "宿主繁忙或设备工具无响应，请稍后重试");
                 }
                 JSONObject 外壳 = new JSONObject(原始);
                 int 状态 = 外壳.optInt("status", -1);

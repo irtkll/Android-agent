@@ -225,6 +225,51 @@ static int 测试逻辑(void *参数)
     free(文本);
     remove("./agent-test-process-fs.txt");
 
+    /* 超过 2 MiB 的工具结果必须快速返回 AG_ERR_LIMIT；旧实现会把大结果
+     * 的回复静默丢掉，调用方一直等到 20 秒测试超时。 */
+    {
+        const char 大路径[] = "./agent-test-large.txt";
+        FILE *大文件 = fopen(大路径, "wb");
+        CHECK(大文件 != NULL);
+        if (大文件) {
+            char 块[8192];
+            memset(块, 'y', sizeof(块));
+            size_t 剩余 = 3u * 1024u * 1024u;
+            while (剩余 > 0) {
+                size_t 写入 = 剩余 < sizeof(块) ? 剩余 : sizeof(块);
+                CHECK(fwrite(块, 1, 写入, 大文件) == 写入);
+                剩余 -= 写入;
+            }
+            fclose(大文件);
+        }
+        ag_buf 响应;
+        初始化缓冲(&响应);
+        清空错误(&错误);
+        const char 大请求[] =
+            "{\"name\":\"fs_read\",\"args\":{\"path\":\"agent-test-large.txt\","
+            "\"max_bytes\":4194304}}";
+        int 大状态 = 进程插件_调用方法(
+            "agent.core", "agent.domain", "call_tool",
+            大请求, strlen(大请求), &响应, 20000, &错误);
+        CHECK(大状态 == AG_OK);
+        yyjson_doc *文档 = 响应.数据
+                               ? yyjson_read(响应.数据, 响应.长度, 0) : NULL;
+        CHECK(文档 != NULL);
+        if (文档) {
+            int 工具状态 = (int)yyjson_get_sint(
+                yyjson_obj_get(yyjson_doc_get_root(文档), "status"));
+            if (工具状态 != AG_ERR_LIMIT) {
+                fprintf(stderr, "large tool status=%d error=%d %s\n",
+                        工具状态, 错误.代码,
+                        错误.消息[0] ? 错误.消息 : "-");
+            }
+            CHECK(工具状态 == AG_ERR_LIMIT);
+            yyjson_doc_free(文档);
+        }
+        释放缓冲(&响应);
+        remove(大路径);
+    }
+
     /* 停用/启用必须回收远端工具并重新注册（进程热插拔）。 */
     int 停用码 = 停用插件("tools.time", &错误);
     if (停用码 != AG_OK) {
@@ -321,6 +366,62 @@ static int 测试逻辑(void *参数)
                             &状态, &错误);
         CHECK(响应 != NULL && 状态 == AG_OK);
         CHECK(strstr(响应, "role") != NULL && strstr(响应, "diff") != NULL);
+        char *完整历史 = 响应字段(响应, "json");
+        CHECK(完整历史 != NULL);
+
+        /* 分块历史必须能按字节拼回完整 JSON；这是绕过 2 MiB IPC 上限
+         * 给前端用的路径。 */
+        ag_buf 拼接;
+        初始化缓冲(&拼接);
+        size_t 偏移 = 0;
+        bool 完成 = false;
+        for (int 页 = 0; 页 < 10000; 页++) {
+            char 请求[256];
+            snprintf(请求, sizeof(请求),
+                     "{\"workspace\":\".\",\"session\":\"diff-test.jsonl\","
+                     "\"offset\":%zu,\"limit\":8}", 偏移);
+            状态 = AG_ERR_IO;
+            char *块响应 = 调用远端接口(
+                "agent.domain", "session.history_chunk", 请求, &状态, &错误);
+            CHECK(块响应 != NULL && 状态 == AG_OK);
+            if (!块响应 || 状态 != AG_OK) {
+                free(块响应);
+                break;
+            }
+            yyjson_doc *块文档 = yyjson_read(块响应, strlen(块响应), 0);
+            free(块响应);
+            CHECK(块文档 != NULL);
+            if (!块文档) {
+                break;
+            }
+            yyjson_val *块根 = yyjson_doc_get_root(块文档);
+            yyjson_val *块值 = yyjson_obj_get(块根, "chunk");
+            if (yyjson_is_str(块值)) {
+                缓冲追加字符串(&拼接, yyjson_get_str(块值));
+            }
+            完成 = yyjson_get_bool(yyjson_obj_get(块根, "done"));
+            yyjson_val *下一次值 = yyjson_obj_get(块根, "next");
+            int64_t 下一次 = yyjson_is_uint(下一次值)
+                                 ? (int64_t)yyjson_get_uint(下一次值)
+                                 : yyjson_get_sint(下一次值);
+            yyjson_doc_free(块文档);
+            if (完成) {
+                break;
+            }
+            CHECK(下一次 > (int64_t)偏移);
+            if (下一次 <= (int64_t)偏移) {
+                break;
+            }
+            偏移 = (size_t)下一次;
+        }
+        CHECK(完成);
+        CHECK(完整历史 != NULL);
+        size_t 完整长度 = 完整历史 ? strlen(完整历史) : 0;
+        CHECK(拼接.长度 == 完整长度);
+        CHECK(拼接.长度 == 0 ||
+              memcmp(拼接.数据, 完整历史, 拼接.长度) == 0);
+        释放缓冲(&拼接);
+        free(完整历史);
         free(响应);
     }
 
