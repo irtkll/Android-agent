@@ -15,6 +15,7 @@ extern "C" {
 
 #define AG_RUNTIME_SESSION_START_EVENT "session/runtime-start"
 #define AG_RUNTIME_SESSION_END_EVENT "session/runtime-end"
+#define AG_RUNTIME_SESSION_TURN_END_EVENT "session/turn-complete"
 
 /* 会话槽创建/丢弃后广播；MCP/observe 等按工作区或会话懒加载的资源
  * 监听它，在会话结束事件里释放对应子进程和工具表。 */
@@ -22,6 +23,16 @@ typedef struct ag_runtime_session_event {
     const char *工作区;
     const char *会话标识;
 } ag_runtime_session_event;
+
+/* 每一轮正式回合结束后广播给外部事件订阅者；团队等多个会话编排插件
+ * 用它事件驱动地处理收件箱和任务流转，不轮询会话状态。 */
+typedef struct ag_runtime_session_turn_event {
+    const char *工作区;
+    const char *会话标识;
+    int 结果码;
+    bool 模型结束;
+    const char *错误消息;
+} ag_runtime_session_turn_event;
 
 /* 每个会话槽一套 Agent/Session 的并发运行时。
  *
@@ -70,6 +81,10 @@ typedef struct ag_session_runtime_ops {
     /* 配置变化后丢弃所有空闲 Agent；有任务运行中时返回 AG_ERR_BUSY。 */
     int (*重建空闲)(void *状态, ag_error *错误);
     size_t (*槽数量)(void *状态);
+    /* 内部/团队会话：跳过 UI 聊天流事件与完成回调，但仍保留授权回调，
+     * 回合结束通过 AG_RUNTIME_SESSION_TURN_END_EVENT 通知编排插件。 */
+    int (*设置内部)(void *状态, const char *工作区, const char *会话标识,
+                    bool 内部, ag_error *错误);
 
     /* 进程归属：Shell/MCP 子进程登记根 PID，文件监听按父进程链反查会话。 */
     int (*注册进程)(void *状态, const char *工作区, const char *会话标识,

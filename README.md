@@ -2,9 +2,9 @@
 
 用 **C23** 实现的 Android 编码/自动化 Agent，设计借鉴 DSH：**微内核 + 一切能力皆插件**。
 
-- 通用插件宿主是同级独立项目 `../通用插件宿主`，通过 `AGENT_HOST_ROOT` 引入；本仓库只有 Agent 域、能力插件、UI、Android 前端和 App。
+- 通用插件宿主是独立闭源项目，本仓库只消费 `third_party/plugin_host/` 里的预编译 SDK、宿主二进制和头文件；本仓库只有 Agent 域、能力插件、UI、Android 前端和 App。
 - 宿主只负责进程插件 ID、依赖/提供/平替、生命周期、配置、使用记录和最小调度；工具、Provider、Session、循环、Prompt 全部由插件提供。
-- 能力插件都是独立 `.so`，由宿主派生的 `plugin_host --plugin-runner` 加载；App 进程本身不加载能力插件。
+- 能力插件都是独立 `.so`，由宿主派生的 `plugin_host --plugin-runner` 加载；App 进程本身不加载能力插件。外部构建只需要本仓库和 `third_party/plugin_host/` 预编译产物。
 
 ## 架构
 
@@ -19,7 +19,7 @@ Linux SDL3 UI ──────────────────┤
  agent.core  tools.*   provider.*   session.*   frontend.android
 ```
 
-Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `agent.core` 聚合的 `agent.domain` 里；跨插件能力通过 `agent.core` 依赖边和接口表访问。入口/主循环在 `通用插件宿主/源码/应用/宿主.c`。
+Agent 域（工具、Provider、Session、循环、Prompt、命令）注册在 `agent.core` 聚合的 `agent.domain` 里；跨插件能力通过 `agent.core` 依赖边和接口表访问。入口/主循环在预编译宿主 `plugin_host` 里。
 
 ## 能力
 
@@ -68,7 +68,7 @@ source scripts/env.sh
 
 - Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - Release APK：`app/build/outputs/apk/release/app-release.apk`（项目内 debug keystore 签名，正式发布请替换）
-- 宿主默认在 `../通用插件宿主`；其他位置传 `-DAGENT_HOST_ROOT=<路径>` 或同名环境变量。
+- 预编译宿主默认在 `third_party/plugin_host/`；其他位置传 `-DPLUGIN_HOST_DIR=<路径>`。
 - JDK/Gradle/NDK/CMake/SDK/模拟器都在 `.toolchains/`，`scripts/env.sh` 会设置好。
 
 ### 调试设备

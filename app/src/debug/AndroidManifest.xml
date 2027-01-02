@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- 仅调试包：让测试脚本在后台调用设备工具，不把 Activity 拉到前台。
+             用于无线配对这类必须保持系统配对弹窗在前台的操作。 -->
+        <receiver
+            android:name=".DebugToolReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="dev.androidagent.DEBUG_TOOL" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -42,6 +42,9 @@ struct 会话槽 {
     bool 运行中;
     bool 需要重建;
     bool 已通知;
+    /* 内部/团队会话：不向 UI 聊天流发事件和完成回调，保留授权回调；
+     * 回合结束走外部 session/turn-complete 事件给编排插件。 */
+    bool 内部;
     int 借用;
     bool 待丢弃;
     atomic_bool 取消请求;
@@ -252,7 +255,8 @@ static bool 确保槽模型配置(会话槽 *槽, ag_error *错误)
     char 路径[PATH_MAX];
     char 档案[128] = {0};
     char 思考强度[32] = {0};
-    bool 有文件 = 模型配置路径(槽->会话路径, 路径, sizeof(路径)) &&
+    bool 有文件 = 槽->会话路径 &&
+                  模型配置路径(槽->会话路径, 路径, sizeof(路径)) &&
                   读取模型配置文件(路径, 档案, sizeof(档案), 思考强度,
                                     sizeof(思考强度));
     const ag_config *全局 =
@@ -536,6 +540,28 @@ static void 通知槽结束(会话槽 *槽)
     }
 }
 
+static void 通知槽回合完成(会话槽 *槽, int 结果码, const char *错误消息,
+                            bool 模型结束)
+{
+    if (!槽 || !槽->管理器 || !槽->管理器->上下文) {
+        return;
+    }
+    ag_runtime_session_turn_event 载荷 = {
+        .工作区 = 槽->工作区,
+        .会话标识 = 槽->标识,
+        .结果码 = 结果码,
+        .模型结束 = 模型结束,
+        .错误消息 = 错误消息 && *错误消息 ? 错误消息 : "",
+    };
+    ag_error 错误;
+    清空错误(&错误);
+    if (发出事件(槽->管理器->上下文, AG_RUNTIME_SESSION_TURN_END_EVENT,
+                 &载荷, &错误) != AG_OK) {
+        写日志(AG_LOG_WARN, "session runtime turn-complete event: %s",
+              错误.消息[0] ? 错误.消息 : "failed");
+    }
+}
+
 static void 槽事件回调(void *用户, const ag_event *事件);
 static bool 槽授权回调(void *用户, const ag_tool_spec *工具,
                         const char *参数JSON, char *用户消息,
@@ -574,8 +600,9 @@ static void 槽事件回调(void *用户, const ag_event *事件)
     pthread_mutex_lock(&管理器->锁);
     ag_runtime_callbacks 回调 = 管理器->有回调 ? 管理器->回调
                                                : (ag_runtime_callbacks){0};
+    bool 内部 = 槽->内部;
     pthread_mutex_unlock(&管理器->锁);
-    if (回调.事件) {
+    if (!内部 && 回调.事件) {
         回调.事件(回调.用户, 槽->标识, 事件);
     }
 }
@@ -704,11 +731,13 @@ static void *回合线程(void *参数)
         pthread_mutex_lock(&管理器->锁);
         ag_runtime_callbacks 回调 =
             管理器->有回调 ? 管理器->回调 : (ag_runtime_callbacks){0};
+        bool 内部 = 槽->内部;
         pthread_mutex_unlock(&管理器->锁);
-        if (回调.完成) {
+        if (!内部 && 回调.完成) {
             回调.完成(回调.用户, 槽->标识, 结果码,
                      错误.消息[0] ? 错误.消息 : "", 模型结束);
         }
+        通知槽回合完成(槽, 结果码, 错误.消息, 模型结束);
 
         pthread_mutex_lock(&管理器->锁);
         槽->运行中 = false;
@@ -1260,6 +1289,32 @@ static int 运行时丢弃会话(void *用户, const char *工作区,
     return AG_OK;
 }
 
+/* 调用方已持有 管理器->锁；查找槽的显式会话路径，找不到时退回默认路径。 */
+static bool 槽模型路径锁定(运行时状态 *管理器, const char *绝对工作区,
+                          const char *标识, char *路径, size_t 容量)
+{
+    char 默认会话[PATH_MAX];
+    会话槽 *槽 = 查找槽锁定(管理器, 绝对工作区, 标识);
+    if (槽 && 槽->会话路径 && *槽->会话路径 &&
+        模型配置路径(槽->会话路径, 路径, 容量)) {
+        return true;
+    }
+    if (!解析会话路径(绝对工作区, 标识, NULL, 默认会话,
+                    sizeof(默认会话))) {
+        return false;
+    }
+    return 模型配置路径(默认会话, 路径, 容量);
+}
+
+static bool 槽模型路径(运行时状态 *管理器, const char *绝对工作区,
+                        const char *标识, char *路径, size_t 容量)
+{
+    pthread_mutex_lock(&管理器->锁);
+    bool 成功 = 槽模型路径锁定(管理器, 绝对工作区, 标识, 路径, 容量);
+    pthread_mutex_unlock(&管理器->锁);
+    return 成功;
+}
+
 static int 运行时读取模型配置(void *用户, const char *工作区,
                               const char *标识, char *档案,
                               size_t 档案容量, char *思考强度,
@@ -1271,12 +1326,9 @@ static int 运行时读取模型配置(void *用户, const char *工作区,
         return AG_ERR_INVALID;
     }
     char 绝对工作区[PATH_MAX];
-    char 绝对会话[PATH_MAX];
     char 路径[PATH_MAX];
     if (!解析工作区(工作区, 绝对工作区, sizeof(绝对工作区)) ||
-        !解析会话路径(绝对工作区, 标识, NULL, 绝对会话,
-                    sizeof(绝对会话)) ||
-        !模型配置路径(绝对会话, 路径, sizeof(路径))) {
+        !槽模型路径(管理器, 绝对工作区, 标识, 路径, sizeof(路径))) {
         设置错误(错误, AG_ERR_INVALID, "invalid runtime path");
         return AG_ERR_INVALID;
     }
@@ -1320,13 +1372,10 @@ static int 运行时设置模型配置(void *用户, const char *工作区,
         return AG_ERR_INVALID;
     }
     char 绝对工作区[PATH_MAX];
-    char 绝对会话[PATH_MAX];
     char 路径[PATH_MAX];
     待销毁槽代理 待销毁 = {0};
     if (!解析工作区(工作区, 绝对工作区, sizeof(绝对工作区)) ||
-        !解析会话路径(绝对工作区, 标识, NULL, 绝对会话,
-                    sizeof(绝对会话)) ||
-        !模型配置路径(绝对会话, 路径, sizeof(路径))) {
+        !槽模型路径(管理器, 绝对工作区, 标识, 路径, sizeof(路径))) {
         设置错误(错误, AG_ERR_INVALID, "invalid runtime path");
         return AG_ERR_INVALID;
     }
@@ -1383,12 +1432,9 @@ static int 运行时删除模型配置(void *用户, const char *工作区,
         return AG_ERR_INVALID;
     }
     char 绝对工作区[PATH_MAX];
-    char 绝对会话[PATH_MAX];
     char 路径[PATH_MAX];
     if (!解析工作区(工作区, 绝对工作区, sizeof(绝对工作区)) ||
-        !解析会话路径(绝对工作区, 标识, NULL, 绝对会话,
-                    sizeof(绝对会话)) ||
-        !模型配置路径(绝对会话, 路径, sizeof(路径))) {
+        !槽模型路径(管理器, 绝对工作区, 标识, 路径, sizeof(路径))) {
         设置错误(错误, AG_ERR_INVALID, "invalid runtime path");
         return AG_ERR_INVALID;
     }
@@ -1457,6 +1503,37 @@ static size_t 运行时槽数量(void *用户)
     return 数量;
 }
 
+static int 运行时设置内部(void *用户, const char *工作区,
+                         const char *标识, bool 内部, ag_error *错误)
+{
+    运行时状态 *管理器 = (运行时状态 *)用户;
+    if (!管理器 || !合法标识(标识)) {
+        设置错误(错误, AG_ERR_INVALID, "invalid internal session request");
+        return AG_ERR_INVALID;
+    }
+    char 绝对工作区[PATH_MAX];
+    char 绝对会话[PATH_MAX];
+    if (!解析工作区(工作区, 绝对工作区, sizeof(绝对工作区)) ||
+        !解析会话路径(绝对工作区, 标识, NULL, 绝对会话,
+                    sizeof(绝对会话))) {
+        设置错误(错误, AG_ERR_INVALID, "invalid runtime path");
+        return AG_ERR_INVALID;
+    }
+    (void)绝对会话;
+    pthread_mutex_lock(&管理器->锁);
+    会话槽 *槽 = 查找槽锁定(管理器, 绝对工作区, 标识);
+    if (!槽) {
+        槽 = 确保槽锁定(管理器, 绝对工作区, 标识, 绝对会话, 错误);
+    }
+    if (!槽) {
+        pthread_mutex_unlock(&管理器->锁);
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    槽->内部 = 内部;
+    pthread_mutex_unlock(&管理器->锁);
+    return AG_OK;
+}
+
 static int 运行时追加界面事件(void *用户, const char *工作区,
                             const char *标识, const char *JSON,
                             ag_error *错误)
@@ -1504,6 +1581,7 @@ static const ag_session_runtime_ops 运行时操作 = {
     .删除模型配置 = 运行时删除模型配置,
     .重建空闲 = 运行时重建空闲,
     .槽数量 = 运行时槽数量,
+    .设置内部 = 运行时设置内部,
     .注册进程 = 运行时注册进程,
     .注销进程 = 运行时注销进程,
     .查找进程会话 = 运行时查找进程会话,

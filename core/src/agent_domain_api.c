@@ -547,9 +547,25 @@ typedef struct 域动态提示段参数 {
     const char *名称;
     int 顺序;
     ag_prompt_context_fn 提供;
+    ag_prompt_context_v2_fn 提供上下文;
     void *用户;
     ag_effect_fn 释放;
 } 域动态提示段参数;
+
+typedef struct 域运行时工具提供者参数 {
+    ag_context 所有者;
+    const char *标识;
+} 域运行时工具提供者参数;
+
+typedef struct 域运行时工具提供者数量参数 {
+    size_t 数量;
+} 域运行时工具提供者数量参数;
+
+typedef struct 域运行时工具提供者标识参数 {
+    size_t 序号;
+    char *输出;
+    size_t 容量;
+} 域运行时工具提供者标识参数;
 
 typedef struct 域循环注册参数 {
     ag_context 所有者;
@@ -587,8 +603,35 @@ static int 添加动态提示段回调(const void *接口, void *用户, ag_erro
         return AG_ERR_UNSUPPORTED;
     }
     return 绑定->操作->添加动态提示段(
-        绑定->状态, 参数->所有者, 参数->名称, 参数->顺序, 参数->提供,
-        参数->用户, 参数->释放, 错误);
+        绑定->状态, 参数->所有者, 参数->名称, 参数->顺序,
+        参数->提供, 参数->用户, 参数->释放, 错误);
+}
+
+static int 添加上下文动态提示段上下文回调(const void *接口, void *用户,
+                                      ag_error *错误)
+{
+    const ag_agent_domain_binding *绑定 = 取绑定(接口);
+    域动态提示段参数 *参数 = (域动态提示段参数 *)用户;
+    if (!绑定 || !绑定->操作->添加动态提示段上下文) {
+        设置错误(错误, AG_ERR_UNSUPPORTED, "agent domain unavailable");
+        return AG_ERR_UNSUPPORTED;
+    }
+    return 绑定->操作->添加动态提示段上下文(
+        绑定->状态, 参数->所有者, 参数->名称, 参数->顺序,
+        参数->提供上下文, 参数->用户, 参数->释放, 错误);
+}
+
+static int 添加运行时工具提供者回调(const void *接口, void *用户,
+                                    ag_error *错误)
+{
+    const ag_agent_domain_binding *绑定 = 取绑定(接口);
+    域运行时工具提供者参数 *参数 = (域运行时工具提供者参数 *)用户;
+    if (!绑定 || !绑定->操作->添加运行时工具提供者) {
+        设置错误(错误, AG_ERR_UNSUPPORTED, "agent domain unavailable");
+        return AG_ERR_UNSUPPORTED;
+    }
+    return 绑定->操作->添加运行时工具提供者(
+        绑定->状态, 参数->所有者, 参数->标识, 错误);
 }
 
 static int 生成提示文本回调(const void *接口, void *用户, ag_error *错误)
@@ -677,6 +720,103 @@ int 添加上下文动态提示段(ag_agent_domain *域, const char *名称, int
     };
     return 调用插件接口(域->调用者, 代理域插件标识, 代理域接口标识,
                          添加动态提示段回调, &参数, 错误);
+}
+
+int 添加上下文动态提示段上下文(ag_agent_domain *域, const char *名称,
+                              int 顺序, ag_prompt_context_v2_fn 提供,
+                              void *用户, ag_effect_fn 释放,
+                              ag_error *错误)
+{
+    if (!句柄有效(域) || !名称 || !提供) {
+        设置错误(错误, AG_ERR_INVALID, "invalid dynamic prompt section");
+        return AG_ERR_INVALID;
+    }
+    域动态提示段参数 参数 = {
+        .所有者 = 域->调用者,
+        .名称 = 名称,
+        .顺序 = 顺序,
+        .提供上下文 = 提供,
+        .用户 = 用户,
+        .释放 = 释放,
+    };
+    return 调用插件接口(域->调用者, 代理域插件标识, 代理域接口标识,
+                         添加上下文动态提示段上下文回调, &参数, 错误);
+}
+
+int 添加上下文运行时工具提供者(ag_agent_domain *域, const char *提供者标识,
+                            ag_error *错误)
+{
+    if (!句柄有效(域) || !提供者标识 || !*提供者标识) {
+        设置错误(错误, AG_ERR_INVALID,
+                 "invalid runtime tool provider registration");
+        return AG_ERR_INVALID;
+    }
+    域运行时工具提供者参数 参数 = {
+        .所有者 = 域->调用者,
+        .标识 = 提供者标识,
+    };
+    return 调用插件接口(域->调用者, 代理域插件标识, 代理域接口标识,
+                         添加运行时工具提供者回调, &参数, 错误);
+}
+
+static int 运行时工具提供者数量回调(const void *接口, void *用户,
+                                 ag_error *错误)
+{
+    const ag_agent_domain_binding *绑定 = 取绑定(接口);
+    域运行时工具提供者数量参数 *参数 =
+        (域运行时工具提供者数量参数 *)用户;
+    if (!绑定 || !绑定->操作->运行时工具提供者数量) {
+        设置错误(错误, AG_ERR_UNSUPPORTED, "agent domain unavailable");
+        return AG_ERR_UNSUPPORTED;
+    }
+    参数->数量 = 绑定->操作->运行时工具提供者数量(绑定->状态);
+    return AG_OK;
+}
+
+size_t 运行时工具提供者数量(ag_agent_domain *域)
+{
+    if (!句柄有效(域)) {
+        return 0;
+    }
+    域运行时工具提供者数量参数 参数 = {0};
+    ag_error 错误;
+    清空错误(&错误);
+    if (调用插件接口(域->调用者, 代理域插件标识, 代理域接口标识,
+                     运行时工具提供者数量回调, &参数, &错误) != AG_OK) {
+        return 0;
+    }
+    return 参数.数量;
+}
+
+static int 取运行时工具提供者标识回调(const void *接口, void *用户,
+                                   ag_error *错误)
+{
+    const ag_agent_domain_binding *绑定 = 取绑定(接口);
+    域运行时工具提供者标识参数 *参数 =
+        (域运行时工具提供者标识参数 *)用户;
+    if (!绑定 || !绑定->操作->取运行时工具提供者标识) {
+        设置错误(错误, AG_ERR_UNSUPPORTED, "agent domain unavailable");
+        return AG_ERR_UNSUPPORTED;
+    }
+    return 绑定->操作->取运行时工具提供者标识(
+        绑定->状态, 参数->序号, 参数->输出, 参数->容量, 错误);
+}
+
+int 取运行时工具提供者标识(ag_agent_domain *域, size_t 序号,
+                         char *输出, size_t 容量, ag_error *错误)
+{
+    if (!句柄有效(域) || !输出 || 容量 == 0) {
+        设置错误(错误, AG_ERR_INVALID, "invalid runtime tool provider query");
+        return AG_ERR_INVALID;
+    }
+    输出[0] = '\0';
+    域运行时工具提供者标识参数 参数 = {
+        .序号 = 序号,
+        .输出 = 输出,
+        .容量 = 容量,
+    };
+    return 调用插件接口(域->调用者, 代理域插件标识, 代理域接口标识,
+                         取运行时工具提供者标识回调, &参数, 错误);
 }
 
 char *生成提示文本(ag_agent_domain *域, ag_error *错误)

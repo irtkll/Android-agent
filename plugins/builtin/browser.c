@@ -673,7 +673,6 @@ static const ag_tool_spec 浏览器工具表[] = {
             "},\"required\":[\"ref\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = false,
-        .破坏性 = true,
     },
     {
         .名称 = "browser_type",
@@ -693,7 +692,6 @@ static const ag_tool_spec 浏览器工具表[] = {
             "\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = false,
-        .破坏性 = true,
     },
     {
         .名称 = "browser_eval",
@@ -710,7 +708,6 @@ static const ag_tool_spec 浏览器工具表[] = {
             "},\"required\":[\"script\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = false,
-        .破坏性 = true,
     },
     {
         .名称 = "browser_key",
@@ -727,7 +724,6 @@ static const ag_tool_spec 浏览器工具表[] = {
             "},\"required\":[\"key\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = false,
-        .破坏性 = true,
     },
     {
         .名称 = "browser_mouse",
@@ -749,7 +745,6 @@ static const ag_tool_spec 浏览器工具表[] = {
             "},\"required\":[\"x\",\"y\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = false,
-        .破坏性 = true,
     },
     {
         .名称 = "browser_screenshot",

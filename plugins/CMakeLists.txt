@@ -123,7 +123,7 @@ set(AGENT_CORE_PLUGIN_SOURCES
 )
 set(AGENT_CORE_DESCRIPTOR ${CMAKE_CURRENT_BINARY_DIR}/agent_plugin_core_descriptor.c)
 join_metadata_list(core_optional
-    mcp runtime-tools jobs skills user-input)
+    mcp agent.team runtime-tools jobs skills user-input)
 join_metadata_list(core_provides
     agent.config agent.domain workspace prompt.default session.memory
     session.jsonl session.runtime provider.openai provider.anthropic
@@ -253,6 +253,10 @@ add_agent_plugin(agent_plugin_mcp builtin/mcp.c ag_plugin_mcp "mcp"
     DESCRIPTION "MCP server tools."
     DEPS workspace agent.domain agent.config
     OPTIONAL_DEPS session.runtime)
+add_agent_plugin(agent_plugin_team builtin/team.c ag_plugin_team "agent.team"
+    NAME "Team"
+    DESCRIPTION "Multi-agent team identities, messages, tasks, roles, and governance primitives."
+    DEPS agent.domain workspace agent.config session.runtime)
 add_agent_plugin(agent_plugin_observe builtin/observe.c ag_plugin_observe "observe"
     NAME "Observability"
     DESCRIPTION "Trace observer and workspace file events."
@@ -276,7 +280,7 @@ foreach(plugin_target
         agent_plugin_tools_device agent_plugin_tools_pkg
         agent_plugin_tools_browser
         agent_plugin_runtime_background
-        agent_plugin_jobs agent_plugin_skills agent_plugin_mcp
+        agent_plugin_jobs agent_plugin_skills agent_plugin_mcp agent_plugin_team
         agent_plugin_observe agent_plugin_sense agent_plugin_access)
     target_link_libraries(${plugin_target} PRIVATE
         "-Wl,--whole-archive" agent_plugin_client "-Wl,--no-whole-archive"

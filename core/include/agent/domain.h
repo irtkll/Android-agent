@@ -74,6 +74,17 @@ typedef struct ag_agent_domain_ops {
                    ag_agent *代理, const char *参数, ag_buf *输出,
                    ag_error *错误);
 
+    /* 运行时工具提供者与带会话上下文的动态提示段（协议版本 3 起）。 */
+    int (*添加运行时工具提供者)(void *状态, ag_context 所有者,
+                              const char *标识, ag_error *错误);
+    size_t (*运行时工具提供者数量)(void *状态);
+    int (*取运行时工具提供者标识)(void *状态, size_t 序号, char *输出,
+                               size_t 容量, ag_error *错误);
+    int (*添加动态提示段上下文)(void *状态, ag_context 所有者,
+                              const char *名称, int 顺序,
+                              ag_prompt_context_v2_fn 提供, void *用户,
+                              ag_effect_fn 释放, ag_error *错误);
+
     /* 接口协议版本；获取句柄时用它验证插件已启用。 */
     int (*版本)(void *状态);
 } ag_agent_domain_ops;

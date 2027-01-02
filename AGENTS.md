@@ -13,11 +13,11 @@
 
 ## 核心原则
 
-- **微内核**：通用插件宿主已是同级独立项目 `../通用插件宿主`，宿主实现全部在其 `源码/`；本项目通过 `AGENT_HOST_ROOT`（默认同级目录）消费。宿主只保留插件表、依赖、上下文、生命周期、使用记录、效果、接口调用、运行时、调度、内存、插件来源、控制面和进程代理；不得 include 工具/Provider/Session/UI 类型、应用域配置头、`插件宿主/plugin_store.h`、`插件宿主/manifest.h`，也不得依赖 dlopen/JSON/SHA/签名或 SDL/JNI/Android/FreeType。宿主**只有一个编译目标 `plugin_host`**；管理器/调度/内存/插件来源全部直接编进这个可执行程序。`ag_plugin_runtime` / `创建插件运行时` 是插件管理器模块的运行时结构体，名字是历史误名；`通用插件宿主/源码/应用/宿主.c` 是入口/主循环。Agent 域名实现（`agent_domain.c`）只在 `agent.domain` 插件模块，进程配置服务（`config_service.c`）只在 `agent.config` 插件模块；`core/src` 的 SDK 只放数据契约/接口助手/纯函数。SDL UI slot 由 `ui/ui_plugin.c` 直接持有；Android 前端协议和 UI 目录在 `platform/android/frontend_android.c`，App 进程只做 JNI/IPC 客户端。Agent 专用 HTTP/SSE/路径沙箱在 `support/`，宿主不链接它们。
+- **微内核**：通用插件宿主是独立闭源项目；本项目只消费仓库内 `third_party/plugin_host/` 的预编译 SDK 头文件、静态库、`plugin_host` 和 `libagent_host_exec.so`，不读取宿主源码。宿主只保留插件表、依赖、上下文、生命周期、使用记录、效果、接口调用、运行时、调度、内存、插件来源、控制面和进程代理；不得 include 工具/Provider/Session/UI 类型、应用域配置头、`插件宿主/plugin_store.h`、`插件宿主/manifest.h`，也不得依赖 dlopen/JSON/SHA/签名或 SDL/JNI/Android/FreeType。宿主**只有一个编译目标 `plugin_host`**；管理器/调度/内存/插件来源全部直接编进这个可执行程序。`ag_plugin_runtime` / `创建插件运行时` 是插件管理器模块的运行时结构体，名字是历史误名；`通用插件宿主/源码/应用/宿主.c` 是入口/主循环。Agent 域名实现（`agent_domain.c`）只在 `agent.domain` 插件模块，进程配置服务（`config_service.c`）只在 `agent.config` 插件模块；`core/src` 的 SDK 只放数据契约/接口助手/纯函数。SDL UI slot 由 `ui/ui_plugin.c` 直接持有；Android 前端协议和 UI 目录在 `platform/android/frontend_android.c`，App 进程只做 JNI/IPC 客户端。Agent 专用 HTTP/SSE/路径沙箱在 `support/`，宿主不链接它们。
 - **内核单调度线程**：进程内只允许一个 `ag_plugin_runtime`；内核**不创建线程**。创建运行时的线程是调度线程；会改内核状态/内核内存的公共入口通过 `通用插件宿主/源码/运行时/提交队列.c` 的无锁环提交，由调度线程通过 `泵内核调度` 执行；其他线程提交后等待。`plugin_host` 主线程跑 `运行宿主`（poll 内核 eventfd、进程完成 pipe、CLI fd）；Android 宿主子进程的主线程同样是调度线程，App 进程不持有内核；SDL 主循环每帧 `泵`。内核内不得使用 `pthread_mutex_t` / `pthread_cond_t`，也不得 `pthread_create` / `pthread_join`；futex 只用于睡眠唤醒，不能当锁。`调用插件接口` 和 trace 观察器在调用方线程执行回调，以保留 `_Thread_local` 会话/工作区上下文。
 - **内核内存**：`通用插件宿主/third_party/内存池/内存管理.c` 是原始单任务尺寸类池（窗口 1GiB，Android 从 8GiB 起、桌面从 32TiB 起）；`通用插件宿主/源码/内存/分配器.c` 提供显式 `ag_allocator`，`内核内存.c` 是默认池实现。池达不到的请求返回 NULL，不再回退 libc。内核 JSON 由 `通用插件宿主/源码/来源/JSON值.c` 自实现，不使用 yyjson。管理器、运行时、宿主配置走池；插件来源的路径/`dlopen` 临时仍用 libc，但不进入内核池。
 - **一切皆插件**：Agent 插件（工具、Provider、Agent 循环/策略、Prompt、Session）和 SDL UI 插件（`ui_plugin_v1` 经适配器转成 `ag_plugin_v2`）都由通用宿主加载；插件 `.so` 只导出 `插件客户端_运行` 和 `ag_plugin_metadata`，由官方 `plugin_host_sdk` 驱动握手、配置应用和回调分发。`ag_plugin_v2` 是 Agent 进程内描述符（应用顺序/接口归属），宿主不再解释它。`frontend.android` 是 Android UI 的聚合宿主插件；17 个 `ui.android.*` 是它内部的 UI 组件目录，不是独立宿主插件。UI 窗口/事件循环/IME/滚动/输入框编辑由 `ui_backend_v1` 后端插件提供，启动层只保留入口和插件加载。宿主运行时本身不是插件：不要为了拿 `ag_context` 把宿主注册进插件表，宿主只调用管理 API。
-- **官方插件 SDK**：插件端握手、元数据/描述符、配置应用、宿主方法/钩子/观察器分发、依赖边映射由 `../通用插件宿主/sdk` 的 `libplugin_host_sdk.a` 提供；本项目的 `sdk/plugin_client` 只保留 Agent 语义适配（`ag_context`、域编解码、同步边调用）。禁止再复制宿主的传输/队列/协议实现，也不要把 Agent 类型加进通用宿主。
+- **官方插件 SDK**：插件端握手、元数据/描述符、配置应用、宿主方法/钩子/观察器分发、依赖边映射由 `third_party/plugin_host/` 的 `libplugin_host_sdk.a` 提供；本项目的 `sdk/plugin_client` 只保留 Agent 语义适配（`ag_context`、域编解码、同步边调用）。禁止再复制宿主的传输/队列/协议实现，也不要把 Agent 类型加进通用宿主。
 - **插件可停用/卸载**：所有能力插件与第三方插件走同一加载器；插件启停通过内核插件管理扩展点/CLI 立即生效，宿主 `--config` 文件保存插件状态；`--config-json` 只改运行时。宿主不保存能力清单；插件实现多少能力由插件自己决定。不要把具体能力逻辑塞进 `通用插件宿主/源码/核心/` 来绕过卸载边界；`ag_usage` 这类跨层结构只能是纯数据契约，token 估算放在 `plugins/builtin/context_usage.c`。
 - **注册即 effect**：插件通过传入的 `ag_context` 注册资源；Agent 域的 `添加上下文工具/提供者/会话/...` 由 `agent.domain` 插件的域注册表实现，跨插件能力由插件接口表（`添加上下文接口` / `调用插件接口`）提供，UI slot 由 UI host 直接持有。内核不再有通用能力表，也不再有独立 service 注册表；不要绕过上下文直接改宿主全局表；资源卸载必须可回收。
 - **模块化**：`通用插件宿主` / `core` / `plugins` / `ui` / `platform` / `app` 的依赖方向由 CMake 目标固定。
@@ -46,6 +46,7 @@
 | 设备权限 | `device.access`（无障碍/通知/root/ADB/后台状态聚合、打开授权设置；`device.input` 由 `tools.device` 提供 ADB/root 原始输入） |
 | 命令 | `command.core` / `checkpoints` |
 | Skill / MCP | `skills`（工作区 + 全局 `<filesDir>/skills`，仓库 `skills/` 随 APK 打包） / `mcp`（每工作区+会话服务器，`runtime-tools` 接口） |
+| 多代理团队 | `agent.team`（隐藏成员会话、ECDSA 身份、消息/任务/角色/组织/选举/资源声明原语，25 个 `team_*` 工具经 `runtime-tools` 多提供者注入，按工作区+会话动态身份卡，`session/turn-complete` 事件驱动唤醒） |
 | 可观测性 | `observe`（按工作区 watcher；Linux fanotify+PID，回退 inotify） |
 | Android UI | `frontend.android` 聚合宿主插件，内部 17 个 UI 组件：theme/shell/chat/composer/usage/sessions/trace/jobs/sense/attachment_preview/permission/ask_user/settings + provider/plugins/workspace/device 4 个设置分组 |
 
@@ -86,6 +87,6 @@ source scripts/env.sh
 - `tools/post-execute` 改写输出必须用 `设置工具输出`；不得直接 `free` 或赋值 `ag_tool_hook_info.输出->文本`。
 - `设置代理配置` 修改 `提供者名称` / `会话名称` / `代理循环名称` 前必须先销毁 Agent；存在活动 Agent 时配置插件返回 `AG_ERR_BUSY`（来自 Agent 域配置检查）。
 - 修改公共 ABI 必须递增 `AG_PLUGIN_ABI_VERSION` 或新增版本化接口；动态插件不得依赖 core 未导出符号。
-- 通用插件宿主核心与插件来源默认隐藏实现符号：`plugin_host`/`agent_host_exec` 以 hidden visibility 编译，不导出插件 API 或控制面符号；插件端符号由官方 `libplugin_host_sdk.a` 在插件进程内部提供，Agent 语义在 `sdk/plugin_client` 适配层。`插件表_*`、`上下文_*`、`依赖_*`、`提交队列_*`、`内存管理_*` 等内部符号不得进入动态符号表。Agent 构建和测试不定义 `PLUGIN_HOST_INPROCESS_TEST`，不链接静态插件集合；测试只允许纯库测试和 `.so` 进程插件测试。`调用插件接口`、`添加上下文接口/清理/钩子/观察器`、`发出事件` 是 Agent 适配层 API，不是宿主导出；新增导出必须同步更新 `../通用插件宿主/脚本/检查插件ABI.sh` 并保证 `agent_test_plugin_abi_*` 通过。
+- 通用插件宿主核心与插件来源默认隐藏实现符号：`plugin_host`/`agent_host_exec` 以 hidden visibility 编译，不导出插件 API 或控制面符号；插件端符号由官方 `libplugin_host_sdk.a` 在插件进程内部提供，Agent 语义在 `sdk/plugin_client` 适配层。`插件表_*`、`上下文_*`、`依赖_*`、`提交队列_*`、`内存管理_*` 等内部符号不得进入动态符号表。Agent 构建和测试不定义 `PLUGIN_HOST_INPROCESS_TEST`，不链接静态插件集合；测试只允许纯库测试和 `.so` 进程插件测试。`调用插件接口`、`添加上下文接口/清理/钩子/观察器`、`发出事件` 是 Agent 适配层 API，不是宿主导出；新增导出必须同步更新 `scripts/检查插件ABI.sh` 并保证 `agent_test_plugin_abi_*` 通过。
 - 新增插件必须更新 [docs/plugins.md](docs/plugins.md) 和测试；破坏依赖方向或上下文生命周期的改动直接拒绝。
 - 不要在 `core/` 里直接调用 Android/Java。

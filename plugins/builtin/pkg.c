@@ -2071,7 +2071,6 @@ static const ag_tool_spec 网络工具表[] = {
         .只读 = false,
         .需要授权 = true,
         .工作区工具 = true,
-        .破坏性 = true,
     },
 };
 

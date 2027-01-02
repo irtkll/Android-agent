@@ -1,10 +1,26 @@
 #ifndef AGENT_TEST_COROUTINE_H
 #define AGENT_TEST_COROUTINE_H
 
-#include "调度/协程调度器.h"
-#include "调度/等待源.h"
+/* 预编译宿主的协程调度器入口；测试主体整体放进一条协程执行。 */
 
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct mco_coro mco_coro;
+void *协程_用户数据(void);
+int 协程调度器_创建协程(void (*函数)(mco_coro *), void *用户数据);
+int 协程调度器_运行(void);
+void 协程调度器_停止(void);
+void 协程调度器_重置停止(void);
+int 等待源_初始化(void);
+void 等待源_清理(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 typedef struct 测试协程参数 {
     int (*主体)(void *);

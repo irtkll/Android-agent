@@ -3,6 +3,7 @@
 #define AGENT_DOMAIN_IMPL
 #include "agent/kernel.h"
 
+#include "agent/runtime.h"
 #include "插件宿主/util.h"
 
 #include <stdio.h>
@@ -322,9 +323,14 @@ typedef struct 提示绑定 {
     int 顺序;
     char *文本;
     ag_prompt_context_fn 动态提供;
+    ag_prompt_context_v2_fn 动态提供上下文;
     void *动态用户;
     ag_effect_fn 动态释放;
 } 提示绑定;
+
+typedef struct 运行时工具提供者绑定 {
+    char *标识;
+} 运行时工具提供者绑定;
 
 typedef struct 循环绑定 {
     ag_agent_factory_fn 工厂;
@@ -375,6 +381,16 @@ static void 释放循环绑定(void *接口)
 static void 释放命令绑定(void *接口)
 {
     free(接口);
+}
+
+static void 释放运行时工具提供者绑定(void *接口)
+{
+    运行时工具提供者绑定 *绑定 = (运行时工具提供者绑定 *)接口;
+    if (!绑定) {
+        return;
+    }
+    free(绑定->标识);
+    free(绑定);
 }
 
 static int 添加上下文工具(ag_context 上下文, const ag_tool_spec *规格,
@@ -675,6 +691,32 @@ static int 添加上下文动态提示段(ag_context 上下文, const char *名�
     return 结果码;
 }
 
+static int 添加上下文动态提示段上下文(ag_context 上下文, const char *名称,
+                                 int 顺序, ag_prompt_context_v2_fn 提供,
+                                 void *用户, ag_effect_fn 释放,
+                                 ag_error *错误)
+{
+    if (!上下文 || !名称 || !*名称 || !提供) {
+        设置错误(错误, AG_ERR_INVALID, "invalid dynamic prompt section");
+        return AG_ERR_INVALID;
+    }
+    提示绑定 *绑定 = 分配清零内存(1, sizeof(*绑定));
+    if (!绑定) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    绑定->顺序 = 顺序;
+    绑定->动态提供上下文 = 提供;
+    绑定->动态用户 = 用户;
+    绑定->动态释放 = 释放;
+    int 结果码 = 添加上下文能力(上下文, "agent.prompt", 名称, 绑定, NULL,
+                                 释放提示绑定, 错误);
+    if (结果码 != AG_OK) {
+        free(绑定);
+    }
+    return 结果码;
+}
+
 typedef struct 提示项 {
     const char *名称;
     const 提示绑定 *绑定;
@@ -714,10 +756,21 @@ static char *生成提示文本(ag_error *错误)
     }
     ag_buf 输出;
     初始化缓冲(&输出);
+    const char *工作区 = 运行时工作区();
+    const char *会话标识 = 运行时会话标识();
     for (size_t 索引 = 0; 索引 < 数量; 索引++) {
         const 提示绑定 *绑定 = 列表[索引].绑定;
         if (绑定->文本) {
             缓冲追加字符串(&输出, 绑定->文本);
+        } else if (绑定->动态提供上下文) {
+            ag_error 提供错误;
+            清空错误(&提供错误);
+            char *文本 = 绑定->动态提供上下文(
+                绑定->动态用户, 工作区, 会话标识, &提供错误);
+            if (文本 && *文本) {
+                缓冲追加字符串(&输出, 文本);
+            }
+            free(文本);
         } else if (绑定->动态提供) {
             ag_error 提供错误;
             清空错误(&提供错误);
@@ -1018,6 +1071,79 @@ static int 域添加动态提示段(void *状态, ag_context 所有者, const ch
                                  错误);
 }
 
+static int 域添加动态提示段上下文(void *状态, ag_context 所有者,
+                                const char *名称, int 顺序,
+                                ag_prompt_context_v2_fn 提供, void *用户,
+                                ag_effect_fn 释放, ag_error *错误)
+{
+    (void)状态;
+    return 添加上下文动态提示段上下文(所有者, 名称, 顺序, 提供, 用户,
+                                       释放, 错误);
+}
+
+static size_t 域运行时工具提供者数量(void *状态)
+{
+    (void)状态;
+    return 宿主能力数量("agent.runtime-tools");
+}
+
+static int 域取运行时工具提供者标识(void *状态, size_t 序号, char *输出,
+                                 size_t 容量, ag_error *错误)
+{
+    (void)状态;
+    if (!输出 || 容量 == 0) {
+        设置错误(错误, AG_ERR_INVALID, "invalid runtime tool provider query");
+        return AG_ERR_INVALID;
+    }
+    输出[0] = '\0';
+    const char *名称 = NULL;
+    const void *接口 = 宿主取能力("agent.runtime-tools", 序号, &名称,
+                                  NULL);
+    const 运行时工具提供者绑定 *绑定 =
+        (const 运行时工具提供者绑定 *)接口;
+    if (!绑定 || !绑定->标识) {
+        设置错误(错误, AG_ERR_INVALID,
+                "runtime tool provider index is invalid");
+        return AG_ERR_INVALID;
+    }
+    if (复制字符串(输出, 绑定->标识, 容量) >= 容量) {
+        设置错误(错误, AG_ERR_LIMIT, "runtime tool provider id too long");
+        return AG_ERR_LIMIT;
+    }
+    (void)名称;
+    return AG_OK;
+}
+
+static int 域添加运行时工具提供者(void *状态, ag_context 所有者,
+                                const char *标识, ag_error *错误)
+{
+    (void)状态;
+    if (!所有者 || !标识 || !*标识) {
+        设置错误(错误, AG_ERR_INVALID,
+                 "runtime tool provider requires plugin and id");
+        return AG_ERR_INVALID;
+    }
+    运行时工具提供者绑定 *绑定 =
+        分配清零内存(1, sizeof(*绑定));
+    if (!绑定) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    绑定->标识 = 复制文本(标识);
+    if (!绑定->标识) {
+        free(绑定);
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    int 结果码 = 添加上下文能力(
+        所有者, "agent.runtime-tools", 标识, 绑定, NULL,
+        释放运行时工具提供者绑定, 错误);
+    if (结果码 != AG_OK) {
+        释放运行时工具提供者绑定(绑定);
+    }
+    return 结果码;
+}
+
 static char *域生成提示文本(void *状态, ag_error *错误)
 {
     (void)状态;
@@ -1089,7 +1215,7 @@ static int 域执行命令(void *状态, ag_agent_domain *调用者域, const ch
 static int 域版本(void *状态)
 {
     (void)状态;
-    return 2;
+    return 3;
 }
 
 const ag_agent_domain_ops 代理域操作 = {
@@ -1110,6 +1236,10 @@ const ag_agent_domain_ops 代理域操作 = {
     .取会话插件标识 = 域取会话插件标识,
     .添加提示段 = 域添加提示段,
     .添加动态提示段 = 域添加动态提示段,
+    .添加动态提示段上下文 = 域添加动态提示段上下文,
+    .添加运行时工具提供者 = 域添加运行时工具提供者,
+    .运行时工具提供者数量 = 域运行时工具提供者数量,
+    .取运行时工具提供者标识 = 域取运行时工具提供者标识,
     .生成提示文本 = 域生成提示文本,
     .添加循环 = 域添加循环,
     .取循环插件标识 = 域取循环插件标识,

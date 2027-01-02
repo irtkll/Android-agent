@@ -22,17 +22,9 @@ function(add_agent_unit_test name source)
 endfunction()
 
 function(add_agent_process_test name source)
-    add_executable(${name} ${source}
-        ${PLUGIN_HOST_CORE_SOURCES}
-        ${PLUGIN_HOST_PLUGIN_SOURCES}
-        ${PLUGIN_HOST_SCHED_SOURCES}
-        ${PLUGIN_HOST_PROCESS_SOURCES})
+    add_executable(${name} ${source})
     target_compile_options(${name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
-    # 直接编译宿主传输/控制面源码，必须和宿主自身测试一样定义
-    # PLUGIN_HOST_TEST，否则 进程插件_调用方法 等测试入口不会声明。
-    target_compile_definitions(${name} PRIVATE PLUGIN_HOST_TEST)
     target_include_directories(${name} PRIVATE
-        ${PLUGIN_HOST_INCLUDE_DIRS}
         ${AGENT_ROOT}/core/include
         ${AGENT_ROOT}/core/src
         ${AGENT_ROOT}/support/include
@@ -41,13 +33,10 @@ function(add_agent_process_test name source)
     )
     target_link_libraries(${name} PRIVATE
         agent_config_service agent_sdk agent_support plugin_host_sdk
-        Threads::Threads ${CMAKE_DL_LIBS} yyjson)
+        plugin_host_testkit Threads::Threads ${CMAKE_DL_LIBS} yyjson)
     add_test(NAME ${name} COMMAND ${name})
-    if(TARGET plugin_host)
-        add_dependencies(${name} plugin_host)
-        set_tests_properties(${name} PROPERTIES
-            ENVIRONMENT "PLUGIN_HOST_RUNNER=$<TARGET_FILE:plugin_host>")
-    endif()
+    set_tests_properties(${name} PROPERTIES
+        ENVIRONMENT "PLUGIN_HOST_RUNNER=${PLUGIN_HOST_DIR}/linux-x86_64/bin/plugin_host")
 endfunction()
 
 # 进程插件测试用 .so：崩溃插件、无元数据插件、设备控制协议插件。
@@ -239,6 +228,18 @@ add_dependencies(agent_test_sense
     agent_test_device_control_plugin agent_test_prompt_probe_plugin)
 set_tests_properties(agent_test_sense PROPERTIES TIMEOUT 60)
 
+add_agent_process_test(agent_test_team test_team.c)
+target_include_directories(agent_test_team PRIVATE
+    ${AGENT_ROOT}/core/include
+    ${AGENT_ROOT}/plugins/builtin)
+target_compile_definitions(agent_test_team PRIVATE
+    AGENT_TEST_CORE_PLUGIN="$<TARGET_FILE:agent_plugin_core>"
+    AGENT_TEST_TEAM_PLUGIN="$<TARGET_FILE:agent_plugin_team>"
+    AGENT_TEST_PROMPT_PROBE_PLUGIN="$<TARGET_FILE:agent_test_prompt_probe_plugin>")
+add_dependencies(agent_test_team agent_plugin_core agent_plugin_team
+    agent_test_prompt_probe_plugin)
+set_tests_properties(agent_test_team PROPERTIES TIMEOUT 30)
+
 if(NOT ANDROID)
     add_test(NAME agent_test_kernel_boundary
         COMMAND ${AGENT_ROOT}/scripts/检查内核边界.sh)
@@ -342,10 +343,8 @@ add_agent_unit_test(agent_test_anthropic test_anthropic_mock.c
 target_link_libraries(agent_test_anthropic PRIVATE
     "-Wl,--start-group" agent_plugin_sdk agent_plugin_client
     "-Wl,--end-group")
-add_agent_unit_test(agent_test_plugin_metadata test_plugin_metadata.c
-    ${AGENT_HOST_ROOT}/源码/来源/插件元数据.c)
-target_include_directories(agent_test_plugin_metadata PRIVATE
-    ${AGENT_HOST_ROOT}/源码/来源)
+add_agent_unit_test(agent_test_plugin_metadata test_plugin_metadata.c)
+target_link_libraries(agent_test_plugin_metadata PRIVATE plugin_host_testkit)
 target_compile_definitions(agent_test_plugin_metadata PRIVATE
     AGENT_TEST_METADATA_PLUGIN="$<TARGET_FILE:agent_plugin_tools_time>"
     AGENT_TEST_NO_METADATA_PLUGIN="$<TARGET_FILE:agent_test_no_metadata_plugin>")

@@ -1,6 +1,6 @@
 /* tools.browser 进程插件测试：宿主只加载 .so，前端用测试插件提供
  * browser.control，验证工具请求形状、回包透传和 trusted touch 标记。 */
-#include "进程插件/进程插件.h"
+#include "test_host_api.h"
 
 #include "test_common.h"
 #include "test_coroutine.h"

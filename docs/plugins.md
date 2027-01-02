@@ -2,7 +2,7 @@
 
 > UI 设置分组插件的 ABI 与示例见 [ui-plugins.md](ui-plugins.md)。
 
-> 先读 [design.md](design.md) 和 [architecture.md](architecture.md)。2026-11-17 起宿主插件 ABI 是官方 `ag_plugin_metadata` + `插件客户端_运行`，由 `../通用插件宿主/sdk` 的 `libplugin_host_sdk.a` 实现；`AG_PLUGIN_ABI_VERSION` 在宿主 `abi.h`（当前 47）。`ag_plugin_v2` 只是 Agent 进程内描述符，不再是宿主 ABI。`../通用插件宿主/` 是独立的通用插件宿主项目，唯一编译目标是 `plugin_host`；能力插件各自是独立 `.so`，由 manifest 加载；宿主通过 `plugin_host --plugin-runner` 启动独立 runner，在 runner 中加载插件。
+> 先读 [design.md](design.md) 和 [architecture.md](architecture.md)。2026-11-17 起宿主插件 ABI 是官方 `ag_plugin_metadata` + `插件客户端_运行`，由 `third_party/plugin_host/` 的 `libplugin_host_sdk.a` 实现；`AG_PLUGIN_ABI_VERSION` 在宿主 `abi.h`（当前 47）。`ag_plugin_v2` 只是 Agent 进程内描述符，不再是宿主 ABI。通用插件宿主是独立闭源项目，本仓库只消费 `third_party/plugin_host/` 的预编译产物（`plugin_host`、SDK 静态库和 Android `libagent_host_exec.so`）；能力插件各自是独立 `.so`，由 manifest 加载；宿主通过 `plugin_host --plugin-runner` 启动独立 runner，在 runner 中加载插件。
 
 ## 插件描述符
 
@@ -137,11 +137,11 @@ typedef struct ag_tool_spec {
     bool 已禁用;                   /* 跨进程规格由所有者按配置求值后置位 */
     bool 工作区工具;               /* 路径由 workspace 解析，可在工作区模式暴露 */
     bool 可附加媒体;               /* 输出可带 attach/path，作为视觉上下文 */
-    bool 破坏性;                   /* 自主模式执行前要求确认 */
+    bool 破坏性;                   /* 可能删除文件；自主模式仅在实际删除时确认 */
 } ag_tool_spec;
 ```
 
-权限由 Agent 循环执行：`只读` 自动允许；`需要授权` 在 confirm 模式走权限回调；`破坏性` 在 auto 模式也要求确认。循环不再按工具名/参数形状推断破坏性。`启用` 返回 false 时，内核的 `工具已启用` 返回 false，Agent 不会把该工具放进系统提示和请求的工具模式。Shell 插件用它按 `工作模式` 隐藏 `shell_run`（`workspace` / `plan` 不暴露）。
+权限由 Agent 循环执行：`只读` 自动允许；`需要授权` 只在 confirm 模式走权限回调；`full` 模式跳过所有授权；`auto` 模式默认全部放行，只有**本次调用确实会删除文件**才要求确认——`shell_run` / `device_shell` 检查 `command` 是否包含 `rm`/`rmdir`/`unlink`/`shred`/`find -delete` 等删除命令，`pkg` 检查 `remove`/`clean`/`-R`/`-c`，其他声明了 `破坏性` 的工具按工具名中的 delete/remove/drop/clear 等词判断。普通写文件、运行命令、浏览器操作、MCP 读写不会弹授权。`启用` 返回 false 时，内核的 `工具已启用` 返回 false，Agent 不会把该工具放进系统提示和请求的工具模式。Shell 插件用它按 `工作模式` 隐藏 `shell_run`（`workspace` / `plan` 不暴露）。
 
 ### Provider
 
@@ -225,6 +225,14 @@ ag_session_manager *查找会话管理器(ag_agent_domain *域);
 - 事件、授权请求和回合完成回调都带 `会话标识`；JNI 用它把 `text/tool/usage/done` 路由到对应会话，后台会话的 `done` 不会切换前台状态。
 - `重建空闲` 只在没有任务运行时销毁所有空闲 Agent 和槽配置（用于配置热更新/工作区插件重载）；有任务运行时返回 `AG_ERR_BUSY`，不打断后台会话。
 - `checkpoints` 为每个工作区维护独立的检查点状态；`agent/turn-start` 和 `tools/post-execute` 钩子按线程运行时工作区选择状态，不同工作区并发回合不会互相快照/回滚。后台任务工具（`job_status/job_output/job_kill`）在工具层按会话过滤，同一工作区的其他会话不能凭 job id 读取或终止任务；`jobs` 插件接口本身仍是工作区级，供 UI 展示全部任务。
+
+### 多代理团队
+
+`agent.team` 是独立能力插件，提供团队身份、消息、任务、角色、组织与治理原语：
+
+- 团队成员是隐藏成员会话：通过 `session.runtime` 的内部会话能力创建并标记，跳过 UI 聊天流和完成回调；成员回合结束由 `session/turn-complete` 事件驱动收件箱和任务流转，不轮询会话状态。成员身份卡通过带会话上下文的动态提示段按工作区+会话注入。
+- 使用 `runtime-tools` 多提供者向 Agent 暴露团队工具；`agent.react` 按会话询问 `agent.domain` 登记的运行时工具提供者，因此 MCP 与 `agent.team` 可以共存，无需在循环里硬编码插件 ID。团队不设预算约束。
+- 身份使用 mbedtls 做 ECDSA 签名/验签；团队状态、运行时工具提供者和动态提示段均归插件上下文，卸载时随上下文回收。
 
 ### 跨插件接口
 
@@ -536,6 +544,8 @@ MCP 默认**不执行**工作区里的 `.agent/mcp.json`（其中的 command 等
 .agent/branches/<name>/files/        命名分支快照
 .agent/branches/<name>/session.jsonl
 ```
+
+- `agent.team`：多代理团队插件。团队成员是隐藏成员会话，使用 `session.runtime` 的内部会话能力，跳过 UI 聊天流与完成回调，通过 `session/turn-complete` 事件驱动收件箱和任务流转，不轮询会话状态；提供身份、消息、任务、角色、组织与治理原语，身份使用 mbedtls 做 ECDSA 签名；注册 `runtime-tools` 多提供者按会话暴露团队工具，可与 MCP 共存，且不设预算约束（详见“多代理团队”）。
 
 ## Observability
 
@@ -999,9 +1009,9 @@ ADB/root 是虚拟屏的最小依赖；无障碍不参与。普通 App 没有
 `event:"browser"` 回调 `BrowserControl.handle`，不把 WebView 类型带进
 宿主。浏览器未打开时，除 `browser_open` 外的操作会提示先打开；宿主在
 后台或聊天 Activity 已销毁时无法创建面板，需要先把 App 切到前台。点击/
-输入/按键/鼠标/求值标记为破坏性工具（自主模式会确认），但普通对话里
-不再逐次弹授权框，否则浏览器面板和授权对话框会互相遮挡；页面里的购买、
-提交等副作用仍由用户当场观察和停止。
+点击/输入/按键/鼠标/求值在 confirm 模式需要确认，在 auto/full 模式直接
+执行，不再逐次弹授权框，否则浏览器面板和授权对话框会互相遮挡；页面里的
+购买、提交等副作用仍由用户当场观察和停止。
 
 ## device.access（设备权限/访问代理）
 

@@ -368,7 +368,8 @@ static bool 事件需要外部(const char *事件)
     return strcmp(事件, AG_EVENT_FS_CHANGED) == 0 ||
            strcmp(事件, AG_EVENT_FS_RESTORED) == 0 ||
            strcmp(事件, AG_RUNTIME_SESSION_START_EVENT) == 0 ||
-           strcmp(事件, AG_RUNTIME_SESSION_END_EVENT) == 0;
+           strcmp(事件, AG_RUNTIME_SESSION_END_EVENT) == 0 ||
+           strcmp(事件, AG_RUNTIME_SESSION_TURN_END_EVENT) == 0;
 }
 
 int 发出事件(ag_context 调用者, const char *事件, void *载荷,

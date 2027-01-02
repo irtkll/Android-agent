@@ -1954,7 +1954,8 @@ static void 注册服务器工具(MCP会话状态 *会话, 服务器状态 *服�
         代理->规格.参数JSON = 代理->模式副本;
         代理->规格.只读 = false;
         代理->规格.需要授权 = true;
-        /* MCP 工具可能执行任意远端/本地操作，自主模式也应确认。 */
+        /* MCP 工具可能删除远端/本地数据；自主模式只在工具名像删除操作
+         * （delete/remove/drop/clear/...）时确认，普通读写调用直接放行。 */
         代理->规格.破坏性 = true;
         if (!压入指针向量(&会话->工具列表, 代理)) {
             写日志(AG_LOG_WARN, "mcp[%s]: out of memory while adding tools",
@@ -2783,6 +2784,15 @@ static int 插件应用(ag_context 上下文, const char *配置JSON, ag_error *
     状态->接口.操作 = &运行时工具操作;
     状态->接口.状态 = 状态;
     结果码 = 添加上下文接口(上下文, "runtime-tools", &状态->接口, 错误);
+    if (结果码 != AG_OK) {
+        return 结果码;
+    }
+    ag_agent_domain *域 = 获取代理域(上下文, 错误);
+    if (!域) {
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_UNSUPPORTED;
+    }
+    结果码 = 添加上下文运行时工具提供者(域, "mcp", 错误);
+    释放代理域(域);
     if (结果码 != AG_OK) {
         return 结果码;
     }

@@ -1,6 +1,6 @@
 /* device.sense 进程插件测试：假 frontend.android 提供感知事件，验证
  * device_activity 工具和跨进程动态提示段。 */
-#include "进程插件/进程插件.h"
+#include "test_host_api.h"
 
 #include "test_common.h"
 

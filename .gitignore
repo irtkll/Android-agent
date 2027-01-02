@@ -30,6 +30,8 @@ __pycache__/
 *.a
 *.so
 *.dex
+!third_party/plugin_host/**/*.a
+!third_party/plugin_host/**/*.so
 
 # 运行/调试残留
 .agent/

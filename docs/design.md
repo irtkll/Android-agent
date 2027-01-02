@@ -57,7 +57,7 @@ core/
   agent_domain_impl    域实现（只链接进 agent.core 聚合插件）
   agent_config_service 进程配置服务（只链接进 agent.core 聚合插件）
   agent_plugin_sdk     插件/UI 共享纯辅助（线程运行时/token 估算/diff/Base64）
-  agent_plugin_<name>  14 个宿主插件模块（agent.core 聚合 + tools/jobs/skills/mcp/observe/sense/access/frontend）
+  agent_plugin_<name>  16 个宿主插件模块（agent.core 聚合 + tools/jobs/skills/mcp/observe/sense/access/frontend）
   （测试不再有静态插件集合；只有纯库测试和 .so 进程插件测试）
 
 support/
@@ -109,7 +109,7 @@ support/
 | Session | `添加上下文会话工厂` | `session.memory` / `session.jsonl` |
 | Session 管理 | `添加上下文会话管理器` | `session.jsonl`（列出/新建/打开/重命名/删除/截断） |
 | 并发会话 | `session-runtime` 接口 + `ag_session_runtime_ops` | `session.runtime`（每会话 Agent/Worker/取消） |
-| 运行时工具 | `runtime-tools` 接口 + `ag_runtime_tools_ops` | `mcp`（每工作区+会话工具表） |
+| 运行时工具 | `runtime-tools` 接口 + `ag_runtime_tools_ops`（多提供者） | `mcp`（每工作区+会话工具表）、`agent.team`（团队工具，与 MCP 合并） |
 | Hook | `添加上下文钩子` | 任意插件 |
 | Command | `添加上下文命令` | `command.core` / `checkpoints` |
 | Checkpoint | Command + Agent/tool hooks | `checkpoints`（工作区 + 会话快照、回滚、分支） |
@@ -125,9 +125,9 @@ support/
 
 Android UI 走聚合宿主插件模型：`frontend.android` 是唯一的 Android UI 宿主插件，内部维护 17 个 `ui.android.*` UI 组件的 Java 类名和槽位；这些组件不是宿主插件，不单独启停，始终按前端布局挂载。`nativeInit` 把组件目录交给 `AndroidUiHost.register`，`AndroidUiHost` 只按类名实例化渲染器。`NativeAgentActivity` 只创建 `top/content/bottom/overlay` 槽和 IPC 启动壳，真正的 Toolbar、聊天、输入栏、用量环等视图由各 UI 渲染类创建。App 进程不再创建插件运行时，Agent 能力插件全部在 `libagent_host_exec.so` 子进程里运行。
 
-多会话并发不是内核能力：内核仍然只管理插件生命周期、插件 ID 依赖和接口表。`session.runtime` 作为普通插件拥有每会话槽、Agent 和 Worker，并在调用插件前设置 `ag_runtime_context`（会话标识、工作区、会话路径，`_Thread_local`）；fs/shell/skills/agent/provider/session/command/checkpoint 从该上下文读取路径。这样同一进程只有一个内核，也能让同一工作区或不同工作区的多个会话并行运行。JNI/UI 只是组合根：按事件中的会话标识路由，前台只显示一个会话，后台会话继续运行。
+多会话并发不是内核能力：内核仍然只管理插件生命周期、插件 ID 依赖和接口表。`session.runtime` 作为普通插件拥有每会话槽、Agent 和 Worker，并在调用插件前设置 `ag_runtime_context`（会话标识、工作区、会话路径，`_Thread_local`）；fs/shell/skills/agent/provider/session/command/checkpoint 从该上下文读取路径。这样同一进程只有一个内核，也能让同一工作区或不同工作区的多个会话并行运行。JNI/UI 只是组合根：按事件中的会话标识路由，前台只显示一个会话，后台会话继续运行。`agent.team` 是独立插件，复用 `session.runtime` 的隐藏内部会话与 `session/turn-complete` 事件实现多代理团队的身份/消息/任务/角色/组织与治理原语；它与 `mcp` 都注册 `runtime-tools` 提供者，由 Agent 循环按会话合并。
 
-能力插件全部是外部模块：当前产物是 14 个宿主 `.so`，其中 `agent.core` 聚合 Agent 域/配置/工作区/prompt/session/provider/react/command/checkpoint/session.runtime 子插件，其余 tools/jobs/skills/mcp/observe/device.sense/device.access/runtime.background/frontend 各自独立；每个宿主插件导出 `插件客户端_运行` 和 `ag_plugin_metadata`，由产品 manifest 加载。宿主不保存能力清单，也不规定一个插件实现多少能力。域实现只在 `agent.core` 内（`agent_domain.c`），配置服务也只在聚合插件内（`config_service.c`）；其他插件只链接官方 `plugin_host_sdk` 和 `agent_sdk`/`agent_plugin_sdk`。插件启停由内核插件管理扩展点/CLI 执行，状态写回宿主 `--config` 文件。SDL 后端目录目前是休眠实现，不进入产品可执行目标。
+能力插件全部是外部模块：当前产物是 16 个宿主 `.so`，其中 `agent.core` 聚合 Agent 域/配置/工作区/prompt/session/provider/react/command/checkpoint/session.runtime 子插件，其余 tools/jobs/skills/mcp/agent.team/observe/device.sense/device.access/runtime.background/frontend 各自独立；每个宿主插件导出 `插件客户端_运行` 和 `ag_plugin_metadata`，由产品 manifest 加载。宿主不保存能力清单，也不规定一个插件实现多少能力。域实现只在 `agent.core` 内（`agent_domain.c`），配置服务也只在聚合插件内（`config_service.c`）；其他插件只链接官方 `plugin_host_sdk` 和 `agent_sdk`/`agent_plugin_sdk`。插件启停由内核插件管理扩展点/CLI 执行，状态写回宿主 `--config` 文件。SDL 后端目录目前是休眠实现，不进入产品可执行目标。
 
 ## 4. 插件 ABI
 

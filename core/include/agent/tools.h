@@ -28,7 +28,8 @@ typedef struct ag_tool_spec {
     bool 工作区工具;
     /* 工具输出可带 attach/path，由循环作为视觉上下文附加。 */
     bool 可附加媒体;
-    /* 工具可能删除/覆盖数据或执行任意命令；自主模式在执行前要求确认。 */
+    /* 该工具可能删除文件；自主模式只对实际删除操作要求确认。shell/pkg
+     * 按调用参数判断，MCP 等按工具名判断；full/confirm 模式不看它。 */
     bool 破坏性;
     /* 必须在当前回合内完成（如 ask_user 等待用户回答），不进入 2 秒
      * 后台窗口。 */
@@ -75,6 +76,12 @@ typedef struct ag_tool_hook_info {
 /* Replaces the output of a tool from a post-execute hook.  The helper frees the
  * previous text; hooks must not free or assign 输出->文本 directly. */
 bool 设置工具输出(ag_tool_hook_info *信息, const char *文本, bool 是错误);
+
+/* 自主模式权限判定：只有这次调用会删除文件时才要求确认。工具在规格里用
+ * 破坏性 声明自己可能删除文件；shell_run/device_shell 分析 command 参数，
+ * pkg 分析 remove/clean 参数，其他工具按工具名里的 delete/remove/unlink
+ * 等词判断。参数缺失或不是删除操作时返回 false。 */
+bool 工具调用会删除文件(const ag_tool_spec *规格, const char *参数JSON);
 
 #ifndef AGENT_DOMAIN_IMPL
 int 添加上下文工具(ag_agent_domain *域, const ag_tool_spec *规格,

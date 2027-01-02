@@ -1974,6 +1974,18 @@ static int 运行时方法_槽数量(运行时方法上下文 *上下文, ag_buf
     return AG_OK;
 }
 
+static int 运行时方法_设置内部(运行时方法上下文 *上下文, ag_buf *响应,
+                             ag_error *错误)
+{
+    (void)响应;
+    return 上下文->操作->设置内部
+               ? 上下文->操作->设置内部(
+                     上下文->绑定->状态, 运行时方法_工作区(上下文),
+                     运行时方法_会话(上下文),
+                     取布尔(上下文->根, "internal", true), 错误)
+               : AG_ERR_UNSUPPORTED;
+}
+
 static int 运行时方法_注册进程(运行时方法上下文 *上下文, ag_buf *响应,
                              ag_error *错误)
 {
@@ -2071,6 +2083,7 @@ static const 运行时方法表项 运行时方法表[] = {
     {"delete_model", 运行时方法_删模型},
     {"rebuild_idle", 运行时方法_重建空闲},
     {"slot_count", 运行时方法_槽数量},
+    {"set_internal", 运行时方法_设置内部},
     {"register_process", 运行时方法_注册进程},
     {"unregister_process", 运行时方法_注销进程},
     {"lookup_process", 运行时方法_查找进程},
@@ -2082,6 +2095,27 @@ static int 服务会话运行时(远端服务环境 *环境, const char *调用�
                         const char *方法, const void *主体, size_t 长度,
                         ag_buf *响应, ag_error *错误)
 {
+    if (strcmp(方法, "set_internal") == 0) {
+        const ag_session_runtime_binding *绑定 =
+            (const ag_session_runtime_binding *)环境->取接口(
+                环境->用户, "session-runtime");
+        if (!绑定 || !绑定->操作 || !绑定->操作->设置内部) {
+            设置错误(错误, AG_ERR_UNSUPPORTED,
+                    "session runtime does not support internal sessions");
+            return AG_ERR_UNSUPPORTED;
+        }
+        yyjson_doc *文档 = 解析主体(主体, 长度, 错误);
+        if (!文档) {
+            return AG_ERR_INVALID;
+        }
+        yyjson_val *根 = yyjson_doc_get_root(文档);
+        int 结果码 = 绑定->操作->设置内部(
+            绑定->状态, 取串(根, "workspace") ? 取串(根, "workspace") : ".",
+            取串(根, "session") ? 取串(根, "session") : "",
+            取布尔(根, "internal", true), 错误);
+        yyjson_doc_free(文档);
+        return 结果码;
+    }
     const ag_session_runtime_binding *绑定 =
         (const ag_session_runtime_binding *)环境->取接口(
             环境->用户, "session-runtime");
@@ -2134,7 +2168,8 @@ typedef struct 服务动态提示 {
     uint64_t 标识;
 } 服务动态提示;
 
-static char *服务动态提示取文本(void *用户, ag_error *错误)
+static char *服务动态提示取文本上下文(void *用户, const char *工作区,
+                                    const char *会话标识, ag_error *错误)
 {
     服务动态提示 *提供者 = (服务动态提示 *)用户;
     if (!提供者 || !提供者->环境 || !提供者->调用者) {
@@ -2144,6 +2179,8 @@ static char *服务动态提示取文本(void *用户, ag_error *错误)
     yyjson_mut_doc *文档 = 新响应(NULL);
     yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
     yyjson_mut_obj_add_uint(文档, 根, "provider", 提供者->标识);
+    添加串(文档, 根, "workspace", 工作区);
+    添加串(文档, 根, "session", 会话标识);
     size_t 长度 = 0;
     char *请求 = yyjson_mut_write(文档, YYJSON_WRITE_NOFLAG, &长度);
     yyjson_mut_doc_free(文档);
@@ -2169,6 +2206,12 @@ static char *服务动态提示取文本(void *用户, ag_error *错误)
     }
     释放缓冲(&响应);
     return 文本;
+}
+
+static char *服务动态提示取文本(void *用户, ag_error *错误)
+{
+    return 服务动态提示取文本上下文(用户, 运行时工作区(),
+                                      运行时会话标识(), 错误);
 }
 
 static void 服务动态提示释放(void *用户)
@@ -2336,6 +2379,36 @@ typedef struct 域方法表项 {
     域方法_fn 处理;
 } 域方法表项;
 
+static int 域方法_运行时工具提供者数量(域方法上下文 *上下文,
+                                   ag_buf *响应, ag_error *错误)
+{
+    size_t 数量 = 上下文->域->操作->运行时工具提供者数量
+                       ? 上下文->域->操作->运行时工具提供者数量(
+                             上下文->域->状态) : 0;
+    yyjson_mut_doc *回包 = 新响应(NULL);
+    yyjson_mut_obj_add_uint(回包, yyjson_mut_doc_get_root(回包), "count",
+                            数量);
+    追加响应(响应, 回包, 错误);
+    return AG_OK;
+}
+
+static int 域方法_取运行时工具提供者标识(域方法上下文 *上下文,
+                                    ag_buf *响应, ag_error *错误)
+{
+    char 标识[进程调用_标识最大] = {0};
+    size_t 序号 = (size_t)取整(上下文->根, "index", 0);
+    int 结果码 = AG_ERR_UNSUPPORTED;
+    if (上下文->域->操作->取运行时工具提供者标识 &&
+        上下文->域->操作->取运行时工具提供者标识(
+            上下文->域->状态, 序号, 标识, sizeof(标识), 错误) == AG_OK) {
+        结果码 = AG_OK;
+    }
+    yyjson_mut_doc *回包 = 新响应(NULL);
+    添加串(回包, yyjson_mut_doc_get_root(回包), "id", 标识);
+    追加响应(响应, 回包, 错误);
+    return 结果码;
+}
+
 static const 域方法表项 域方法表[] = {
     {"version", 域方法_版本},
     {"tool_count", 域方法_工具数量},
@@ -2344,6 +2417,8 @@ static const 域方法表项 域方法表[] = {
     {"tool_owner", 域方法_工具所有者},
     {"call_tool", 域方法_调用工具入口},
     {"execute_command", 域方法_执行命令},
+    {"runtime_tools.provider_count", 域方法_运行时工具提供者数量},
+    {"runtime_tools.provider_id", 域方法_取运行时工具提供者标识},
 };
 
 static int 服务域(远端服务环境 *环境, const char *调用者, const char *方法,
@@ -2376,7 +2451,41 @@ static int 服务域(远端服务环境 *环境, const char *调用者, const ch
                     "agent domain cannot generate prompts");
             return AG_ERR_UNSUPPORTED;
         }
+        /* 动态提示段按调用线程的 ag_runtime_context 取会话身份；跨进程
+         * 调用时调用方线程上下文不会自动出现在本进程，必须随请求带上并
+         * 在本线程临时应用，否则团队身份卡等按会话提示会为空。 */
+        yyjson_doc *请求文档 = 解析主体(主体, 长度, 错误);
+        if (!请求文档) {
+            return AG_ERR_INVALID;
+        }
+        yyjson_val *请求根 = yyjson_doc_get_root(请求文档);
+        const char *工作区 = 取串(请求根, "workspace");
+        const char *会话 = 取串(请求根, "session");
+        ag_runtime_context 旧运行时;
+        bool 有旧运行时 = 取线程运行时() != NULL;
+        if (有旧运行时) {
+            旧运行时 = *取线程运行时();
+        }
+        bool 已应用 = false;
+        if (工作区 && *工作区) {
+            ag_runtime_context 临时;
+            memset(&临时, 0, sizeof(临时));
+            复制字符串(临时.工作区, 工作区, sizeof(临时.工作区));
+            复制字符串(临时.会话标识, 会话 ? 会话 : "",
+                       sizeof(临时.会话标识));
+            ag_error 应用错误;
+            清空错误(&应用错误);
+            已应用 = 设置线程运行时(&临时, &应用错误) == AG_OK;
+        }
         char *文本 = 域->操作->生成提示文本(域->状态, 错误);
+        if (已应用) {
+            if (有旧运行时) {
+                (void)设置线程运行时(&旧运行时, NULL);
+            } else {
+                清除线程运行时();
+            }
+        }
+        yyjson_doc_free(请求文档);
         if (!文本) {
             return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
         }
@@ -2389,8 +2498,11 @@ static int 服务域(远端服务环境 *环境, const char *调用者, const ch
         }
         return AG_OK;
     }
-    if (strcmp(方法, "prompt.add_dynamic") == 0) {
-        if (!域->操作->添加动态提示段) {
+    if (strcmp(方法, "prompt.add_dynamic") == 0 ||
+        strcmp(方法, "prompt.add_dynamic_context") == 0) {
+        bool 带上下文 = strcmp(方法, "prompt.add_dynamic_context") == 0;
+        if ((带上下文 && !域->操作->添加动态提示段上下文) ||
+            (!带上下文 && !域->操作->添加动态提示段)) {
             设置错误(错误, AG_ERR_UNSUPPORTED,
                     "agent domain does not support dynamic prompts");
             return AG_ERR_UNSUPPORTED;
@@ -2425,10 +2537,15 @@ static int 服务域(远端服务环境 *环境, const char *调用者, const ch
                     free(提供者->调用者);
                     free(提供者);
                 } else {
-                    结果码 = 域->操作->添加动态提示段(
-                        域->状态, 所有者, 名称, 顺序,
-                        服务动态提示取文本, 提供者, 服务动态提示释放,
-                        错误);
+                     结果码 = 带上下文
+                        ? 域->操作->添加动态提示段上下文(
+                              域->状态, 所有者, 名称, 顺序,
+                              服务动态提示取文本上下文, 提供者,
+                              服务动态提示释放, 错误)
+                        : 域->操作->添加动态提示段(
+                              域->状态, 所有者, 名称, 顺序,
+                              服务动态提示取文本, 提供者,
+                              服务动态提示释放, 错误);
                     if (结果码 != AG_OK) {
                         free(提供者->调用者);
                         free(提供者);
@@ -2438,6 +2555,32 @@ static int 服务域(远端服务环境 *环境, const char *调用者, const ch
         } else {
             设置错误(错误, AG_ERR_INVALID,
                     "dynamic prompt requires name and provider");
+        }
+        yyjson_doc_free(文档);
+        return 结果码;
+    }
+    if (strcmp(方法, "runtime_tools.add_provider") == 0) {
+        yyjson_doc *文档 = 解析主体(主体, 长度, 错误);
+        if (!文档) {
+            return AG_ERR_INVALID;
+        }
+        yyjson_val *根 = yyjson_doc_get_root(文档);
+        const char *标识 = 取串(根, "id");
+        ag_context 所有者 = 环境->取所有者
+                                ? 环境->取所有者(环境->用户,
+                                               调用者 ? 调用者 : "")
+                                : 0;
+        int 结果码 = AG_ERR_INVALID;
+        if (标识 && *标识 && 所有者 && 域->操作->添加运行时工具提供者) {
+            结果码 = 域->操作->添加运行时工具提供者(
+                域->状态, 所有者, 标识, 错误);
+        } else if (标识 && *标识 && !域->操作->添加运行时工具提供者) {
+            设置错误(错误, AG_ERR_UNSUPPORTED,
+                    "agent domain does not support runtime tool providers");
+            结果码 = AG_ERR_UNSUPPORTED;
+        } else {
+            设置错误(错误, AG_ERR_INVALID,
+                    "runtime tool provider requires id and owner");
         }
         yyjson_doc_free(文档);
         return 结果码;
@@ -3747,6 +3890,7 @@ static ag_session_manager *远端域查找会话管理器(void *域状态)
 typedef struct 远端动态提示 {
     uint64_t 标识;
     ag_prompt_context_fn 提供;
+    ag_prompt_context_v2_fn 提供上下文;
     void *用户;
     ag_effect_fn 释放;
     char 名称[128];
@@ -3783,6 +3927,12 @@ static char *远端域生成提示文本(void *域状态, ag_error *错误)
 {
     远端接口状态 *接口状态 = (远端接口状态 *)域状态;
     yyjson_mut_doc *文档 = 新响应(NULL);
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    const ag_runtime_context *当前运行时 = 取线程运行时();
+    if (当前运行时 && 当前运行时->工作区[0]) {
+        添加串(文档, 根, "workspace", 当前运行时->工作区);
+        添加串(文档, 根, "session", 当前运行时->会话标识);
+    }
     ag_buf 响应;
     初始化缓冲(&响应);
     char *文本 = NULL;
@@ -3858,6 +4008,134 @@ static int 远端域添加动态提示段(void *域状态, ag_context 所有者,
     return AG_OK;
 }
 
+static int 远端域添加动态提示段上下文(void *域状态, ag_context 所有者,
+                                  const char *名称, int 顺序,
+                                  ag_prompt_context_v2_fn 提供, void *用户,
+                                  ag_effect_fn 释放, ag_error *错误)
+{
+    远端接口状态 *接口状态 = (远端接口状态 *)域状态;
+    远端调用者 *调用者 = 接口状态->调用者;
+    if (!名称 || !*名称 || !提供) {
+        设置错误(错误, AG_ERR_INVALID, "invalid dynamic prompt section");
+        return AG_ERR_INVALID;
+    }
+    if (!调用者->动态提示接口已注册) {
+        int 注册码 = 添加上下文接口(所有者, "agent.prompt", 调用者, 错误);
+        if (注册码 != AG_OK) {
+            return 注册码;
+        }
+        调用者->动态提示接口已注册 = true;
+    }
+    远端动态提示 *项 = calloc(1, sizeof(*项));
+    if (!项) {
+        设置错误(错误, AG_ERR_NOMEM, "out of memory");
+        return AG_ERR_NOMEM;
+    }
+    项->提供上下文 = 提供;
+    项->用户 = 用户;
+    项->释放 = 释放;
+    复制字符串(项->名称, 名称, sizeof(项->名称));
+    pthread_mutex_lock(&调用者->动态提示锁);
+    项->标识 = ++调用者->下一动态提示;
+    项->下一个 = (远端动态提示 *)调用者->动态提示表;
+    调用者->动态提示表 = 项;
+    uint64_t 标识 = 项->标识;
+    pthread_mutex_unlock(&调用者->动态提示锁);
+
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    添加串(文档, 根, "name", 名称);
+    yyjson_mut_obj_add_int(文档, 根, "order", 顺序);
+    yyjson_mut_obj_add_uint(文档, 根, "provider", 标识);
+    bool 成功 = 调用JSON(调用者, "agent.domain", "agent.domain",
+                          "prompt.add_dynamic_context", 文档, NULL, 错误);
+    if (!成功) {
+        pthread_mutex_lock(&调用者->动态提示锁);
+        for (远端动态提示 **游标 =
+                 (远端动态提示 **)&调用者->动态提示表;
+             *游标; 游标 = &(*游标)->下一个) {
+            if (*游标 == 项) {
+                *游标 = 项->下一个;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&调用者->动态提示锁);
+        释放远端动态提示项(项);
+        return 错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO;
+    }
+    return AG_OK;
+}
+
+static int 远端域添加运行时工具提供者(void *域状态, ag_context 所有者,
+                                 const char *标识, ag_error *错误)
+{
+    (void)所有者;
+    远端接口状态 *接口状态 = (远端接口状态 *)域状态;
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    添加串(文档, 根, "id", 标识);
+    return 调用JSON(接口状态->调用者, "agent.domain", "agent.domain",
+                     "runtime_tools.add_provider", 文档, NULL, 错误)
+               ? AG_OK
+               : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
+}
+
+static size_t 远端域运行时工具提供者数量(void *域状态)
+{
+    远端接口状态 *接口状态 = (远端接口状态 *)域状态;
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    ag_error 错误;
+    清空错误(&错误);
+    size_t 数量 = 0;
+    if (调用JSON(接口状态->调用者, "agent.domain", "agent.domain",
+                 "runtime_tools.provider_count", 文档, &响应, &错误)) {
+        yyjson_doc *回包 = NULL;
+        yyjson_val *根 = NULL;
+        if (取JSON响应(&响应, &回包, &根, &错误)) {
+            数量 = (size_t)取整(根, "count", 0);
+            yyjson_doc_free(回包);
+        }
+    }
+    释放缓冲(&响应);
+    return 数量;
+}
+
+static int 远端域取运行时工具提供者标识(void *域状态, size_t 序号,
+                                    char *输出, size_t 容量,
+                                    ag_error *错误)
+{
+    远端接口状态 *接口状态 = (远端接口状态 *)域状态;
+    if (!输出 || 容量 == 0) {
+        return AG_ERR_INVALID;
+    }
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    yyjson_mut_obj_add_uint(文档, 根, "index", 序号);
+    ag_buf 响应;
+    初始化缓冲(&响应);
+    清空错误(错误);
+    int 结果码 = AG_ERR_UNSUPPORTED;
+    if (调用JSON(接口状态->调用者, "agent.domain", "agent.domain",
+                 "runtime_tools.provider_id", 文档, &响应, 错误)) {
+        yyjson_doc *回包 = NULL;
+        yyjson_val *回根 = NULL;
+        if (取JSON响应(&响应, &回包, &回根, 错误)) {
+            const char *标识 = 取串(回根, "id");
+            if (标识 && 复制字符串(输出, 标识, 容量) < 容量) {
+                结果码 = AG_OK;
+            } else {
+                输出[0] = '\0';
+                结果码 = AG_ERR_LIMIT;
+            }
+            yyjson_doc_free(回包);
+        }
+    }
+    释放缓冲(&响应);
+    return 结果码;
+}
+
 int 远端提示_分发(远端调用者 *调用者, const char *方法,
                  const void *主体, size_t 长度, ag_buf *响应,
                  ag_error *错误)
@@ -3879,7 +4157,13 @@ int 远端提示_分发(远端调用者 *调用者, const char *方法,
         if (项) {
             ag_error 提供错误;
             清空错误(&提供错误);
-            文本 = 项->提供(项->用户, &提供错误);
+            if (项->提供上下文) {
+                文本 = 项->提供上下文(
+                    项->用户, 取串(根, "workspace"),
+                    取串(根, "session"), &提供错误);
+            } else if (项->提供) {
+                文本 = 项->提供(项->用户, &提供错误);
+            }
         }
         yyjson_mut_doc *回包 = 新响应(NULL);
         yyjson_mut_val *对象 = yyjson_mut_doc_get_root(回包);
@@ -3916,6 +4200,10 @@ static const ag_agent_domain_ops 远端域操作 = {
     .取工具插件标识 = 远端域工具所有者,
     .调用工具 = 远端域调用工具,
     .添加动态提示段 = 远端域添加动态提示段,
+    .添加动态提示段上下文 = 远端域添加动态提示段上下文,
+    .添加运行时工具提供者 = 远端域添加运行时工具提供者,
+    .运行时工具提供者数量 = 远端域运行时工具提供者数量,
+    .取运行时工具提供者标识 = 远端域取运行时工具提供者标识,
     .生成提示文本 = 远端域生成提示文本,
     .取会话管理器 = 远端域取会话管理器,
     .查找会话管理器 = 远端域查找会话管理器,
@@ -3926,7 +4214,7 @@ static const ag_agent_domain_ops 远端域操作 = {
 static int 远端域版本(void *状态)
 {
     (void)状态;
-    return 2;
+    return 3;
 }
 
 /* ---- 运行时工具 ---- */
@@ -3949,7 +4237,8 @@ static size_t 远端运行时数量(void *状态, const char *工作区,
     ag_error 错误;
     清空错误(&错误);
     size_t 数量 = 0;
-    if (调用JSON(接口状态->调用者, "mcp", "runtime-tools", "count", 文档,
+    if (调用JSON(接口状态->调用者, 接口状态->需求,
+                 "runtime-tools", "count", 文档,
                  &响应, &错误)) {
         yyjson_doc *回包 = NULL;
         yyjson_val *回根 = NULL;
@@ -3976,7 +4265,8 @@ static const ag_tool_spec *远端运行时取(void *状态, const char *工作�
     ag_error 错误;
     清空错误(&错误);
     const ag_tool_spec *结果 = NULL;
-    if (调用JSON(接口状态->调用者, "mcp", "runtime-tools", "get", 文档,
+    if (调用JSON(接口状态->调用者, 接口状态->需求,
+                 "runtime-tools", "get", 文档,
                  &响应, &错误)) {
         yyjson_doc *回包 = NULL;
         yyjson_val *回根 = NULL;
@@ -4000,6 +4290,9 @@ static const ag_tool_spec *远端运行时取(void *状态, const char *工作�
                     .参数JSON = 远端运行时工具参数,
                     .只读 = 取布尔(值, "read_only", false),
                     .需要授权 = 取布尔(值, "requires_auth", true),
+                    .已禁用 = !取布尔(值, "enabled", true),
+                    .破坏性 = 取布尔(值, "destructive", false),
+                    .始终同步 = 取布尔(值, "always_sync", false),
                 };
                 结果 = &远端运行时工具缓存;
             }
@@ -4024,7 +4317,8 @@ static bool 远端运行时拥有(void *状态, const char *工作区,
     ag_error 错误;
     清空错误(&错误);
     bool 拥有 = false;
-    if (调用JSON(接口状态->调用者, "mcp", "runtime-tools", "owns", 文档,
+    if (调用JSON(接口状态->调用者, 接口状态->需求,
+                 "runtime-tools", "owns", 文档,
                  &响应, &错误)) {
         yyjson_doc *回包 = NULL;
         yyjson_val *回根 = NULL;
@@ -4052,8 +4346,8 @@ static int 远端运行时调用(void *状态, const char *工作区,
     添加串(文档, 根, "args", 参数JSON);
     ag_buf 响应;
     初始化缓冲(&响应);
-    bool 成功 = 调用JSON(接口状态->调用者, "mcp", "runtime-tools", "call",
-                          文档, &响应, 错误);
+    bool 成功 = 调用JSON(接口状态->调用者, 接口状态->需求,
+                          "runtime-tools", "call", 文档, &响应, 错误);
     if (成功) {
         yyjson_doc *回包 = NULL;
         yyjson_val *回根 = NULL;
@@ -4590,6 +4884,21 @@ static int 远端运行时重建空闲(void *状态, ag_error *错误)
                : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
 }
 
+static int 远端运行时设置内部(void *状态, const char *工作区,
+                            const char *会话标识, bool 内部, ag_error *错误)
+{
+    远端调用者 *调用者 = (远端调用者 *)状态;
+    yyjson_mut_doc *文档 = 新响应(NULL);
+    yyjson_mut_val *根 = yyjson_mut_doc_get_root(文档);
+    添加串(文档, 根, "workspace", 工作区);
+    添加串(文档, 根, "session", 会话标识);
+    yyjson_mut_obj_add_bool(文档, 根, "internal", 内部);
+    return 调用JSON(调用者, "session.runtime", "session-runtime",
+                     "set_internal", 文档, NULL, 错误)
+               ? AG_OK
+               : (错误 && 错误->代码 ? 错误->代码 : AG_ERR_IO);
+}
+
 static size_t 远端运行时槽数量(void *状态)
 {
     远端调用者 *调用者 = (远端调用者 *)状态;
@@ -4775,6 +5084,7 @@ static const ag_session_runtime_ops 远端会话运行时操作 = {
     .删除模型配置 = 远端运行时删模型,
     .重建空闲 = 远端运行时重建空闲,
     .槽数量 = 远端运行时槽数量,
+    .设置内部 = 远端运行时设置内部,
     .注册进程 = 远端运行时注册进程,
     .注销进程 = 远端运行时注销进程,
     .查找进程会话 = 远端运行时查找进程,
@@ -5082,6 +5392,15 @@ bool 远端钩子_编码(const char *事件, const void *载荷, ag_buf *输出,
             (const ag_runtime_session_event *)载荷;
         添加串(文档, 根, "workspace", 会话->工作区);
         添加串(文档, 根, "session", 会话->会话标识);
+    } else if (strcmp(事件, AG_RUNTIME_SESSION_TURN_END_EVENT) == 0 &&
+               载荷) {
+        const ag_runtime_session_turn_event *回合 =
+            (const ag_runtime_session_turn_event *)载荷;
+        添加串(文档, 根, "workspace", 回合->工作区);
+        添加串(文档, 根, "session", 回合->会话标识);
+        yyjson_mut_obj_add_int(文档, 根, "status", 回合->结果码);
+        yyjson_mut_obj_add_bool(文档, 根, "model_ended", 回合->模型结束);
+        添加串(文档, 根, "error", 回合->错误消息);
     } else if (strcmp(事件, AG_EVENT_FS_CHANGED) == 0 && 载荷) {
         const ag_fs_change_event *变化 = (const ag_fs_change_event *)载荷;
         添加串(文档, 根, "path", 变化->路径);
@@ -5140,6 +5459,18 @@ bool 远端钩子_解码(const char *事件, const void *主体, size_t 长度,
             .会话标识 = 存储->字段[1],
         };
         *载荷 = &存储->会话;
+    } else if (strcmp(事件, AG_RUNTIME_SESSION_TURN_END_EVENT) == 0) {
+        存储->字段[0] = 钩子串(根, "workspace");
+        存储->字段[1] = 钩子串(根, "session");
+        存储->字段[2] = 钩子串(根, "error");
+        存储->回合完成 = (ag_runtime_session_turn_event){
+            .工作区 = 存储->字段[0],
+            .会话标识 = 存储->字段[1],
+            .结果码 = (int)取整(根, "status", AG_OK),
+            .模型结束 = 取布尔(根, "model_ended", false),
+            .错误消息 = 存储->字段[2],
+        };
+        *载荷 = &存储->回合完成;
     } else if (strcmp(事件, AG_EVENT_FS_CHANGED) == 0) {
         for (size_t 索引 = 0; 索引 < 5; 索引++) {
             const char *键[] = {"path", "diff", "workspace", "session",

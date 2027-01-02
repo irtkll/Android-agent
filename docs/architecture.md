@@ -5,7 +5,7 @@
 ## 模块依赖
 
 ```text
-../通用插件宿主/          独立通用插件宿主：唯一编译目标 plugin_host
+third_party/plugin_host/  预编译通用插件宿主：SDK 头文件、静态库、plugin_host、libagent_host_exec.so
   ├── 源码/核心/ 运行时/ 内存/ 来源   直接编进可执行程序，不生成宿主库
   └── 源码/支撑/        宿主基础库：错误/缓冲/文件/路径/时间/trace/进程 IPC/SHA-256
 
@@ -18,7 +18,7 @@ plugins/                  能力插件模块（每个宿主插件一个 ag_plugi
   ├── libagent_plugin_core.so        agent.core 聚合插件：domain/config/workspace/
   │                                  prompt/session/provider/react/command/checkpoint/session.runtime
   ├── libagent_plugin_tools_{fs,time,ask_user,shell,device}.so
-  ├── libagent_plugin_{jobs,skills,mcp,observe,sense,access,runtime_background}.so
+  ├── libagent_plugin_{jobs,skills,mcp,team,observe,sense,access,runtime_background}.so
   ├── libagent_plugin_frontend_{android,desktop}.so
   ├── agent.plugins.json             桌面产品插件 manifest
   └── example/                       外部动态插件示例
@@ -26,7 +26,7 @@ plugins/                  能力插件模块（每个宿主插件一个 ag_plugi
 app/                      Android 打包；App 进程只做 Java UI + IPC 客户端
   ├── agentnative         JNI IPC 客户端：spawn/wait 宿主，长度前缀 JSON 帧
   └── agent_host_exec     fork/exec 的通用插件宿主（libagent_host_exec.so）
-        ├── 14 个 libagent_plugin_*.so  能力/协议插件，只在宿主子进程加载
+        ├── 16 个 libagent_plugin_*.so  能力/协议插件，只在宿主子进程加载
         └── libagent_plugin_frontend_android.so  Android IPC 协议与 UI 目录
 
 ui/                       UI slot 宿主（ui_plugin.c）与插件的静态库；SDL/FreeType
@@ -36,11 +36,11 @@ ui/                       UI slot 宿主（ui_plugin.c）与插件的静态库�
 单向依赖：
 
 - `support/` 是 Agent 专用基础库，不依赖 core、插件或 UI；core 和插件都可以链接。
-- `../通用插件宿主/源码/` 是通用插件宿主源码目录，`plugin_host` 是唯一编译目标；`核心/`、`运行时/`、`内存/`、`来源/` 全部直接加入这个可执行程序，不再有 `plugin_host_core` / `agent_plugin_sources` 库。AndroidAgent 通过 `AGENT_HOST_ROOT` 把宿主项目加入构建。
-- `../通用插件宿主/源码/核心/` 只认识进程插件 ID、元数据、依赖/提供/平替和生命周期，不 include 工具/Provider/Session/UI 类型，也不 include `agent/config.h`。
+- 通用插件宿主是独立闭源项目；AndroidAgent 只消费 `third_party/plugin_host/` 的预编译 SDK、`plugin_host`、`libagent_host_exec.so` 和 `plugin_host_testkit`，不再编译宿主源码，也不访问其源码目录。
+- 预编译宿主的边界由宿主项目自身保证：只认识进程插件 ID、元数据、依赖/提供/平替和生命周期，不 include Agent 类型。
 - `agent_sdk` 是 Agent SDK：消息、配置类型/纯函数、Agent 句柄、`agent.domain` 接口调用助手；它不包含域实现、配置服务或宿主实现。
 - `agent_domain_impl` 和 `agent_config_service` 只链接进 `agent.core` 聚合插件；其他能力插件只链接 `agent_sdk`/`agent_plugin_sdk`。
-- 产品 manifest 当前是 14 个宿主插件：`agent.core` 聚合 domain/config/workspace/prompt/session/provider/react/command/checkpoint/session.runtime，其余 tools/jobs/skills/mcp/observe/device.sense/device.access/runtime.background 与 frontend 各自独立 `.so`。`agent.core` 内部的子插件共享一个进程和上下文 shim，不单独启停。
+- 产品 manifest 当前是 16 个宿主插件：`agent.core` 聚合 domain/config/workspace/prompt/session/provider/react/command/checkpoint/session.runtime，其余 tools/jobs/skills/mcp/agent.team/observe/device.sense/device.access/runtime.background 与 frontend 各自独立 `.so`。`agent.core` 内部的子插件共享一个进程和上下文 shim，不单独启停。
 - `app/agentnative` 只是 JNI IPC 客户端：命名 Unix socket + `fork/exec` 启动 `libagent_host_exec.so`，不链接 SDK 或能力插件；`agent_host_exec` 编译通用宿主源码并加载独立能力插件，`frontend.android` 插件自己连接 App 的 socket。
 - 桌面 `plugin_host` 不链接任何能力实现，而是运行时加载 manifest 中的独立插件模块。
 - 测试只有两种形态：纯库/单模块测试不链接宿主编排器；进程插件测试编译宿主进程管理源码、只通过 `.so` runner 加载插件。没有静态插件集合，也没有进程内插件执行路径。
@@ -152,6 +152,7 @@ checkpoints
 observe
 skills
 mcp
+agent.team
 session.runtime
 ```
 
@@ -160,7 +161,7 @@ session.runtime
 ```text
 config → workspace → prompt → session(memory/jsonl) → tools(fs/time/shell)
       → provider(openai/anthropic) → agent-loop → command.core
-      → checkpoints → observe → skills → mcp → session.runtime
+      → checkpoints → observe → skills → mcp → agent.team → session.runtime
 ```
 
 - `agent.config` 必须最先启用；它把 `core/源码/config.c` 的进程配置服务注册为 `agent.config` 接口。`agent.domain` 和所有依赖 Agent 域/工作区的能力插件都依赖它。
@@ -258,7 +259,7 @@ struct ag_agent {
 
 | 模式 | 工具/权限 | 提示 |
 | --- | --- | --- |
-| `auto` 自主 | 全部启用工具；默认全部放行，只有文件删除类操作授权 | 正常执行，删除文件前确认 |
+| `auto` 自主 | 全部启用工具；默认全部放行，只有实际删除文件的操作授权 | 正常执行，删除文件前确认 |
 | `workspace` 仅修改工作区 | 只读工具 + `fs_*`；Shell/MCP 不暴露 | 只改工作区文件，不运行 Shell/MCP |
 | `full` 完全访问 | 全部启用工具；不弹授权 | 直接执行 |
 | `plan` 计划 | 只读工具 | 先探索并输出实施计划，不改文件、不运行 Shell |
@@ -299,7 +300,7 @@ Provider 插件按接口格式注册工厂：
 
 ## MCP 插件
 
-`mcp` 不把远端工具注册到内核全局能力表，而是按“工作区 + 会话”保存服务器和工具，并注册可选的 `runtime-tools` 接口。Agent 循环刷新工具列表时，把当前 `ag_runtime_context` 对应的运行时工具合并进本 Agent 的列表；执行工具时先询问该接口是否拥有名称。
+`mcp` 不把远端工具注册到内核全局能力表，而是按“工作区 + 会话”保存服务器和工具，并注册可选的 `runtime-tools` 接口。Agent 循环刷新工具列表时，把当前 `ag_runtime_context` 对应的运行时工具合并进本 Agent 的列表；执行工具时先询问该接口是否拥有名称。`runtime-tools` 支持多提供者：`agent.team` 也注册同一接口，Agent 循环按会话依次询问 `agent.domain` 登记的提供者，因此 MCP 与团队工具可以共存，无需在 `agent.react` 中写死插件 ID。
 
 - 每个会话独立读取本工作区的 `.agent/mcp.json`、启动独立的 stdio/HTTP 服务器和工具表；同名工具可以出现在不同会话。
 - stdio 服务器进程登记到 `session-runtime` 的进程归属表，fanotify 可把其文件副作用归到会话。
@@ -377,7 +378,7 @@ Android UI 组件目录（17 个 `ui.android.*` 条目）在 `frontend.android` 
 
 - `platform/android/agent_jni.c`：App 侧 IPC 客户端；启动/停止宿主、请求/响应匹配、事件队列、授权/提问回调线程。
 - `platform/android/frontend_android.c`：宿主侧 `frontend.android` 插件；会话/配置/插件面板/命令/作业/工作区/UI 目录和 JSON 帧协议。
-- `app/CMakeLists.txt`：`agentnative` 只编 JNI 客户端；`agent_host_exec` 通过 `AGENT_HOST_ROOT` 编译独立宿主项目的 `PLUGIN_HOST_*` 源码，二者都不链接能力实现。
+- `app/CMakeLists.txt`：`agentnative` 只编 JNI 客户端；`agent_host_exec` 用桩目标占位后由 POST_BUILD 覆盖为 `third_party/plugin_host/android/<abi>/libagent_host_exec.so`，二者都不链接能力实现。
 - `AndroidUiHost.java` / `AndroidUiPlugin.java` / `AndroidUiPlugins.java`：按宿主返回的启用 UI 目录创建 Toolbar、聊天、输入栏、用量环和各个面板。
 - Android 构建不包含 SDL、`SDLActivity` 或 `libmain.so`；SDL UI 后端只在 Linux 桌面构建（`AGENT_BUILD_UI=ON`）中使用。
 

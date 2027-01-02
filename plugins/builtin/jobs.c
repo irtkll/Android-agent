@@ -904,7 +904,6 @@ static const ag_tool_spec 任务工具表[] = {
             "},\"required\":[\"job_id\"],\"additionalProperties\":false}",
         .只读 = false,
         .需要授权 = true,
-        .破坏性 = true,
         .启用 = 任务工具已启用,
     },
 };

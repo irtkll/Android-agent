@@ -3,18 +3,12 @@
 # Android 组合根不得创建插件运行时。
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HOST_ROOT="${AGENT_HOST_ROOT:-$ROOT/../通用插件宿主}"
 cd "$ROOT"
 
 fail() {
     echo "唯一宿主违规：$*" >&2
     exit 1
 }
-
-if [ ! -x "$HOST_ROOT/脚本/检查唯一宿主.sh" ]; then
-    fail "找不到宿主检查：$HOST_ROOT"
-fi
-"$HOST_ROOT/脚本/检查唯一宿主.sh"
 
 for FILE in platform/android/agent_jni.c platform/android/frontend_android.c; do
     if grep -q 'host\.desktop\|host\.cli' "$FILE"; then
@@ -32,8 +26,8 @@ fi
 if grep -q 'agent_plugins_static' app/CMakeLists.txt; then
     fail '生产宿主不得链接 agent_plugins_static'
 fi
-if ! grep -q 'PLUGIN_HOST_SOURCES' app/CMakeLists.txt; then
-    fail 'Android 宿主必须使用 PLUGIN_HOST_SOURCES'
+if ! grep -q 'third_party/plugin_host' app/CMakeLists.txt; then
+    fail 'Android 宿主必须消费仓库内预编译宿主产物'
 fi
 
 if grep -q '种子插件' platform/android/agent_jni.c; then

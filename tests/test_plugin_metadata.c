@@ -1,4 +1,4 @@
-#include "插件元数据.h"
+#include "test_host_api.h"
 #include "插件宿主/util.h"
 #include "test_common.h"
 

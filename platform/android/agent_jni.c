@@ -68,6 +68,24 @@ typedef struct 回调任务 {
     struct 回调任务 *下一个;
 } 回调任务;
 
+/* 回调线程按阻塞性质分通道：授权/提问会等用户操作（最长 5 分钟），
+ * 设备/后台/浏览器回调必须独立推进，否则一个待授权的工具弹窗会把
+ * device.sense 的提示组装全部堵到超时。 */
+typedef enum 回调通道类型 {
+    通道_交互 = 0,
+    通道_设备 = 1,
+    通道_浏览器 = 2,
+    回调通道数量 = 3,
+} 回调通道类型;
+
+typedef struct 回调通道 {
+    pthread_mutex_t 锁;
+    pthread_cond_t 条件;
+    回调任务 *头;
+    回调任务 *尾;
+    pthread_t 线程;
+} 回调通道;
+
 typedef struct 事件节点 {
     char *JSON;
     struct 事件节点 *下一个;
@@ -95,7 +113,6 @@ typedef struct 原生状态 {
     pid_t 子进程;
     bool 根模式;
     pthread_t 读线程;
-    pthread_t 回调线程;
     atomic_bool 运行中;
     atomic_bool 已初始化;
     pthread_mutex_t 写锁;
@@ -106,10 +123,7 @@ typedef struct 原生状态 {
     pthread_mutex_t 事件锁;
     事件节点 *事件头;
     事件节点 *事件尾;
-    pthread_mutex_t 回调锁;
-    pthread_cond_t 回调条件;
-    回调任务 *回调头;
-    回调任务 *回调尾;
+    回调通道 通道[回调通道数量];
 } 原生状态;
 
 static 原生状态 状态;
@@ -143,7 +157,6 @@ static void 重置状态字段(void)
     状态.子进程 = 0;
     状态.根模式 = false;
     状态.读线程 = 0;
-    状态.回调线程 = 0;
     atomic_store(&状态.运行中, false);
     atomic_store(&状态.已初始化, false);
     atomic_store(&活动响应, 0);
@@ -151,8 +164,11 @@ static void 重置状态字段(void)
     状态.响应列表 = NULL;
     状态.事件头 = NULL;
     状态.事件尾 = NULL;
-    状态.回调头 = NULL;
-    状态.回调尾 = NULL;
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        状态.通道[索引].头 = NULL;
+        状态.通道[索引].尾 = NULL;
+        状态.通道[索引].线程 = 0;
+    }
 }
 
 static char *取Java字符串(JNIEnv *环境, jstring 值);
@@ -494,20 +510,32 @@ static void 入队事件(const char *JSON)
     pthread_mutex_unlock(&状态.事件锁);
 }
 
+static 回调通道类型 回调类型通道(回调类型 类型)
+{
+    if (类型 == 回调_设备 || 类型 == 回调_后台) {
+        return 通道_设备;
+    }
+    if (类型 == 回调_浏览器) {
+        return 通道_浏览器;
+    }
+    return 通道_交互;
+}
+
 static void 入队回调(回调任务 *任务)
 {
     if (!任务) {
         return;
     }
-    pthread_mutex_lock(&状态.回调锁);
-    if (状态.回调尾) {
-        状态.回调尾->下一个 = 任务;
+    回调通道 *通道 = &状态.通道[回调类型通道(任务->类型)];
+    pthread_mutex_lock(&通道->锁);
+    if (通道->尾) {
+        通道->尾->下一个 = 任务;
     } else {
-        状态.回调头 = 任务;
+        通道->头 = 任务;
     }
-    状态.回调尾 = 任务;
-    pthread_cond_signal(&状态.回调条件);
-    pthread_mutex_unlock(&状态.回调锁);
+    通道->尾 = 任务;
+    pthread_cond_signal(&通道->条件);
+    pthread_mutex_unlock(&通道->锁);
 }
 
 static char *取字段(yyjson_val *根, const char *键)
@@ -632,30 +660,32 @@ static void *读线程入口(void *用户)
     }
     pthread_cond_broadcast(&状态.响应条件);
     pthread_mutex_unlock(&状态.响应锁);
-    pthread_mutex_lock(&状态.回调锁);
-    pthread_cond_broadcast(&状态.回调条件);
-    pthread_mutex_unlock(&状态.回调锁);
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        pthread_mutex_lock(&状态.通道[索引].锁);
+        pthread_cond_broadcast(&状态.通道[索引].条件);
+        pthread_mutex_unlock(&状态.通道[索引].锁);
+    }
     return NULL;
 }
 
 static void *回调线程入口(void *用户)
 {
-    (void)用户;
+    回调通道 *通道 = (回调通道 *)用户;
     for (;;) {
-        pthread_mutex_lock(&状态.回调锁);
-        while (!状态.回调头 && atomic_load(&状态.运行中)) {
-            pthread_cond_wait(&状态.回调条件, &状态.回调锁);
+        pthread_mutex_lock(&通道->锁);
+        while (!通道->头 && atomic_load(&状态.运行中)) {
+            pthread_cond_wait(&通道->条件, &通道->锁);
         }
-        回调任务 *任务 = 状态.回调头;
+        回调任务 *任务 = 通道->头;
         if (!任务) {
-            pthread_mutex_unlock(&状态.回调锁);
+            pthread_mutex_unlock(&通道->锁);
             break;
         }
-        状态.回调头 = 任务->下一个;
-        if (!状态.回调头) {
-            状态.回调尾 = NULL;
+        通道->头 = 任务->下一个;
+        if (!通道->头) {
+            通道->尾 = NULL;
         }
-        pthread_mutex_unlock(&状态.回调锁);
+        pthread_mutex_unlock(&通道->锁);
 
         bool 需要分离 = false;
         JNIEnv *环境 = 取环境(&需要分离);
@@ -1325,16 +1355,20 @@ static void 停止子进程(void)
     }
     pthread_cond_broadcast(&状态.响应条件);
     pthread_mutex_unlock(&状态.响应锁);
-    pthread_mutex_lock(&状态.回调锁);
-    pthread_cond_broadcast(&状态.回调条件);
-    pthread_mutex_unlock(&状态.回调锁);
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        pthread_mutex_lock(&状态.通道[索引].锁);
+        pthread_cond_broadcast(&状态.通道[索引].条件);
+        pthread_mutex_unlock(&状态.通道[索引].锁);
+    }
     if (状态.读线程) {
         pthread_join(状态.读线程, NULL);
         状态.读线程 = 0;
     }
-    if (状态.回调线程) {
-        pthread_join(状态.回调线程, NULL);
-        状态.回调线程 = 0;
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        if (状态.通道[索引].线程) {
+            pthread_join(状态.通道[索引].线程, NULL);
+            状态.通道[索引].线程 = 0;
+        }
     }
     /* 等调用线程读完结果并自行注销；超时则宁可留下这几个小对象，也不能
      * 在调用方仍持有指针时 free。 */
@@ -1833,9 +1867,12 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
             停止子进程();
             return false;
         }
-        if (pthread_create(&状态.回调线程, NULL, 回调线程入口, NULL) != 0) {
-            停止子进程();
-            return false;
+        for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+            if (pthread_create(&状态.通道[索引].线程, NULL, 回调线程入口,
+                               &状态.通道[索引]) != 0) {
+                停止子进程();
+                return false;
+            }
         }
         char *参数 = 构造两键参数("directory", 文件目录,
                                   "workspace", 工作区);
@@ -1942,9 +1979,12 @@ static bool 启动子进程(const char *文件目录, const char *库目录,
         停止子进程();
         return false;
     }
-    if (pthread_create(&状态.回调线程, NULL, 回调线程入口, NULL) != 0) {
-        停止子进程();
-        return false;
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        if (pthread_create(&状态.通道[索引].线程, NULL, 回调线程入口,
+                           &状态.通道[索引]) != 0) {
+            停止子进程();
+            return false;
+        }
     }
     char *参数 = 构造两键参数("directory", 文件目录,
                               "workspace", 工作区);
@@ -2034,10 +2074,14 @@ static jboolean 初始化内部(JNIEnv *环境, jclass 类,
         if (pthread_mutex_init(&状态.写锁, NULL) != 0 ||
             pthread_mutex_init(&状态.响应锁, NULL) != 0 ||
             pthread_cond_init(&状态.响应条件, NULL) != 0 ||
-            pthread_mutex_init(&状态.事件锁, NULL) != 0 ||
-            pthread_mutex_init(&状态.回调锁, NULL) != 0 ||
-            pthread_cond_init(&状态.回调条件, NULL) != 0) {
+            pthread_mutex_init(&状态.事件锁, NULL) != 0) {
             return JNI_FALSE;
+        }
+        for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+            if (pthread_mutex_init(&状态.通道[索引].锁, NULL) != 0 ||
+                pthread_cond_init(&状态.通道[索引].条件, NULL) != 0) {
+                return JNI_FALSE;
+            }
         }
         锁已就绪 = true;
     }
@@ -2996,19 +3040,22 @@ static void 关闭内部(JNIEnv *环境, jclass 类)
     状态.事件头 = NULL;
     状态.事件尾 = NULL;
     pthread_mutex_unlock(&状态.事件锁);
-    pthread_mutex_lock(&状态.回调锁);
-    for (回调任务 *任务 = 状态.回调头; 任务;) {
-        回调任务 *下一个 = 任务->下一个;
-        free(任务->会话);
-        free(任务->甲);
-        free(任务->乙);
-        free(任务->丙);
-        free(任务);
-        任务 = 下一个;
+    for (size_t 索引 = 0; 索引 < 回调通道数量; 索引++) {
+        回调通道 *通道 = &状态.通道[索引];
+        pthread_mutex_lock(&通道->锁);
+        for (回调任务 *任务 = 通道->头; 任务;) {
+            回调任务 *下一个 = 任务->下一个;
+            free(任务->会话);
+            free(任务->甲);
+            free(任务->乙);
+            free(任务->丙);
+            free(任务);
+            任务 = 下一个;
+        }
+        通道->头 = NULL;
+        通道->尾 = NULL;
+        pthread_mutex_unlock(&通道->锁);
     }
-    状态.回调头 = NULL;
-    状态.回调尾 = NULL;
-    pthread_mutex_unlock(&状态.回调锁);
     pthread_mutex_lock(&状态.响应锁);
     if (atomic_load(&活动响应) == 0) {
         for (待响应 *项 = 状态.响应列表; 项;) {

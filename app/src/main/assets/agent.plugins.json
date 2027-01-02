@@ -44,6 +44,7 @@
          ]
        }
      }},
+    {"id": "agent.team", "path": "libagent_plugin_team.so"},
     {"id": "observe", "path": "libagent_plugin_observe.so"},
     {"id": "runtime.background",
      "path": "libagent_plugin_runtime_background.so",

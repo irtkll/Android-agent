@@ -114,6 +114,7 @@ int 远端提示_分发(远端调用者 *调用者, const char *方法,
 /* 钩子事件载荷编码/解码；未知事件按 NULL 载荷处理。 */
 typedef struct 远端钩子载荷 {
     ag_runtime_session_event 会话;
+    ag_runtime_session_turn_event 回合完成;
     ag_fs_change_event 变化;
     ag_restore_event 恢复;
     char *字段[8];

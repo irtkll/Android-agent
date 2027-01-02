@@ -13,6 +13,7 @@
 #include "agent/message.h"
 #include "agent/provider.h"
 #include "agent/runtime.h"
+#include "agent/runtime_tools.h"
 #include "agent/session.h"
 #include "agent/session_runtime.h"
 #include "agent/tools.h"
@@ -33,8 +34,8 @@ extern const ag_plugin_v2 ag_plugin_agent_react;
 
 typedef struct 测试上下文 {
     const char *标识;
-    ag_effect_fn 清理函数[16];
-    void *清理用户[16];
+    ag_effect_fn 清理函数[32];
+    void *清理用户[32];
     int 清理数量;
 } 测试上下文;
 
@@ -191,6 +192,104 @@ static const ag_session_runtime_ops 假运行时操作 = {
 
 static ag_session_runtime_binding 假运行时绑定 = {.操作 = &假运行时操作};
 
+/* 假 runtime-tools 提供者：初始只暴露 join_team；调用 join_team 后下一
+ * 次快照才出现 team_after。用来验证同一回合里工具列表每步都会刷新。 */
+static bool 假运行时工具已加入;
+
+static size_t 假运行时工具数量(void *状态, const char *工作区,
+                            const char *会话标识)
+{
+    (void)状态;
+    (void)工作区;
+    (void)会话标识;
+    return 假运行时工具已加入 ? 2 : 1;
+}
+
+static const ag_tool_spec 假加入工具规格 = {
+    .名称 = "join_team",
+    .描述 = "Join a team and unlock team tools",
+    .参数JSON = "{\"type\":\"object\",\"properties\":{}}",
+    .只读 = true,
+    .需要授权 = false,
+};
+
+static const ag_tool_spec 假团队后续工具规格 = {
+    .名称 = "team_after",
+    .描述 = "Team tool unlocked only after joining",
+    .参数JSON = "{\"type\":\"object\",\"properties\":{}}",
+    .只读 = true,
+    .需要授权 = false,
+};
+
+static const ag_tool_spec *假运行时工具取(void *状态, const char *工作区,
+                                       const char *会话标识, size_t 索引)
+{
+    (void)状态;
+    (void)工作区;
+    (void)会话标识;
+    if (!假运行时工具已加入 && 索引 == 0) {
+        return &假加入工具规格;
+    }
+    if (假运行时工具已加入) {
+        return 索引 == 0 ? &假加入工具规格
+                         : (索引 == 1 ? &假团队后续工具规格 : NULL);
+    }
+    return NULL;
+}
+
+static bool 假运行时工具拥有(void *状态, const char *工作区,
+                          const char *会话标识, const char *名称)
+{
+    (void)状态;
+    (void)工作区;
+    (void)会话标识;
+    if (!名称) {
+        return false;
+    }
+    return strcmp(名称, "join_team") == 0 ||
+           (假运行时工具已加入 && strcmp(名称, "team_after") == 0);
+}
+
+static int 假运行时工具调用(void *状态, const char *工作区,
+                         const char *会话标识, const char *名称,
+                         const char *参数JSON, ag_tool_output *输出,
+                         const ag_tool_exec *执行, ag_error *错误)
+{
+    (void)状态;
+    (void)工作区;
+    (void)会话标识;
+    (void)参数JSON;
+    (void)执行;
+    (void)错误;
+    if (名称 && strcmp(名称, "join_team") == 0) {
+        假运行时工具已加入 = true;
+        输出->文本 = 复制文本("joined");
+    } else if (名称 && strcmp(名称, "team_after") == 0) {
+        if (!假运行时工具已加入) {
+            设置错误(错误, AG_ERR_INVALID, "not in team yet");
+            return AG_ERR_INVALID;
+        }
+        输出->文本 = 复制文本("after-ok");
+    } else {
+        设置错误(错误, AG_ERR_INVALID, "unknown runtime tool");
+        return AG_ERR_INVALID;
+    }
+    输出->是错误 = false;
+    return AG_OK;
+}
+
+static const ag_runtime_tools_ops 假运行时工具操作 = {
+    .数量 = 假运行时工具数量,
+    .取 = 假运行时工具取,
+    .拥有 = 假运行时工具拥有,
+    .调用 = 假运行时工具调用,
+};
+
+static ag_runtime_tools_binding 假运行时工具绑定 = {
+    .操作 = &假运行时工具操作,
+    .状态 = NULL,
+};
+
 int 调用插件接口(ag_context 调用者, const char *需求ID,
                        const char *接口标识, ag_plugin_interface_call_fn 调用,
                        void *用户, ag_error *错误)
@@ -215,6 +314,9 @@ int 调用插件接口(ag_context 调用者, const char *需求ID,
     if (strcmp(需求ID, "session.runtime") == 0) {
         return 调用(&假运行时绑定, 用户, 错误);
     }
+    if (strcmp(需求ID, "test.runtime") == 0) {
+        return 调用(&假运行时工具绑定, 用户, 错误);
+    }
     return AG_ERR_UNSUPPORTED;
 }
 
@@ -235,6 +337,8 @@ typedef struct 假提供者状态 {
     bool 已重试;
     bool 截断续写;
     bool HTTP错误;
+    bool 动态工具;
+    bool 自动写入;
 } 假提供者状态;
 
 /* 每个 agent 的调用次数在工厂里重新分配，跨 agent 的断言需要全局计数。 */
@@ -245,8 +349,6 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
                        const ag_stream_sink *接收器, ag_message **助手,
                        ag_error *错误)
 {
-    (void)工具列表;
-    (void)工具数量;
     假提供者总调用++;
     假提供者状态 *假 = (假提供者状态 *)状态;
     if (假->重试一次 && !假->已重试) {
@@ -326,7 +428,7 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
             return AG_ERR_NOMEM;
         }
         bool 添加;
-        if (假->写工具) {
+        if (假->写工具 || 假->自动写入) {
             添加 = 消息添加工具调用(消息, "call_1", "write_thing",
                                     "{\"text\":\"x\"}") != NULL;
         } else if (假->两个慢工具) {
@@ -349,6 +451,9 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
         } else if (假->真实命令) {
             添加 = 消息添加工具调用(消息, "call_1", "run_cmd",
                                     "{\"cmd\":\"probe\"}") != NULL;
+        } else if (假->动态工具) {
+            添加 = 消息添加工具调用(消息, "call_1", "join_team",
+                                    "{}") != NULL;
         } else {
             添加 = 消息添加工具调用(消息, "call_1", "echo_text",
                                     "{\"text\":\"hello\"}") != NULL;
@@ -416,6 +521,17 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
             } else {
                 回复文本 = "Waiting.";
             }
+        } else if (假->自动写入) {
+            /* 自主模式里普通写文件不弹授权，直接返回工具结果。 */
+            if (!最后 || !最后->内容 ||
+                strcmp(最后->内容, "wrote") != 0) {
+                设置错误(错误, AGENT_ERR_PROVIDER,
+                        "unexpected auto write result: %s",
+                        最后 && 最后->内容 ? 最后->内容 : "(none)");
+                释放消息(消息);
+                free(消息);
+                return AGENT_ERR_PROVIDER;
+            }
         } else if (假->写工具) {
             /* 授权被拒绝是同步的：tool 消息里直接是 denial 文本。 */
             if (!最后 || !最后->内容 ||
@@ -462,6 +578,58 @@ static int 假提供者完成(void *状态, const ag_message_list *消息列表,
             }
         } else if (假->真实命令) {
             /* 真实命令探针：不校验工具消息，只让它跑完。 */
+        } else if (假->动态工具) {
+            /* 动态运行时工具：第一步 join_team 后，工具列表必须在同一回合
+             * 的下一步请求前刷新，出现 team_after 并允许调用。 */
+            if (本次 == 1) {
+                if (!最后 || !最后->内容 ||
+                    strcmp(最后->内容, "joined") != 0) {
+                    设置错误(错误, AGENT_ERR_PROVIDER,
+                            "join_team result missing: %s",
+                            最后 && 最后->内容 ? 最后->内容 : "(none)");
+                    释放消息(消息);
+                    free(消息);
+                    return AGENT_ERR_PROVIDER;
+                }
+                bool 有新工具 = false;
+                for (size_t 索引 = 0; 索引 < 工具数量; 索引++) {
+                    if (工具列表[索引].名称 &&
+                        strcmp(工具列表[索引].名称, "team_after") == 0) {
+                        有新工具 = true;
+                        break;
+                    }
+                }
+                if (!有新工具) {
+                    设置错误(错误, AGENT_ERR_PROVIDER,
+                            "runtime tool list was not refreshed after join");
+                    释放消息(消息);
+                    free(消息);
+                    return AGENT_ERR_PROVIDER;
+                }
+                if (!消息添加工具调用(消息, "call_2", "team_after", "{}")) {
+                    释放消息(消息);
+                    free(消息);
+                    return AG_ERR_NOMEM;
+                }
+                回复文本 = "";
+            } else if (本次 == 2) {
+                if (!最后 || !最后->内容 ||
+                    strcmp(最后->内容, "after-ok") != 0) {
+                    设置错误(错误, AGENT_ERR_PROVIDER,
+                            "team_after result missing: %s",
+                            最后 && 最后->内容 ? 最后->内容 : "(none)");
+                    释放消息(消息);
+                    free(消息);
+                    return AGENT_ERR_PROVIDER;
+                }
+                回复文本 = "Done.";
+            } else {
+                设置错误(错误, AGENT_ERR_PROVIDER,
+                        "unexpected dynamic tool step %d", 本次);
+                释放消息(消息);
+                free(消息);
+                return AGENT_ERR_PROVIDER;
+            }
         } else {
             /* 这个假工具在 2 秒同步窗口内完成，因此 tool 消息就是真实结果；
              * 只有超过窗口的工具才会变成"后台运行中"占位。 */
@@ -530,6 +698,8 @@ static ag_provider *假提供者工厂(const ag_config *配置, ag_error *错误
         状态->重试一次 = strcmp(配置->模型, "retry") == 0;
         状态->截断续写 = strcmp(配置->模型, "truncate") == 0;
         状态->HTTP错误 = strcmp(配置->模型, "http402") == 0;
+        状态->动态工具 = strcmp(配置->模型, "dyntool") == 0;
+        状态->自动写入 = strcmp(配置->模型, "writeauto") == 0;
     }
     提供者->ABI版本 = AG_PROVIDER_ABI_VERSION;
     提供者->状态 = 状态;
@@ -897,6 +1067,20 @@ static void 事件回调(void *用户, const ag_event *事件)
     }
 }
 
+static char *假上下文提示(void *用户, const char *工作区,
+                         const char *会话标识, ag_error *错误)
+{
+    (void)用户;
+    (void)错误;
+    if (!工作区 || !会话标识) {
+        return NULL;
+    }
+    char 文本[256];
+    snprintf(文本, sizeof(文本), "\n[TEST CONTEXT] workspace=%s session=%s\n",
+             工作区, 会话标识);
+    return 复制文本(文本);
+}
+
 static bool 权限回调(void *用户, const ag_tool_spec *工具,
                     const char *参数JSON, char *用户消息, size_t 消息容量)
 {
@@ -944,6 +1128,12 @@ static int 测试准备(void)
     CHECK(代理域操作.添加提示段(NULL, (ag_context)(uintptr_t)&测试环境,
                                  "test", 0, "You are a test agent.",
                                  &错误) == AG_OK);
+    CHECK(代理域操作.添加动态提示段上下文(
+              NULL, (ag_context)(uintptr_t)&测试环境, "test.context", 1,
+              假上下文提示, NULL, NULL, &错误) == AG_OK);
+    CHECK(代理域操作.添加运行时工具提供者(
+              NULL, (ag_context)(uintptr_t)&测试环境, "test.runtime",
+              &错误) == AG_OK);
 
     初始化配置(&测试配置);
     配置默认值(&测试配置);
@@ -1017,6 +1207,35 @@ static int 运行一次回合(const char *模型, bool 期待授权,
     CHECK(消息->项目[4].有用量);
     CHECK(消息->项目[4].用量.输入令牌 == 64);
 
+    释放缓冲(&记录.文本);
+    销毁代理(代理);
+    return 0;
+}
+
+/* 自主模式：普通写工具（未标破坏性）直接执行，不弹授权；权限回调记录
+ * 的授权数必须为 0。confirm 模式下同一工具仍要求确认（已有 write 用例
+ * 覆盖）。 */
+static int 运行自主模式写工具回合(void)
+{
+    ag_error 错误;
+    清空错误(&错误);
+    free(测试配置.模型);
+    测试配置.模型 = 复制文本("writeauto");
+    free(测试配置.工作模式);
+    测试配置.工作模式 = 复制文本("auto");
+
+    记录事件 记录;
+    memset(&记录, 0, sizeof(记录));
+    初始化缓冲(&记录.文本);
+    ag_agent *代理 = 代理域操作.创建代理带配置(
+        NULL, &测试配置, 事件回调, &记录, 权限回调, &记录, &错误);
+    CHECK(代理 != NULL);
+    int 结果码 = 代理->操作->运行(代理, "go", &错误);
+    CHECK(结果码 == AG_OK);
+    CHECK(记录.授权数 == 0);
+    CHECK(记录.工具结束数 == 1);
+    CHECK(strstr(记录.最后工具结果, "wrote") != NULL);
+    CHECK(!记录.最后工具错误);
     释放缓冲(&记录.文本);
     销毁代理(代理);
     return 0;
@@ -1447,6 +1666,68 @@ static int 运行迟到结果回合(void)
     return 0;
 }
 
+/* 同一回合内工具列表动态刷新：第一步只暴露 join_team，调用后下一步必须
+ * 重新拉取 runtime-tools 快照并出现 team_after，否则模型会收到 unknown
+ * tool。同时验证带会话上下文的动态提示段按当前线程 runtime 装配。 */
+static int 运行动态运行时工具回合(void)
+{
+    ag_error 错误;
+    清空错误(&错误);
+    假运行时工具已加入 = false;
+    free(测试配置.模型);
+    测试配置.模型 = 复制文本("dyntool");
+    free(测试配置.工作模式);
+    测试配置.工作模式 = 复制文本("workspace");
+
+    ag_runtime_context 运行时;
+    memset(&运行时, 0, sizeof(运行时));
+    复制字符串(运行时.工作区, "/tmp/dyn-workspace",
+               sizeof(运行时.工作区));
+    复制字符串(运行时.会话标识, "dyn-session.jsonl",
+               sizeof(运行时.会话标识));
+    CHECK(设置线程运行时(&运行时, &错误) == AG_OK);
+
+    记录事件 记录;
+    memset(&记录, 0, sizeof(记录));
+    初始化缓冲(&记录.文本);
+    ag_agent *代理 = 代理域操作.创建代理带配置(
+        NULL, &测试配置, 事件回调, &记录, 权限回调, &记录, &错误);
+    if (!代理) {
+        fprintf(stderr, "create dyntool agent failed: %s\n", 错误.消息);
+        清除线程运行时();
+        释放缓冲(&记录.文本);
+        CHECK(代理 != NULL);
+        return 1;
+    }
+    int 结果码 = 代理->操作->运行(代理, "go", &错误);
+    if (结果码 != AG_OK) {
+        fprintf(stderr, "dyntool run failed: %d %s\n", 结果码, 错误.消息);
+    }
+    CHECK(结果码 == AG_OK);
+    CHECK_STR_EQ(记录.文本.数据 ? 记录.文本.数据 : "", "Checking. Done.");
+    CHECK(记录.错误数 == 0);
+    CHECK(记录.工具结束数 == 2);
+
+    const ag_message_list *消息 = 取代理消息(代理);
+    CHECK(消息 != NULL);
+    const char *系统提示 = NULL;
+    for (size_t 索引 = 0; 索引 < 消息->长度; 索引++) {
+        if (消息->项目[索引].角色 == AG_ROLE_SYSTEM) {
+            系统提示 = 消息->项目[索引].内容;
+            break;
+        }
+    }
+    CHECK(系统提示 != NULL);
+    CHECK(strstr(系统提示, "[TEST CONTEXT] workspace=/tmp/dyn-workspace "
+                           "session=dyn-session.jsonl") != NULL);
+    CHECK(strstr(系统提示, "- team_after:") != NULL);
+
+    清除线程运行时();
+    释放缓冲(&记录.文本);
+    销毁代理(代理);
+    return 0;
+}
+
 /* tool_output 用 call_id 精确查询：模型手里的 id 是工具事件里的裸 id，
  * 不能因为内部标识带了 "会话/" 前缀就查不到。记录随 Agent 销毁一起清掉，
  * 所以查询必须发生在销毁代理之前。 */
@@ -1597,6 +1878,10 @@ int main(void)
                      "Permission denied by the user.", true, 0) != 0) {
         return 1;
     }
+    /* 自主模式下普通写工具不弹授权。 */
+    if (运行自主模式写工具回合() != 0) {
+        return 1;
+    }
     /* 第一次 AG_ERR_IO 无文本，重试一次后成功；事件里应有一条 retry。 */
     if (运行一次回合("retry", false, "hello", false, 1) != 0) {
         return 1;
@@ -1659,6 +1944,12 @@ int main(void)
                      "Insufficient") == NULL);
         释放缓冲(&记录.文本);
         销毁代理(代理);
+    }
+
+    /* 同一回合中运行时工具列表会随工具副作用刷新：join_team 之后下一次
+     * 模型请求必须看到 team_after，且能成功调用它。 */
+    if (运行动态运行时工具回合() != 0) {
+        return 1;
     }
 
     /* 工具调用 id 查询：模型手里是裸 call_id，内部标识是 "会话/call_id"。 */

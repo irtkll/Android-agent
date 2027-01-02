@@ -19,7 +19,7 @@
 #include "agent/device_control.h"
 #include "agent/device_input.h"
 
-#include "sha256.h"
+#include "mbedtls/sha256.h"
 #include "插件宿主/util.h"
 #include "yyjson.h"
 #include "uiauto_jar_data.h"
@@ -1482,7 +1482,8 @@ static bool 计算文件摘要(const char *路径, char *输出, size_t 容量)
         return false;
     }
     unsigned char 摘要[32];
-    计算SHA256(数据.数据 ? 数据.数据 : "", 数据.长度, 摘要);
+    mbedtls_sha256((const unsigned char *)(数据.数据 ? 数据.数据 : ""),
+                   数据.长度, 摘要, 0);
     释放缓冲(&数据);
     for (size_t 索引 = 0; 索引 < sizeof(摘要); 索引++) {
         snprintf(输出 + 索引 * 2, 容量 - 索引 * 2, "%02x", 摘要[索引]);

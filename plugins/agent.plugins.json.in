@@ -10,6 +10,7 @@
      "config": {"backend": "adb"}},
     {"id": "skills", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_skills.so"},
     {"id": "mcp", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_mcp.so"},
+    {"id": "agent.team", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_team.so"},
     {"id": "observe", "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_observe.so"},
     {"id": "frontend.desktop",
      "path": "@AGENT_PLUGIN_LIB_DIR@/libagent_plugin_frontend_desktop.so",

@@ -1304,6 +1304,32 @@ static bool 工具名重复(const ag_tool_spec *列表, size_t 数量,
     return false;
 }
 
+/* 把多个 runtime-tools 提供者的快照合并成一个扁平列表。快照里的字符串
+ * 所有权直接转移进合并列表，快照结构体数组随后释放。 */
+static bool 追加运行时工具快照(ag_tool_spec **合并, size_t *合并数量,
+                            ag_tool_spec *快照列表, size_t 快照数量)
+{
+    if (!合并 || !合并数量) {
+        return false;
+    }
+    if (快照数量 == 0) {
+        free(快照列表);
+        return true;
+    }
+    size_t 旧数量 = *合并数量;
+    ag_tool_spec *扩展 = 重新分配内存(
+        *合并, (旧数量 + 快照数量) * sizeof(ag_tool_spec));
+    if (!扩展) {
+        free(快照列表);
+        return false;
+    }
+    memcpy(扩展 + 旧数量, 快照列表, 快照数量 * sizeof(ag_tool_spec));
+    free(快照列表);
+    *合并 = 扩展;
+    *合并数量 = 旧数量 + 快照数量;
+    return true;
+}
+
 static bool 刷新工具列表(react_state *状态)
 {
     free(状态->工具列表);
@@ -1317,29 +1343,48 @@ static bool 刷新工具列表(react_state *状态)
     const ag_config *配置 = 状态->配置;
     const char *工作区 = 运行时工作区或插件(React插件上下文);
     const char *会话标识 = 运行时会话标识();
-    运行时工具快照 快照 = {0};
-    if (React插件上下文) {
-        ag_error 运行时错误;
-        清空错误(&运行时错误);
-        运行时工具快照请求 请求 = {
-            .快照 = &快照,
-            .工作区 = 工作区,
-            .会话标识 = 会话标识,
-        };
-        调用插件接口(React插件上下文, "mcp",
-                      "runtime-tools", 取运行时工具快照回调, &请求,
-                     &运行时错误);
+    ag_tool_spec *合并副本 = NULL;
+    size_t 合并数量 = 0;
+    if (React插件上下文 && React域) {
+        size_t 提供者数量 = 运行时工具提供者数量(React域);
+        for (size_t 提供者 = 0; 提供者 < 提供者数量; 提供者++) {
+            char 提供者标识[128] = {0};
+            ag_error 查询错误;
+            清空错误(&查询错误);
+            if (取运行时工具提供者标识(React域, 提供者, 提供者标识,
+                                     sizeof(提供者标识), &查询错误) != AG_OK ||
+                !提供者标识[0]) {
+                continue;
+            }
+            运行时工具快照 快照 = {0};
+            ag_error 运行时错误;
+            清空错误(&运行时错误);
+            运行时工具快照请求 请求 = {
+                .快照 = &快照,
+                .工作区 = 工作区,
+                .会话标识 = 会话标识,
+            };
+            调用插件接口(React插件上下文, 提供者标识,
+                          "runtime-tools", 取运行时工具快照回调, &请求,
+                         &运行时错误);
+            if (快照.数量 > 0 &&
+                !追加运行时工具快照(&合并副本, &合并数量,
+                                   快照.列表, 快照.数量)) {
+                释放工具规格列表(快照.列表, 快照.数量);
+                return false;
+            }
+        }
     }
-    size_t 运行时数量 = 快照.数量;
+    size_t 运行时数量 = 合并数量;
     size_t 内置数量 = 内核工具数量(React域);
     size_t 总数 = 内置数量 + 运行时数量;
     if (总数 == 0) {
-        释放工具规格列表(快照.列表, 快照.数量);
+        free(合并副本);
         return true;
     }
     ag_tool_spec *列表 = 分配内存(总数 * sizeof(ag_tool_spec));
     if (!列表) {
-        释放工具规格列表(快照.列表, 快照.数量);
+        释放工具规格列表(合并副本, 合并数量);
         return false;
     }
     size_t 数量 = 0;
@@ -1350,8 +1395,8 @@ static bool 刷新工具列表(react_state *状态)
             列表[数量++] = *规格;
         }
     }
-    for (size_t 索引 = 0; 索引 < 快照.数量; 索引++) {
-        const ag_tool_spec *规格 = &快照.列表[索引];
+    for (size_t 索引 = 0; 索引 < 合并数量; 索引++) {
+        const ag_tool_spec *规格 = &合并副本[索引];
         if (!规格->名称 || !工具已启用(规格, 配置) ||
             !模式允许工具(配置, 规格) ||
             工具名重复(列表, 数量, 规格->名称)) {
@@ -1359,9 +1404,9 @@ static bool 刷新工具列表(react_state *状态)
         }
         列表[数量++] = *规格;
     }
-    /* 列表里的运行时名称/描述/schema 指向快照副本，副本必须和列表同寿命。 */
-    状态->运行时工具副本 = 快照.列表;
-    状态->运行时工具副本数量 = 快照.数量;
+    /* 列表里的运行时名称/描述/schema 指向合并副本，副本必须和列表同寿命。 */
+    状态->运行时工具副本 = 合并副本;
+    状态->运行时工具副本数量 = 合并数量;
     状态->工具列表 = 列表;
     状态->工具数量 = 数量;
     return true;
@@ -1735,13 +1780,13 @@ static int 追加工具消息(react_state *状态, const ag_tool_call *调用,
 
 static bool 自主模式需要确认(const ag_tool_spec *规格, const char *参数)
 {
-    (void)参数;
     if (!规格) {
         return true;
     }
-    /* 破坏性由工具通过 ag_tool_spec.破坏性 声明；循环不再按工具名或
-     * JSON 参数形状硬编码判断。需要授权 仍只用于 confirm 模式。 */
-    return 规格->破坏性;
+    /* 自主模式只对实际删除文件的操作要求确认；普通写文件、运行命令、
+     * 浏览器操作、MCP 调用都不弹授权。破坏性 只是“可能删除”的候选标记，
+     * 由 工具调用会删除文件 按命令/参数/工具名判断本次是否真的删除。 */
+    return 工具调用会删除文件(规格, 参数);
 }
 
 /* 授权判定：在 Worker 线程串行调用，确保权限弹窗一次只出现一个。 */
@@ -2068,12 +2113,26 @@ static void 执行后台工具任务(react_state *状态, 后台任务 *任务)
             .输出 = &输出,
             .执行 = &执行,
         };
-        int 运行时结果 = 调用插件接口(
-            React插件上下文, "mcp", "runtime-tools",
-            调用运行时工具回调, &运行时请求, &工具错误);
-        if (运行时请求.已处理 && 运行时请求.拥有) {
-            结果码 = 运行时结果;
-            已处理 = true;
+        size_t 提供者数量 = React域 ? 运行时工具提供者数量(React域) : 0;
+        for (size_t 提供者 = 0; 提供者 < 提供者数量; 提供者++) {
+            char 提供者标识[128] = {0};
+            ag_error 查询错误;
+            清空错误(&查询错误);
+            if (取运行时工具提供者标识(React域, 提供者, 提供者标识,
+                                     sizeof(提供者标识), &查询错误) != AG_OK ||
+                !提供者标识[0]) {
+                continue;
+            }
+            运行时请求.已处理 = false;
+            运行时请求.拥有 = false;
+            int 运行时结果 = 调用插件接口(
+                React插件上下文, 提供者标识, "runtime-tools",
+                调用运行时工具回调, &运行时请求, &工具错误);
+            if (运行时请求.已处理 && 运行时请求.拥有) {
+                结果码 = 运行时结果;
+                已处理 = true;
+                break;
+            }
         }
     }
     if (!已处理) {
@@ -3505,13 +3564,16 @@ static int 运行ReAct内部(ag_agent *代理, const char *用户文本,
             结果 = AG_ERR_CANCELLED;
             goto 已完成;
         }
-        /* 每个模型请求前重算系统提示。Provider 每次都会收到完整消息
-         * 列表，其中的 system 消息也每次都会带上；动态提示段要在本次
-         * 请求和上一次请求之间重新取数，否则工具步骤之间发生的用户
-         * 活动要等到下一轮才可见。步数 0 的提示刚在回合开始刷新过，
-         * 不重复取数。 */
-        if (步数 > 0 && !刷新系统提示(状态)) {
-            设置错误(错误, AG_ERR_NOMEM, "cannot refresh system prompt");
+        /* 每个模型请求前重算工具列表和系统提示。Provider 每次都会收到
+         * 完整消息列表，其中的 system 消息也每次都会带上；动态提示段要
+         * 在本次请求和上一次请求之间重新取数，否则工具步骤之间发生的用户
+         * 活动要等到下一轮才可见。工具步骤也可能改变当前会话可见的运行时
+         * 工具（例如 team_create(join=true) 后解锁成员工具），必须在下一
+         * 次模型请求前重新合并，否则本轮后续调用会被当成未知工具。步数 0
+         * 的列表和提示刚在回合开始刷新过，不重复取数。 */
+        if (步数 > 0 &&
+            (!刷新工具列表(状态) || !刷新系统提示(状态))) {
+            设置错误(错误, AG_ERR_NOMEM, "cannot refresh agent tools");
             发送代理事件(状态, AG_EV_ERROR, 步数, 错误->消息,
                          NULL, NULL, NULL, true);
             结果 = AG_ERR_NOMEM;
@@ -4235,7 +4297,7 @@ static const char *const ReAct依赖[] = {
 };
 
 static const char *const ReAct可选依赖[] = {
-    "mcp", "session.runtime", NULL,
+    "mcp", "agent.team", "session.runtime", NULL,
 };
 
 const ag_plugin_v2 ag_plugin_agent_react = {
