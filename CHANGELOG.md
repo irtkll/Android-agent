@@ -1,5 +1,16 @@
 # 变更清单（2026-11-06）
 
+## 多代理团队协作、自主模式按删除确认与预编译宿主解耦（0.7.28，2027-01-02）
+
+- 版本 0.7.28（versionCode 95）。
+- 新增 `agent.team` 插件：隐藏成员会话、ECDSA P-256 身份与签名、25 个 `team_*` 工具经 `runtime-tools` 多提供者注入、按工作区+会话的动态身份提示段、`session/turn-complete` 事件驱动成员唤醒；支持消息/任务/角色/组织树/选举/资源声明原语。
+- 基础设施：`runtime-tools` 多提供者按会话动态注入、带会话上下文的动态提示段（`prompt.add_dynamic_context`）、`session.runtime` 内部隐藏会话与回合结束外部事件；JNI 回调拆成交互/设备/浏览器三个通道，避免授权弹窗堵住设备工具。
+- 自主模式收窄为“只有实际删除文件才确认”：新增 `工具调用会删除文件`，`shell_run`/`device_shell` 按命令参数识别删除操作，`pkg` 按 remove/clean 参数识别，其他工具按名称判断；`full` 跳过授权，`browser_*`/`job_kill`/`net_fetch` 等不再标记破坏性。
+- 解耦闭源通用插件宿主：仓库内 `third_party/plugin_host/` 提供预编译 SDK 头文件与静态库、`plugin_host`、`plugin_host_testkit`、`plugin_host_support_client` 和 Android `libagent_host_exec.so`（x86_64/arm64-v8a）；CMake 改用 IMPORTED 目标，不再 `add_subdirectory` 宿主源码；测试改走 `tests/test_host_api.h` 与 testkit；检查脚本本地化（自带 ABI/唯一宿主/内核边界检查）。
+- 新增 `packages/agent-container` 研究包：用户态 binder 驱动 `binderd`、线路协议与容器路线文档；Android 调试包新增仅 debug 的 `DebugToolReceiver` 广播入口。
+- 测试 35/35 通过，插件 ABI 检查通过。
+- APK 使用项目内 debug keystore 签名，正式分发请替换签名。
+
 ## 慢调用不占分发线程，后台工具续跑与宿主加固（0.7.27，2026-12-27）
 
 - 版本 0.7.27（versionCode 94）。
